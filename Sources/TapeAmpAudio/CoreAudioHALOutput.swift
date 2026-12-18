@@ -1,0 +1,531 @@
+import Foundation
+import CoreAudio
+import AudioToolbox
+import CAudioBridge
+
+/// Direct CoreAudio HAL real-time output engine supporting:
+/// - Exclusive Hog Mode (bypassing macOS CoreAudio Mixer)
+/// - Automatic Sample Rate Switching
+/// - Physical Integer Mode (16-bit / 24-bit packed / 32-bit signed integer)
+/// - Lock-free SPSC ring buffer (ZERO locks, ZERO heap allocations inside CoreAudio IOProc)
+public final class CoreAudioHALOutput: @unchecked Sendable {
+    public struct ActiveOutputConfig: Sendable {
+        public let deviceID: AudioDeviceID
+        public let deviceName: String
+        public let sampleRate: Double
+        public let channels: Int
+        public let isHogActive: Bool
+        public let isIntegerActive: Bool
+        public let physicalBitsPerChannel: Int
+        public let physicalBytesPerFrame: Int
+        public let physicalIsFloat: Bool
+        public let physicalIsNonInterleaved: Bool
+        public let physicalIsBigEndian: Bool
+        public let physicalIsAlignedHigh: Bool
+        public let inputFormat: AudioSampleFormat
+    }
+
+    // Shared real-time context passed as raw pointer to C CoreAudio IOProc callback (zero Swift ARC on audio thread)
+    private final class RTContext {
+        let ringBuffer: OpaquePointer
+        var inputFormat: AudioSampleFormat = .f32
+        var inputChannels: Int = 2
+        var physicalIsFloat: Bool = true
+        var physicalIsNonInterleaved: Bool = false
+        var physicalBitsPerChannel: Int = 32
+        var physicalBytesPerFrame: Int = 8
+        var physicalIsBigEndian: Bool = false
+        var physicalIsAlignedHigh: Bool = false
+        var physicalChannels: Int = 2
+        // Pre-allocated scratch staging buffer for converting ring buffer frames inside IOProc (zero malloc in callback)
+        var scratchPtr: UnsafeMutablePointer<UInt8>
+        let scratchCapacityBytes: Int
+
+        init(ringBytes: Int) {
+            self.ringBuffer = pd_ring_create(ringBytes)!
+            self.scratchCapacityBytes = 65536 * 8 // Enough for any CoreAudio buffer size
+            self.scratchPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: scratchCapacityBytes)
+        }
+
+        deinit {
+            scratchPtr.deallocate()
+            pd_ring_destroy(ringBuffer)
+        }
+    }
+
+    private let deviceManager: CoreAudioDeviceManager
+    private let rtContext: RTContext
+    private var activeDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var ioProcID: AudioDeviceIOProcID?
+    private var hogActiveDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var originalPhysicalFormat: (streamID: AudioStreamID, asbd: AudioStreamBasicDescription)?
+    private var isRunning: Bool = false
+    private let controlLock = NSLock()
+
+    public private(set) var activeConfig: ActiveOutputConfig?
+
+    public init(deviceManager: CoreAudioDeviceManager = .shared, ringBufferBytes: Int = 2 * 1024 * 1024) {
+        self.deviceManager = deviceManager
+        self.rtContext = RTContext(ringBytes: ringBufferBytes)
+    }
+
+    deinit {
+        stopAndRelease()
+    }
+
+    // MARK: - Lock-Free Ring Buffer Interface (Producer Thread)
+
+    public var ringBufferAvailableWrite: Int {
+        pd_ring_available_write(rtContext.ringBuffer)
+    }
+
+    public var ringBufferAvailableRead: Int {
+        pd_ring_available_read(rtContext.ringBuffer)
+    }
+
+    @discardableResult
+    public func writePCM(_ data: Data) -> Int {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return pd_ring_write(rtContext.ringBuffer, ptr, data.count)
+        }
+    }
+
+    public func flushRingBuffer() {
+        pd_ring_reset(rtContext.ringBuffer)
+    }
+
+    /// Atomically switches the ring buffer input PCM format (e.g. .s16 <-> .f32 when toggling Pure Direct / EQ mid-track)
+    /// while pausing IOProc & resetting the ring buffer so ZERO misaligned bytes or static noise can ever occur!
+    public func switchInputFormatSafely(_ newFormat: AudioSampleFormat) {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard rtContext.inputFormat != newFormat else { return }
+
+        let wasRunning = isRunning
+        if wasRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
+            AudioDeviceStop(activeDeviceID, proc)
+            isRunning = false
+        }
+
+        pd_ring_reset(rtContext.ringBuffer)
+        rtContext.inputFormat = newFormat
+        if let old = activeConfig {
+            activeConfig = ActiveOutputConfig(
+                deviceID: old.deviceID,
+                deviceName: old.deviceName,
+                sampleRate: old.sampleRate,
+                channels: old.channels,
+                isHogActive: old.isHogActive,
+                isIntegerActive: old.isIntegerActive,
+                physicalBitsPerChannel: old.physicalBitsPerChannel,
+                physicalBytesPerFrame: old.physicalBytesPerFrame,
+                physicalIsFloat: old.physicalIsFloat,
+                physicalIsNonInterleaved: old.physicalIsNonInterleaved,
+                physicalIsBigEndian: old.physicalIsBigEndian,
+                physicalIsAlignedHigh: old.physicalIsAlignedHigh,
+                inputFormat: newFormat
+            )
+        }
+
+        if wasRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
+            isRunning = (AudioDeviceStart(activeDeviceID, proc) == noErr)
+        }
+    }
+
+    // MARK: - Device Configuration (Hog / Auto-SR / Integer Mode)
+
+    public func configureAndStart(
+        device: AudioOutputDevice,
+        profile: DeviceAudioProfile,
+        targetSampleRate: Double,
+        inputFormat: AudioSampleFormat,
+        channels: Int,
+        allowIntegerMode: Bool
+    ) throws -> ActiveOutputConfig {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+
+        // Stop previous IOProc if switching devices or format
+        stopLocked(releaseHog: activeDeviceID != device.id)
+
+        let devID = device.id
+        var hogAcquired = false
+
+        // 1. Acquire Exclusive Hog Mode if requested and not wireless
+        if profile.exclusiveHogMode && !device.transport.isWireless {
+            hogAcquired = setHogMode(devID, enable: true)
+            if hogAcquired {
+                hogActiveDeviceID = devID
+            }
+        }
+
+        // 2. Switch Hardware Sample Rate if Auto Sample Rate enabled
+        if profile.autoSampleRate && !device.transport.isWireless {
+            let currentRate = deviceManager.currentNominalSampleRate(devID)
+            if abs(currentRate - targetSampleRate) > 1.0 {
+                _ = setNominalSampleRate(devID, rate: targetSampleRate)
+                // Brief settle wait for USB DAC PLL lock (up to 120ms)
+                for _ in 0..<12 {
+                    if abs(deviceManager.currentNominalSampleRate(devID) - targetSampleRate) < 1.0 { break }
+                    usleep(10_000)
+                }
+            }
+        }
+
+        // 3. Select Integer Mode Physical Format when supported & Bit-Perfect bypass active
+        var integerModeActive = false
+        if allowIntegerMode && profile.integerMode && hogAcquired && (inputFormat == .s16 || inputFormat == .s32 || inputFormat == .dop24) {
+            integerModeActive = tryEnableIntegerPhysicalFormat(
+                devID: devID,
+                sampleRate: targetSampleRate,
+                desiredBits: (inputFormat == .s16) ? 16 : 24,
+                channels: channels
+            )
+        }
+
+        // 4. Read the actual active output ASBD that CoreAudio IOProc will hand us
+        let asbd = readStreamVirtualOrPhysicalFormat(devID: devID, preferPhysical: integerModeActive)
+        let actualRate = deviceManager.currentNominalSampleRate(devID)
+
+        rtContext.inputFormat = inputFormat
+        rtContext.inputChannels = max(1, channels)
+        rtContext.physicalIsFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        rtContext.physicalIsNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        rtContext.physicalBitsPerChannel = Int(asbd.mBitsPerChannel)
+        rtContext.physicalBytesPerFrame = max(1, Int(asbd.mBytesPerFrame))
+        rtContext.physicalIsBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        rtContext.physicalIsAlignedHigh = (asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0
+        rtContext.physicalChannels = max(1, Int(asbd.mChannelsPerFrame))
+
+        // 5. Register CoreAudio Real-Time IOProc
+        let ctxPtr = Unmanaged.passUnretained(rtContext).toOpaque()
+        var procID: AudioDeviceIOProcID?
+        let createStatus = AudioDeviceCreateIOProcID(devID, Self.ioProcCallback, ctxPtr, &procID)
+        guard createStatus == noErr, let validProcID = procID else {
+            if hogAcquired { _ = setHogMode(devID, enable: false); hogActiveDeviceID = kAudioObjectUnknown }
+            throw NSError(domain: "TapeAmpCoreAudio", code: Int(createStatus), userInfo: [
+                NSLocalizedDescriptionKey: "无法启动音频输出设备 \(device.name) (OSStatus \(createStatus))"
+            ])
+        }
+
+        let startStatus = AudioDeviceStart(devID, validProcID)
+        guard startStatus == noErr else {
+            AudioDeviceDestroyIOProcID(devID, validProcID)
+            if hogAcquired { _ = setHogMode(devID, enable: false); hogActiveDeviceID = kAudioObjectUnknown }
+            throw NSError(domain: "TapeAmpCoreAudio", code: Int(startStatus), userInfo: [
+                NSLocalizedDescriptionKey: "音频设备启动失败 \(device.name) (OSStatus \(startStatus))"
+            ])
+        }
+
+        activeDeviceID = devID
+        ioProcID = validProcID
+        isRunning = true
+
+        let cfg = ActiveOutputConfig(
+            deviceID: devID,
+            deviceName: device.name,
+            sampleRate: actualRate,
+            channels: rtContext.physicalChannels,
+            isHogActive: hogAcquired,
+            isIntegerActive: integerModeActive && !rtContext.physicalIsFloat,
+            physicalBitsPerChannel: rtContext.physicalBitsPerChannel,
+            physicalBytesPerFrame: rtContext.physicalBytesPerFrame,
+            physicalIsFloat: rtContext.physicalIsFloat,
+            physicalIsNonInterleaved: rtContext.physicalIsNonInterleaved,
+            physicalIsBigEndian: rtContext.physicalIsBigEndian,
+            physicalIsAlignedHigh: rtContext.physicalIsAlignedHigh,
+            inputFormat: inputFormat
+        )
+        activeConfig = cfg
+        return cfg
+    }
+
+    public func pauseHardware() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        if isRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
+            AudioDeviceStop(activeDeviceID, proc)
+            isRunning = false
+        }
+    }
+
+    public func resumeHardware() -> Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard !isRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown else { return isRunning }
+        let st = AudioDeviceStart(activeDeviceID, proc)
+        isRunning = (st == noErr)
+        return isRunning
+    }
+
+    public func stopAndRelease() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        stopLocked(releaseHog: true)
+    }
+
+    private func stopLocked(releaseHog: Bool) {
+        if let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
+            if isRunning {
+                AudioDeviceStop(activeDeviceID, proc)
+            }
+            AudioDeviceDestroyIOProcID(activeDeviceID, proc)
+            ioProcID = nil
+            isRunning = false
+        }
+
+        if let orig = originalPhysicalFormat {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyPhysicalFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var asbd = orig.asbd
+            _ = AudioObjectSetPropertyData(orig.streamID, &addr, 0, nil, UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &asbd)
+            originalPhysicalFormat = nil
+        }
+
+        if releaseHog && hogActiveDeviceID != kAudioObjectUnknown {
+            _ = setHogMode(hogActiveDeviceID, enable: false)
+            hogActiveDeviceID = kAudioObjectUnknown
+        }
+
+        if releaseHog {
+            activeDeviceID = kAudioObjectUnknown
+            activeConfig = nil
+        }
+    }
+
+    // MARK: - CoreAudio HAL Property Setters
+
+    private func setHogMode(_ devID: AudioDeviceID, enable: Bool) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyHogMode,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(devID, &addr) else { return false }
+        var pid: pid_t = enable ? getpid() : -1
+        let status = AudioObjectSetPropertyData(devID, &addr, 0, nil, UInt32(MemoryLayout<pid_t>.size), &pid)
+        return status == noErr
+    }
+
+    private func setNominalSampleRate(_ devID: AudioDeviceID, rate: Double) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var r = Float64(rate)
+        return AudioObjectSetPropertyData(devID, &addr, 0, nil, UInt32(MemoryLayout<Float64>.size), &r) == noErr
+    }
+
+    private func tryEnableIntegerPhysicalFormat(devID: AudioDeviceID, sampleRate: Double, desiredBits: Int, channels: Int) -> Bool {
+        guard let streamID = deviceManager.outputStreamIDs(devID).first else { return false }
+        let available = deviceManager.availablePhysicalFormats(for: streamID)
+
+        // Find best non-mixable signed integer format matching sample rate (prefer >= desiredBits)
+        let candidates = available.filter { r in
+            let f = r.mFormat
+            let rateOK = sampleRate >= r.mSampleRateRange.mMinimum - 1 && sampleRate <= r.mSampleRateRange.mMaximum + 1
+            let isInt = f.mFormatID == kAudioFormatLinearPCM &&
+                (f.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 &&
+                (f.mFormatFlags & kAudioFormatFlagIsFloat) == 0 &&
+                (f.mFormatFlags & kAudioFormatFlagIsNonMixable) != 0 &&
+                Int(f.mChannelsPerFrame) >= channels
+            return rateOK && isInt
+        }
+
+        guard let best = candidates.sorted(by: { a, b in
+            let aDiff = Int(a.mFormat.mBitsPerChannel) - desiredBits
+            let bDiff = Int(b.mFormat.mBitsPerChannel) - desiredBits
+            if (aDiff >= 0) != (bDiff >= 0) { return aDiff >= 0 }
+            return abs(aDiff) < abs(bDiff)
+        }).first else {
+            return false
+        }
+
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioStreamPropertyPhysicalFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        // Save original physical format to restore on stop
+        if originalPhysicalFormat == nil {
+            var orig = AudioStreamBasicDescription()
+            var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            if AudioObjectGetPropertyData(streamID, &addr, 0, nil, &sz, &orig) == noErr {
+                originalPhysicalFormat = (streamID, orig)
+            }
+        }
+
+        var targetASBD = best.mFormat
+        targetASBD.mSampleRate = sampleRate
+        return AudioObjectSetPropertyData(streamID, &addr, 0, nil, UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &targetASBD) == noErr
+    }
+
+    private func readStreamVirtualOrPhysicalFormat(devID: AudioDeviceID, preferPhysical: Bool) -> AudioStreamBasicDescription {
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        if preferPhysical, let streamID = deviceManager.outputStreamIDs(devID).first {
+            var physAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioStreamPropertyPhysicalFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectGetPropertyData(streamID, &physAddr, 0, nil, &size, &asbd) == noErr {
+                return asbd
+            }
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &asbd)
+        return asbd
+    }
+
+    // MARK: - Real-Time CoreAudio IOProc Callback (0 Locks, 0 Heap Allocations)
+
+    private static let ioProcCallback: AudioDeviceIOProc = { _, _, _, _, outOutputData, _, inClientData in
+        guard let clientData = inClientData else { return noErr }
+        let ctx = Unmanaged<RTContext>.fromOpaque(clientData).takeUnretainedValue()
+
+        let abl = UnsafeMutableAudioBufferListPointer(outOutputData)
+        guard !abl.isEmpty else { return noErr }
+
+        // Zero output buffers first for safety
+        for i in 0..<abl.count {
+            if let ptr = abl[i].mData {
+                memset(ptr, 0, Int(abl[i].mDataByteSize))
+            }
+        }
+
+        let firstBuf = abl[0]
+        guard firstBuf.mData != nil, firstBuf.mDataByteSize > 0 else { return noErr }
+
+        let outChannels = ctx.physicalIsNonInterleaved ? abl.count : max(1, Int(firstBuf.mNumberChannels))
+        let outBytesPerSample = max(1, ctx.physicalBytesPerFrame / (ctx.physicalIsNonInterleaved ? 1 : outChannels))
+        let framesRequested = Int(firstBuf.mDataByteSize) / max(1, ctx.physicalBytesPerFrame)
+        guard framesRequested > 0 else { return noErr }
+
+        let inChannels = ctx.inputChannels
+        let inBytesPerSample = ctx.inputFormat.bytesPerSample
+        let inFrameStride = inChannels * inBytesPerSample
+        let bytesNeeded = framesRequested * inFrameStride
+        guard bytesNeeded <= ctx.scratchCapacityBytes else { return noErr }
+
+        let bytesRead = pd_ring_read(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded)
+        let framesRead = bytesRead / inFrameStride
+        guard framesRead > 0 else { return noErr }
+
+        // Fast path: Direct bit-exact integer copy when input & output formats match exactly!
+        if !ctx.physicalIsNonInterleaved && !ctx.physicalIsFloat && !ctx.physicalIsBigEndian && inChannels == outChannels {
+            if ctx.inputFormat == .s16 && ctx.physicalBitsPerChannel == 16 && outBytesPerSample == 2 {
+                memcpy(firstBuf.mData!, ctx.scratchPtr, framesRead * inFrameStride)
+                return noErr
+            }
+            if (ctx.inputFormat == .s32 || ctx.inputFormat == .dop24) && ctx.physicalBitsPerChannel == 32 && outBytesPerSample == 4 {
+                memcpy(firstBuf.mData!, ctx.scratchPtr, framesRead * inFrameStride)
+                return noErr
+            }
+            if (ctx.inputFormat == .s32 || ctx.inputFormat == .dop24) && ctx.physicalBitsPerChannel == 24 && outBytesPerSample == 3 {
+                // Bit-exact 24-bit packed output (top 24 bits of Int32 -> 3 little-endian bytes, 0 float math!)
+                let src = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int32.self, capacity: framesRead * inChannels)
+                let dst = firstBuf.mData!.assumingMemoryBound(to: UInt8.self)
+                let total = framesRead * inChannels
+                for i in 0..<total {
+                    let v = UInt32(bitPattern: src[i])
+                    dst[i * 3] = UInt8((v >> 8) & 0xFF)
+                    dst[i * 3 + 1] = UInt8((v >> 16) & 0xFF)
+                    dst[i * 3 + 2] = UInt8((v >> 24) & 0xFF)
+                }
+                return noErr
+            }
+        }
+
+        // Fast path: Interleaved Float32 -> Interleaved Float32
+        if !ctx.physicalIsNonInterleaved && ctx.physicalIsFloat && ctx.inputFormat == .f32 && inChannels == outChannels {
+            memcpy(firstBuf.mData!, ctx.scratchPtr, framesRead * inFrameStride)
+            return noErr
+        }
+
+        // General zero-allocation format adapter (handles float32 output, non-interleaved streams, 16->24/32 bit promotion)
+        for f in 0..<framesRead {
+            for c in 0..<outChannels {
+                let srcCh = c < inChannels ? c : (inChannels - 1)
+                let idx = f * inChannels + srcCh
+
+                if ctx.physicalIsFloat {
+                    let sample: Float
+                    switch ctx.inputFormat {
+                    case .s16:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int16.self, capacity: framesRead * inChannels)
+                        sample = Float(p[idx]) * (1.0 / 32768.0)
+                    case .s32, .dop24:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int32.self, capacity: framesRead * inChannels)
+                        sample = Float(p[idx]) * (1.0 / 2147483648.0)
+                    case .f32:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
+                        sample = p[idx]
+                    }
+
+                    if ctx.physicalIsNonInterleaved {
+                        let dst = abl[c].mData!.assumingMemoryBound(to: Float.self)
+                        dst[f] = sample
+                    } else {
+                        let dst = firstBuf.mData!.assumingMemoryBound(to: Float.self)
+                        dst[f * outChannels + c] = sample
+                    }
+                } else {
+                    // Integer physical destination (bit-exact integer widening/shifting!)
+                    let val32: Int32
+                    switch ctx.inputFormat {
+                    case .s16:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int16.self, capacity: framesRead * inChannels)
+                        val32 = Int32(p[idx]) << 16
+                    case .s32, .dop24:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int32.self, capacity: framesRead * inChannels)
+                        val32 = p[idx]
+                    case .f32:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
+                        let clamped = max(-1.0, min(0.9999999, p[idx]))
+                        val32 = Int32(clamped * 2147483647.0)
+                    }
+
+                    let targetPtr: UnsafeMutableRawPointer = ctx.physicalIsNonInterleaved ? abl[c].mData! : firstBuf.mData!
+                    let elemIndex = ctx.physicalIsNonInterleaved ? f : (f * outChannels + c)
+
+                    if outBytesPerSample == 4 {
+                        let shift = ctx.physicalIsAlignedHigh ? 0 : (32 - ctx.physicalBitsPerChannel)
+                        let outVal = val32 >> shift
+                        let dst = targetPtr.assumingMemoryBound(to: Int32.self)
+                        dst[elemIndex] = ctx.physicalIsBigEndian ? outVal.bigEndian : outVal
+                    } else if outBytesPerSample == 3 {
+                        let u = UInt32(bitPattern: val32)
+                        let dst = targetPtr.assumingMemoryBound(to: UInt8.self)
+                        let off = elemIndex * 3
+                        if ctx.physicalIsBigEndian {
+                            dst[off] = UInt8((u >> 24) & 0xFF)
+                            dst[off + 1] = UInt8((u >> 16) & 0xFF)
+                            dst[off + 2] = UInt8((u >> 8) & 0xFF)
+                        } else {
+                            dst[off] = UInt8((u >> 8) & 0xFF)
+                            dst[off + 1] = UInt8((u >> 16) & 0xFF)
+                            dst[off + 2] = UInt8((u >> 24) & 0xFF)
+                        }
+                    } else if outBytesPerSample == 2 {
+                        let s16 = Int16(truncatingIfNeeded: val32 >> 16)
+                        let dst = targetPtr.assumingMemoryBound(to: Int16.self)
+                        dst[elemIndex] = ctx.physicalIsBigEndian ? s16.bigEndian : s16
+                    }
+                }
+            }
+        }
+
+        return noErr
+    }
+}

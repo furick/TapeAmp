@@ -1,0 +1,1159 @@
+import SwiftUI
+import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import TapeAmpLibrary
+import TapeAmpPlugins
+
+// ============================================================================
+// 1. Single-Purpose Right Slide-Over Panel (Play Queue/History OR Song Comments)
+// ============================================================================
+
+public struct RightSidePanelView: View {
+    @ObservedObject var store: TapeAmpStore
+    public let mode: RightPanelMode
+    public let palette: SkinPalette
+
+    private var headerTitle: String {
+        switch mode {
+        case .queue:
+            return "播放列表"
+        case .comments(let pid):
+            let plugin = store.installedPlugins.first { $0.id == pid }
+            return plugin?.manifest.tabTitle ?? "歌曲热评"
+        }
+    }
+
+    private var headerIcon: String {
+        switch mode {
+        case .queue:
+            return "list.bullet"
+        case .comments:
+            return "bubble.left"
+        }
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Image(systemName: headerIcon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.accent)
+                Text(headerTitle)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.primaryText)
+                Spacer()
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.closeRightPanel()
+                    }
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.secondaryText)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("收起面板")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider().opacity(0.22)
+
+            switch mode {
+            case .queue:
+                PlayQueueDrawerView(store: store, palette: palette)
+            case .comments(let pid):
+                NetEaseCommentsPanelView(store: store, pluginId: pid, palette: palette)
+            }
+        }
+        .background(palette.sidebarBackground)
+    }
+}
+
+/// Live Play Queue & Play History Drawer View (toggle between active queue and recent play history).
+public struct PlayQueueDrawerView: View {
+    @ObservedObject var store: TapeAmpStore
+    public let palette: SkinPalette
+
+    private enum Mode: Int {
+        case queue = 0
+        case history = 1
+    }
+
+    @State private var mode: Mode = .queue
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("", selection: $mode) {
+                    Text("当前队列 (\(store.playQueue.count))").tag(Mode.queue)
+                    Text("播放历史 (\(store.playHistory.count))").tag(Mode.history)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                if mode == .queue && !store.playQueue.isEmpty {
+                    Button("清空") {
+                        store.playQueue = []
+                        store.queueIndex = -1
+                    }
+                    .font(.system(size: 11))
+                    .buttonStyle(.plain)
+                    .foregroundColor(palette.secondaryText)
+                } else if mode == .history && !store.playHistory.isEmpty {
+                    Button("全部") {
+                        store.showImmersiveView = false
+                        store.destination = .playHistory
+                        store.reloadTracksForCurrentDestination()
+                    }
+                    .font(.system(size: 11))
+                    .buttonStyle(.plain)
+                    .foregroundColor(palette.accent)
+                    .help("查看完整历史播放")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            if mode == .queue {
+                queueListBody
+            } else {
+                historyListBody
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var queueListBody: some View {
+        if store.playQueue.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 24))
+                    .foregroundColor(palette.secondaryText.opacity(0.45))
+                Text("播放队列为空")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(Array(store.playQueue.enumerated()), id: \.offset) { idx, t in
+                        let isCur = idx == store.queueIndex
+                        HStack(spacing: 9) {
+                            Text(isCur ? "♫" : "\(idx + 1)")
+                                .font(.system(size: 10.5, weight: isCur ? .bold : .regular, design: .monospaced))
+                                .foregroundColor(isCur ? palette.accent : palette.secondaryText.opacity(0.6))
+                                .frame(width: 22, alignment: .trailing)
+                            AsyncArtworkView(
+                                artworkKey: t.artworkKey,
+                                localAudioPath: t.originType == .local ? t.filePath : nil,
+                                size: 32,
+                                cornerRadius: 6
+                            )
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(t.title)
+                                    .font(.system(size: 12, weight: isCur ? .semibold : .regular))
+                                    .foregroundColor(isCur ? palette.accent : palette.primaryText)
+                                    .lineLimit(1)
+                                Text(t.artist)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(palette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if t.originType == .remote {
+                                Circle()
+                                    .fill(store.isTrackPrefixCached(t) ? Color.green : Color.cyan)
+                                    .frame(width: 5, height: 5)
+                                    .help(store.isTrackPrefixCached(t) ? "已预缓本地" : "远端音源")
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            store.queueIndex = idx
+                            store.playTrack(t, inQueue: store.playQueue)
+                        }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var historyListBody: some View {
+        if store.playHistory.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 24))
+                    .foregroundColor(palette.secondaryText.opacity(0.45))
+                Text("暂无历史播放记录")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let queueTracks = store.playHistory.map(\.track)
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(store.playHistory) { entry in
+                        let t = entry.track
+                        let isCur = store.currentTrack?.id == t.id
+                        HStack(spacing: 9) {
+                            AsyncArtworkView(
+                                artworkKey: t.artworkKey,
+                                localAudioPath: t.originType == .local ? t.filePath : nil,
+                                size: 32,
+                                cornerRadius: 6
+                            )
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(t.title)
+                                    .font(.system(size: 12, weight: isCur ? .semibold : .regular))
+                                    .foregroundColor(isCur ? palette.accent : palette.primaryText)
+                                    .lineLimit(1)
+                                Text(t.artist)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(palette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Text(formatRelativePlayTime(entry.playedAt))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundColor(palette.secondaryText.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            store.playTrack(t, inQueue: queueTracks)
+                        }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Synced Scrolling Lyrics View (Click-to-Seek, Bilingual, Trad<->Simp, Online Fetch)
+// ============================================================================
+
+public struct SyncedLyricsView: View {
+    @ObservedObject var store: TapeAmpStore
+    @ObservedObject var clock: PlaybackClockStore
+    public let palette: SkinPalette
+    public var immersive: Bool = false
+
+    public init(store: TapeAmpStore, palette: SkinPalette, immersive: Bool = false) {
+        self.store = store
+        self.clock = store.clock
+        self.palette = palette
+        self.immersive = immersive
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Controls bar
+            if !immersive {
+                HStack(spacing: 6) {
+                    Picker("", selection: $store.chineseScriptMode) {
+                        ForEach(EncodingFixer.ChineseScriptMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 120)
+                    .controlSize(.mini)
+
+                    Spacer()
+
+                    Button("-0.5s") { store.lyricOffsetSeconds -= 0.5 }
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .buttonStyle(.borderless)
+                    Button("+0.5s") { store.lyricOffsetSeconds += 0.5 }
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .buttonStyle(.borderless)
+
+                    Menu {
+                        Button("在线搜词（仅保存曲库）") {
+                            Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
+                        }
+                        Button("在线搜词并写入文件") {
+                            Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: true) }
+                        }
+                        Divider()
+                        Toggle("桌面悬浮歌词", isOn: $store.showDesktopLyrics)
+                        Toggle("顶部菜单栏歌词", isOn: $store.showMenuBarLyrics)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+
+            if store.parsedLyrics.lines.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 26))
+                        .foregroundColor(immersive ? .white.opacity(0.4) : palette.secondaryText.opacity(0.5))
+                    Text(store.currentTrack == nil ? "选择一首歌曲开始聆听" : "暂无歌词")
+                        .font(.system(size: 13))
+                        .foregroundColor(immersive ? .white.opacity(0.65) : palette.secondaryText)
+                    if store.currentTrack != nil {
+                        Button("在线匹配歌词") {
+                            Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: immersive ? .leading : .center, spacing: immersive ? 18 : 11) {
+                            Spacer().frame(height: immersive ? 36 : 30)
+                            ForEach(Array(store.parsedLyrics.lines.enumerated()), id: \.element.id) { idx, line in
+                                let isActive = (idx == clock.activeLyricIndex)
+                                VStack(alignment: immersive ? .leading : .center, spacing: 3) {
+                                    Text(line.text)
+                                        .font(.system(
+                                            size: immersive ? (isActive ? 25 : 19) : (isActive ? 14.5 : 12.5),
+                                            weight: isActive ? .bold : .regular
+                                        ))
+                                        .foregroundColor(
+                                            isActive
+                                                ? (immersive ? .white : palette.accent)
+                                                : (immersive ? .white.opacity(0.45) : palette.secondaryText.opacity(0.68))
+                                        )
+                                        .multilineTextAlignment(immersive ? .leading : .center)
+                                        .scaleEffect(isActive ? 1.03 : 1.0, anchor: immersive ? .leading : .center)
+                                        .animation(.easeOut(duration: 0.22), value: isActive)
+
+                                    if let trans = line.translation, !trans.isEmpty {
+                                        Text(trans)
+                                            .font(.system(size: immersive ? 14.5 : 11))
+                                            .foregroundColor(
+                                                isActive
+                                                    ? (immersive ? .white.opacity(0.82) : palette.primaryText.opacity(0.85))
+                                                    : (immersive ? .white.opacity(0.35) : palette.secondaryText.opacity(0.5))
+                                            )
+                                            .multilineTextAlignment(immersive ? .leading : .center)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: immersive ? .leading : .center)
+                                .padding(.horizontal, immersive ? 4 : 14)
+                                .id(idx)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if line.timestamp >= 0 {
+                                        store.seek(to: line.timestamp)
+                                    }
+                                }
+                            }
+                            Spacer().frame(height: immersive ? 160 : 80)
+                        }
+                    }
+                    .onChange(of: clock.activeLyricIndex) { _, newIdx in
+                        if let i = newIdx {
+                            withAnimation(.easeInOut(duration: 0.32)) {
+                                proxy.scrollTo(i, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Song Detail & Full-Window Synced Lyrics Page (QQ Music-Inspired Unified Flow)
+// ============================================================================
+
+public struct ImmersiveNowPlayingView: View {
+    @ObservedObject var store: TapeAmpStore
+    public let palette: SkinPalette
+
+    private var darkPanelPalette: SkinPalette {
+        SkinPalette.resolve(
+            skin: .liquidDark,
+            ambientPrimary: store.ambientPrimaryColor,
+            ambientAccent: store.ambientAccentColor
+        )
+    }
+
+    public var body: some View {
+        ZStack {
+            // Soft atmospheric album-extracted backdrop
+            LinearGradient(
+                colors: [
+                    store.ambientPrimaryColor.opacity(0.82),
+                    Color(red: 0.07, green: 0.08, blue: 0.11),
+                    store.ambientAccentColor.opacity(0.28)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        // Top bar: collapse chevron + calm format readout + lyrics options menu
+                        HStack(spacing: 12) {
+                            Button(action: {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    store.showImmersiveView = false
+                                }
+                            }) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.82))
+                                    .frame(width: 30, height: 28)
+                                    .background(Color.white.opacity(0.10))
+                                    .cornerRadius(8)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("返回主界面 (Esc)")
+
+                            Spacer()
+
+                            if let spec = store.currentTrack?.specBadge, !spec.isEmpty {
+                                Text(spec)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.62))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.08))
+                                    .cornerRadius(6)
+                            }
+
+                            Menu {
+                                Picker("歌词字形", selection: $store.chineseScriptMode) {
+                                    ForEach(EncodingFixer.ChineseScriptMode.allCases, id: \.self) { m in
+                                        Text(m.rawValue).tag(m)
+                                    }
+                                }
+                                Divider()
+                                Button("歌词提前 0.5 秒") { store.lyricOffsetSeconds -= 0.5 }
+                                Button("歌词延后 0.5 秒") { store.lyricOffsetSeconds += 0.5 }
+                                if abs(store.lyricOffsetSeconds) > 0.01 {
+                                    Button("重置歌词偏移（当前 \(String(format: "%+.1fs", store.lyricOffsetSeconds))）") {
+                                        store.lyricOffsetSeconds = 0
+                                    }
+                                }
+                                Divider()
+                                Button("在线匹配歌词（保存曲库）") {
+                                    Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
+                                }
+                                Button("在线匹配歌词并写入文件") {
+                                    Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: true) }
+                                }
+                                Divider()
+                                Toggle("顶部菜单栏歌词", isOn: $store.showMenuBarLyrics)
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.82))
+                                    .frame(width: 30, height: 28)
+                                    .background(Color.white.opacity(0.10))
+                                    .cornerRadius(8)
+                                    .contentShape(Rectangle())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("歌词设置与在线匹配")
+                        }
+                        .padding(.leading, 84) // Clear macOS traffic lights cleanly
+                        .padding(.trailing, 24)
+                        .padding(.top, 16)
+                        .padding(.bottom, 8)
+
+                        // Center Split Stage: Album Artwork (Left) + Track Title & Flowing Lyrics (Right)
+                        HStack(alignment: .center, spacing: 52) {
+                            // Left: High-Res Album Cover
+                            Group {
+                                if let img = store.currentArtworkImage {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else {
+                                    ZStack {
+                                        Color.white.opacity(0.08)
+                                        Image(systemName: "music.note")
+                                            .font(.system(size: 64))
+                                            .foregroundColor(.white.opacity(0.32))
+                                    }
+                                }
+                            }
+                            .frame(width: 316, height: 316)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .shadow(color: .black.opacity(0.45), radius: 30, y: 14)
+
+                            // Right: Track Header + Full Synced Lyrics
+                            VStack(alignment: .leading, spacing: 14) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(store.currentTrack?.title ?? "TapeAmp")
+                                        .font(.system(size: 26, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    Text([store.currentTrack?.artist, store.currentTrack?.album]
+                                        .compactMap { $0 }
+                                        .filter { !$0.isEmpty }
+                                        .joined(separator: " · "))
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.white.opacity(0.68))
+                                        .lineLimit(1)
+                                }
+                                .padding(.leading, 4)
+
+                                SyncedLyricsView(store: store, palette: darkPanelPalette, immersive: true)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        }
+                        .padding(.horizontal, 52)
+                        .padding(.vertical, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Allow opening Queue or Comments seamlessly right inside Song Detail view too!
+                    if let panel = store.activeRightPanel {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(width: 1)
+                        RightSidePanelView(store: store, mode: panel, palette: darkPanelPalette)
+                            .frame(width: 310)
+                            .transition(.move(edge: .trailing))
+                    }
+                }
+
+                // Unified Bottom Control Bar (matches Main Workspace Dock 1:1!)
+                immersiveBottomDock
+            }
+        }
+    }
+
+    private var immersiveBottomDock: some View {
+        VStack(spacing: 0) {
+            ImmersiveScrubberSection(clock: store.clock, accent: palette.accent) { target in
+                store.seek(to: target)
+            }
+
+            HStack(spacing: 16) {
+                // Left: Collapse + Track Mini Info + Heart + Comments
+                HStack(spacing: 10) {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            store.showImmersiveView = false
+                        }
+                    }) {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white.opacity(0.75))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("收起歌曲详情页")
+
+                    if let track = store.currentTrack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text(track.artist)
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.62))
+                                .lineLimit(1)
+                        }
+
+                        Button(action: { store.toggleFavorite(for: track) }) {
+                            Image(systemName: track.isFavorite ? "heart.fill" : "heart")
+                                .font(.system(size: 13))
+                                .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : .white.opacity(0.72))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
+
+                        if let commentsPlugin = store.primaryCommentsPlugin {
+                            let isCommentsOpen = store.activeRightPanel == .comments(commentsPlugin.id)
+                            Button(action: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    store.toggleCommentsPanel(pluginId: commentsPlugin.id)
+                                }
+                            }) {
+                                Image(systemName: isCommentsOpen ? "bubble.left.fill" : "bubble.left")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(isCommentsOpen ? palette.accent : .white.opacity(0.72))
+                                    .frame(width: 26, height: 26)
+                                    .background(isCommentsOpen ? palette.accent.opacity(0.18) : Color.clear)
+                                    .cornerRadius(6)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("歌曲热评")
+                        }
+                    }
+                }
+                .frame(minWidth: 230, maxWidth: 300, alignment: .leading)
+
+                Spacer(minLength: 10)
+
+                // Center: Transport Controls + Clock
+                HStack(spacing: 14) {
+                    ImmersiveTimeLabel(clock: store.clock, showDuration: false)
+                        .frame(width: 36, alignment: .trailing)
+
+                    Button(action: { store.isShuffled.toggle() }) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 12))
+                            .foregroundColor(store.isShuffled ? palette.accent : .white.opacity(0.65))
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+
+                    Button(action: { store.playPreviousTrack() }) {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(.white)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+
+                    Button(action: { store.togglePlayPause() }) {
+                        Image(systemName: store.playbackState == .playing ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 36))
+                            .foregroundColor(palette.accent)
+                            .contentShape(Circle())
+                    }.buttonStyle(.plain)
+
+                    Button(action: { store.playNextTrack() }) {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(.white)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+
+                    Button(action: {
+                        switch store.repeatMode {
+                        case .off: store.repeatMode = .all
+                        case .all: store.repeatMode = .one
+                        case .one: store.repeatMode = .off
+                        }
+                    }) {
+                        Image(systemName: store.repeatMode.icon)
+                            .font(.system(size: 12))
+                            .foregroundColor(store.repeatMode == .off ? .white.opacity(0.65) : palette.accent)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+
+                    ImmersiveTimeLabel(clock: store.clock, showDuration: true)
+                        .frame(width: 36, alignment: .leading)
+                }
+
+                Spacer(minLength: 10)
+
+                // Right: EQ + Volume + [词] Desktop Lyrics + ☰ Queue
+                HStack(spacing: 10) {
+                    let eqOn = store.isEQEnabled
+                    Button(action: { store.showAudioSettingsSheet = true }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(eqOn ? palette.accent : .white.opacity(0.72))
+                            Text(eqOn ? "EQ · \(store.activeEQShortLabel)" : "EQ")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(eqOn ? palette.accent : .white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(eqOn ? palette.accent.opacity(0.18) : Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(eqOn ? palette.accent.opacity(0.55) : Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                        .cornerRadius(14)
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开均衡器 (EQ) 与声音设置")
+
+                    DockVolumeControlView(
+                        volume: Binding(get: { store.volume }, set: { store.setVolume($0) }),
+                        accent: palette.accent,
+                        secondaryText: .white.opacity(0.7)
+                    )
+
+                    DesktopLyricsBadgeButton(
+                        store: store,
+                        accent: palette.accent,
+                        secondaryText: .white.opacity(0.75)
+                    )
+
+                    let isQueueOpen = store.activeRightPanel == .queue
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            store.toggleQueuePanel()
+                        }
+                    }) {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13.5, weight: isQueueOpen ? .bold : .medium))
+                            .foregroundColor(isQueueOpen ? palette.accent : .white.opacity(0.75))
+                            .frame(width: 28, height: 26)
+                            .background(isQueueOpen ? palette.accent.opacity(0.18) : Color.clear)
+                            .cornerRadius(6)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("播放队列与历史")
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 68)
+        }
+        .background(Color.black.opacity(0.28))
+    }
+}
+
+private struct ImmersiveTimeLabel: View {
+    @ObservedObject var clock: PlaybackClockStore
+    let showDuration: Bool
+
+    var body: some View {
+        Text(formatClock(showDuration ? clock.duration : clock.currentTime))
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundColor(.white.opacity(0.65))
+    }
+}
+
+private struct ImmersiveScrubberSection: View {
+    @ObservedObject var clock: PlaybackClockStore
+    let accent: Color
+    let onSeek: (Double) -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let frac = clock.duration > 0 ? max(0, min(1, clock.currentTime / clock.duration)) : 0
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(height: isHovered ? 4 : 2.5)
+                Rectangle()
+                    .fill(accent)
+                    .frame(width: geo.size.width * frac, height: isHovered ? 4 : 2.5)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        guard geo.size.width > 0, clock.duration > 0 else { return }
+                        let ratio = max(0, min(1, val.location.x / geo.size.width))
+                        onSeek(ratio * clock.duration)
+                    }
+            )
+        }
+        .frame(height: 8)
+    }
+}
+
+// ============================================================================
+// 4. NetEase Cloud Music Comments Plugin View (Hot/Latest + QR Login + Like/Post)
+// ============================================================================
+
+public struct NetEaseCommentsPanelView: View {
+    @ObservedObject var store: TapeAmpStore
+    public let pluginId: String
+    public let palette: SkinPalette
+
+    @State private var showLatest: Bool = false
+    @State private var showQRLoginSheet: Bool = false
+    @State private var newCommentText: String = ""
+    @State private var replyTarget: PluginCommentItem?
+    @State private var isPosting: Bool = false
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Top bar: Hot/Latest switcher + Match switcher + Login/User badge
+            HStack(spacing: 6) {
+                Picker("", selection: $showLatest) {
+                    Text("热评").tag(false)
+                    Text("最新").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 96)
+                .controlSize(.mini)
+
+                if !store.commentFeed.candidates.isEmpty {
+                    Menu {
+                        ForEach(store.commentFeed.candidates) { cand in
+                            Button("\(cand.title) - \(cand.artist) [\(cand.album)]") {
+                                store.loadCommentsForCurrentTrack(pluginId: pluginId, overrideSongId: cand.id)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("手动切换网易云匹配曲目")
+                }
+
+                Spacer()
+
+                if let user = store.commentFeed.loggedInUser {
+                    Menu {
+                        Text("已登录：\(user.nickname)")
+                        Divider()
+                        Button("退出网易云登录") {
+                            Task {
+                                try? await store.pluginHost.logoutPlugin(pluginId: pluginId)
+                                store.loadCommentsForCurrentTrack(pluginId: pluginId)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "person.crop.circle.fill").foregroundColor(.green)
+                            Text(user.nickname).font(.system(size: 10.5)).lineLimit(1)
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                } else {
+                    Button("扫码登录") { showQRLoginSheet = true }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            if let title = store.commentFeed.matchedSongTitle {
+                HStack {
+                    Text("匹配：\(title) · 共 \(store.commentFeed.totalCount) 条评论")
+                        .font(.system(size: 10))
+                        .foregroundColor(palette.secondaryText)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 5)
+            }
+
+            Divider().opacity(0.2)
+
+            if store.isLoadingComments {
+                ProgressView("加载网易云热评...")
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let err = store.commentError {
+                VStack(spacing: 8) {
+                    Text(err).font(.system(size: 11.5)).foregroundColor(.orange).multilineTextAlignment(.center)
+                    Button("重试") { store.loadCommentsForCurrentTrack(pluginId: pluginId) }.controlSize(.small)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let items = showLatest ? store.commentFeed.latestComments : store.commentFeed.hotComments
+                if items.isEmpty {
+                    Text(store.commentFeed.notice ?? "暂无评论，播放歌曲后自动加载")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(20)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(items) { item in
+                                commentCard(item)
+                            }
+                        }
+                        .padding(10)
+                    }
+                }
+            }
+
+            // Bottom Post / Reply Comment Composer
+            if let songId = store.commentFeed.matchedSongId {
+                Divider().opacity(0.2)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let target = replyTarget {
+                        HStack {
+                            Text("回复 @\(target.authorName)")
+                                .font(.system(size: 10))
+                                .foregroundColor(palette.accent)
+                            Spacer()
+                            Button("取消") { replyTarget = nil }.font(.system(size: 10)).buttonStyle(.plain)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField(
+                            store.commentFeed.loggedInUser != nil ? "写下你的听歌感受..." : "扫码登录后即可发表评论或点赞",
+                            text: $newCommentText
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                        .disabled(store.commentFeed.loggedInUser == nil || isPosting)
+
+                        Button(action: { submitComment(songId: songId) }) {
+                            Image(systemName: "paperplane.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .controlSize(.small)
+                        .disabled(newCommentText.trimmingCharacters(in: .whitespaces).isEmpty || store.commentFeed.loggedInUser == nil || isPosting)
+                    }
+                }
+                .padding(8)
+            }
+        }
+        .sheet(isPresented: $showQRLoginSheet) {
+            NetEaseQRLoginSheet(store: store, pluginId: pluginId) {
+                store.loadCommentsForCurrentTrack(pluginId: pluginId)
+            }
+        }
+        .onChange(of: store.currentTrack?.id) { _, _ in
+            store.loadCommentsForCurrentTrack(pluginId: pluginId)
+        }
+    }
+
+    private func commentCard(_ item: PluginCommentItem) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(item.authorName)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(palette.accent)
+                    .lineLimit(1)
+                Spacer()
+                Text(item.timeDisplay)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(palette.secondaryText.opacity(0.75))
+            }
+
+            Text(item.content)
+                .font(.system(size: 12))
+                .foregroundColor(palette.primaryText)
+                .textSelection(.enabled)
+
+            if let repAuthor = item.repliedAuthor, let repBody = item.repliedContent, !repBody.isEmpty {
+                Text("@\(repAuthor)：\(repBody)")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.secondaryText)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.cardSurface.opacity(0.55))
+                    .cornerRadius(5)
+            }
+
+            HStack(spacing: 12) {
+                Button(action: { likeComment(item) }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: item.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                            .foregroundColor(item.isLiked ? palette.accent : palette.secondaryText)
+                        Text("\(item.likedCount)")
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .font(.system(size: 10.5))
+                }
+                .buttonStyle(.plain)
+
+                Button("回复") {
+                    if store.commentFeed.loggedInUser == nil {
+                        showQRLoginSheet = true
+                    } else {
+                        replyTarget = item
+                    }
+                }
+                .font(.system(size: 10.5))
+                .foregroundColor(palette.secondaryText)
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button(action: {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(item.content, forType: .string)
+                    store.showTemporaryBanner("已复制评论金句")
+                }) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10))
+                        .foregroundColor(palette.secondaryText.opacity(0.7))
+                }
+                .buttonStyle(.plain)
+                .help("复制评论")
+            }
+        }
+        .padding(9)
+        .background(palette.cardSurface.opacity(0.5))
+        .cornerRadius(8)
+    }
+
+    private func likeComment(_ item: PluginCommentItem) {
+        guard let songId = store.commentFeed.matchedSongId else { return }
+        if store.commentFeed.loggedInUser == nil {
+            showQRLoginSheet = true
+            return
+        }
+        Task {
+            do {
+                let ok = try await store.pluginHost.toggleCommentLike(
+                    pluginId: pluginId,
+                    songId: songId,
+                    commentId: item.id,
+                    like: !item.isLiked
+                )
+                if ok {
+                    store.loadCommentsForCurrentTrack(pluginId: pluginId)
+                }
+            } catch {
+                store.showTemporaryBanner(error.localizedDescription)
+            }
+        }
+    }
+
+    private func submitComment(songId: String) {
+        let text = newCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        isPosting = true
+        Task {
+            do {
+                let ok = try await store.pluginHost.postComment(
+                    pluginId: pluginId,
+                    songId: songId,
+                    content: text,
+                    replyToCommentId: replyTarget?.id
+                )
+                if ok {
+                    newCommentText = ""
+                    replyTarget = nil
+                    store.showTemporaryBanner("评论已发表")
+                    store.loadCommentsForCurrentTrack(pluginId: pluginId)
+                }
+            } catch {
+                store.showTemporaryBanner(error.localizedDescription)
+            }
+            isPosting = false
+        }
+    }
+}
+
+/// Native macOS CoreImage QR Code Login Sheet for NetEase Cloud Music.
+private struct NetEaseQRLoginSheet: View {
+    @ObservedObject var store: TapeAmpStore
+    let pluginId: String
+    let onLoggedIn: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var qrImage: NSImage?
+    @State private var unikey: String = ""
+    @State private var statusText: String = "正在生成网易云登录二维码..."
+    @State private var pollTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("网易云音乐扫码登录")
+                .font(.system(size: 16, weight: .bold))
+            Text("打开手机网易云音乐 App 扫一扫，凭证将加密存入本机 macOS Keychain")
+                .font(.system(size: 11.5))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+
+            if let qrImage {
+                Image(nsImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 190, height: 190)
+                    .padding(10)
+                    .background(Color.white)
+                    .cornerRadius(12)
+            } else {
+                ProgressView().frame(width: 190, height: 190)
+            }
+
+            Text(statusText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.accentColor)
+
+            HStack {
+                Button("刷新二维码") { startLoginFlow() }
+                Button("取消") { dismiss() }
+            }
+        }
+        .padding(24)
+        .frame(width: 340)
+        .onAppear { startLoginFlow() }
+        .onDisappear { pollTask?.cancel() }
+    }
+
+    private func startLoginFlow() {
+        pollTask?.cancel()
+        qrImage = nil
+        statusText = "正在获取二维码..."
+        pollTask = Task {
+            do {
+                let start = try await store.pluginHost.startQRLogin(pluginId: pluginId)
+                self.unikey = start.unikey
+                self.qrImage = generateQRCode(from: start.qrURL)
+                self.statusText = "请使用手机网易云音乐扫码"
+
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    let poll = try await store.pluginHost.pollQRLogin(pluginId: pluginId, unikey: start.unikey)
+                    self.statusText = poll.message
+                    if poll.code == 803 {
+                        store.showTemporaryBanner("网易云扫码登录成功：\(poll.user?.nickname ?? "")")
+                        onLoggedIn()
+                        dismiss()
+                        return
+                    } else if poll.code == 800 {
+                        return
+                    }
+                }
+            } catch {
+                self.statusText = error.localizedDescription
+            }
+        }
+    }
+
+    private func generateQRCode(from string: String) -> NSImage? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(string.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cgImg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImg, size: NSSize(width: 190, height: 190))
+    }
+}

@@ -1,0 +1,27 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Build & Packaging Outputs
+dist/
+*.app/
+*.dmg
+*.icns
+
+# macOS & Editor Noise
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+.vscode/
+.idea/
+
+# Local Personal Agent Notes & Logs
+AGENTS.local.md
+CLAUDE.local.md
+*.log

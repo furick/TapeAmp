@@ -1,0 +1,307 @@
+import Foundation
+import CoreAudio
+import TapeAmpSources
+
+public enum AudioSampleFormat: String, Codable, Sendable, Equatable {
+    case s16     // Interleaved signed 16-bit integer
+    case s32     // Interleaved signed 32-bit integer (24-bit sources left-aligned in top 24 bits)
+    case f32     // Interleaved 32-bit IEEE float
+    case dop24   // DSD-over-PCM 24-bit frames packed in Int32 top 24 bits with 0x05/0xFA markers
+
+    public var bytesPerSample: Int {
+        switch self {
+        case .s16: return 2
+        case .s32, .f32, .dop24: return 4
+        }
+    }
+}
+
+public struct AudioStreamFormat: Sendable, Equatable {
+    public let sampleRate: Int
+    public let channels: Int
+    public let bitsPerSample: Int
+    public let sampleFormat: AudioSampleFormat
+    public let codecName: String
+    public let durationSeconds: Double
+    public let bitrate: Int64
+    public let isDSD: Bool
+    public let dsdMultiplier: Int // 64, 128, 256 for DSD; 0 for PCM
+
+    public init(
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int,
+        sampleFormat: AudioSampleFormat,
+        codecName: String,
+        durationSeconds: Double,
+        bitrate: Int64 = 0,
+        isDSD: Bool = false,
+        dsdMultiplier: Int = 0
+    ) {
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.bitsPerSample = bitsPerSample
+        self.sampleFormat = sampleFormat
+        self.codecName = codecName
+        self.durationSeconds = durationSeconds
+        self.bitrate = bitrate
+        self.isDSD = isDSD
+        self.dsdMultiplier = dsdMultiplier
+    }
+
+    public var displayBadge: String {
+        if isDSD && dsdMultiplier > 0 {
+            return "DSD\(dsdMultiplier) · 1-BIT"
+        }
+        let khz = sampleRate % 1000 == 0
+            ? "\(sampleRate / 1000)kHz"
+            : String(format: "%.1fkHz", Double(sampleRate) / 1000.0)
+        return "\(bitsPerSample)-BIT / \(khz) \(codecName.uppercased())"
+    }
+
+    public var isHiRes: Bool {
+        isDSD || bitsPerSample >= 24 || sampleRate > 48000
+    }
+}
+
+public enum DeviceTransportKind: String, Codable, Sendable {
+    case usb = "USB DAC"
+    case thunderbolt = "Thunderbolt"
+    case hdmi = "HDMI / DisplayPort"
+    case builtIn = "内置音频"
+    case bluetooth = "蓝牙音频"
+    case airPlay = "AirPlay"
+    case virtual = "虚拟设备"
+    case unknown = "其他设备"
+
+    public var isWireless: Bool {
+        self == .bluetooth || self == .airPlay
+    }
+
+    public var isExternalWiredDAC: Bool {
+        self == .usb || self == .thunderbolt || self == .hdmi
+    }
+}
+
+public struct AudioOutputDevice: Identifiable, Sendable, Equatable {
+    public let id: AudioDeviceID
+    public let uid: String
+    public let name: String
+    public let transport: DeviceTransportKind
+    public let supportedSampleRates: [Double]
+    public let supportsIntegerMode: Bool
+    public let supportsHardwareVolume: Bool
+    public let isDefault: Bool
+
+    public init(
+        id: AudioDeviceID,
+        uid: String,
+        name: String,
+        transport: DeviceTransportKind,
+        supportedSampleRates: [Double],
+        supportsIntegerMode: Bool,
+        supportsHardwareVolume: Bool,
+        isDefault: Bool
+    ) {
+        self.id = id
+        self.uid = uid
+        self.name = name
+        self.transport = transport
+        self.supportedSampleRates = supportedSampleRates
+        self.supportsHardwareVolume = supportsHardwareVolume
+        self.supportsIntegerMode = supportsIntegerMode
+        self.isDefault = isDefault
+    }
+}
+
+/// Per-device audiophile playback strategy persisted by device UID.
+public struct DeviceAudioProfile: Codable, Sendable, Equatable {
+    public var deviceUID: String
+    public var exclusiveHogMode: Bool
+    public var integerMode: Bool
+    public var autoSampleRate: Bool
+    public var enableDoP: Bool
+    public var fixedVolumeBypass: Bool
+
+    public init(
+        deviceUID: String,
+        exclusiveHogMode: Bool,
+        integerMode: Bool,
+        autoSampleRate: Bool,
+        enableDoP: Bool,
+        fixedVolumeBypass: Bool
+    ) {
+        self.deviceUID = deviceUID
+        self.exclusiveHogMode = exclusiveHogMode
+        self.integerMode = integerMode
+        self.autoSampleRate = autoSampleRate
+        self.enableDoP = enableDoP
+        self.fixedVolumeBypass = fixedVolumeBypass
+    }
+
+    /// Hybrid smart default based on hardware transport type.
+    public static func smartDefault(for device: AudioOutputDevice) -> DeviceAudioProfile {
+        switch device.transport {
+        case .usb, .thunderbolt:
+            return DeviceAudioProfile(
+                deviceUID: device.uid,
+                exclusiveHogMode: true,
+                integerMode: device.supportsIntegerMode,
+                autoSampleRate: true,
+                enableDoP: true,
+                fixedVolumeBypass: !device.supportsHardwareVolume
+            )
+        case .hdmi:
+            return DeviceAudioProfile(
+                deviceUID: device.uid,
+                exclusiveHogMode: true,
+                integerMode: device.supportsIntegerMode,
+                autoSampleRate: true,
+                enableDoP: false,
+                fixedVolumeBypass: true
+            )
+        case .builtIn:
+            return DeviceAudioProfile(
+                deviceUID: device.uid,
+                exclusiveHogMode: false,
+                integerMode: false,
+                autoSampleRate: true,
+                enableDoP: false,
+                fixedVolumeBypass: false
+            )
+        case .bluetooth, .airPlay, .virtual, .unknown:
+            return DeviceAudioProfile(
+                deviceUID: device.uid,
+                exclusiveHogMode: false,
+                integerMode: false,
+                autoSampleRate: false,
+                enableDoP: false,
+                fixedVolumeBypass: false
+            )
+        }
+    }
+}
+
+public enum SignalPathPurity: String, Sendable, Equatable {
+    case bitPerfect = "比特完美直出"
+    case highQuality = "高解析直通"
+    case resampled = "重采样 / DSP 处理"
+}
+
+public struct SignalPathStep: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let purity: SignalPathPurity
+
+    public init(id: String, title: String, detail: String, purity: SignalPathPurity) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.purity = purity
+    }
+}
+
+public struct SignalPathSnapshot: Sendable, Equatable {
+    public let purity: SignalPathPurity
+    public let deviceName: String
+    public let deviceTransport: DeviceTransportKind
+    public let sourceRate: Int
+    public let outputRate: Int
+    public let sourceBits: Int
+    public let isHogActive: Bool
+    public let isIntegerActive: Bool
+    public let isDoPActive: Bool
+    public let isDSPActive: Bool
+    public let isFullMemoryPreload: Bool
+    public let steps: [SignalPathStep]
+
+    public static let idle = SignalPathSnapshot(
+        purity: .bitPerfect,
+        deviceName: "等待播放",
+        deviceTransport: .unknown,
+        sourceRate: 0,
+        outputRate: 0,
+        sourceBits: 0,
+        isHogActive: false,
+        isIntegerActive: false,
+        isDoPActive: false,
+        isDSPActive: false,
+        isFullMemoryPreload: false,
+        steps: []
+    )
+}
+
+public enum PlaybackState: String, Sendable, Equatable {
+    case stopped
+    case buffering
+    case playing
+    case paused
+}
+
+public enum ReplayGainMode: String, Codable, Sendable, CaseIterable {
+    case off = "关闭"
+    case track = "按曲目"
+    case album = "按专辑"
+}
+
+public enum SoxrUpsampleMode: String, Codable, Sendable, CaseIterable {
+    case autoOnly = "仅在硬件不支持时重采样"
+    case twoX = "2x 整数倍升频"
+    case fourX = "4x 整数倍升频"
+    case maxDAC = "升频至 DAC 最高采样率"
+}
+
+/// Describes a playable track (either local file or remote AudioByteSource) with optional CUE bounds.
+public struct PlayableTrackDescriptor: Sendable {
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let album: String
+    public let sourceOriginLabel: String // e.g. "本地无损", "NAS · SMB", "阿里云 OSS", "阿里云盘"
+    public let localFilePath: String?
+    public let remoteByteSourceFactory: (@Sendable () async throws -> AudioByteSource)?
+    public let filenameHint: String
+    public let cueStartFrame: Int64
+    public let cueEndFrame: Int64
+    public let replayGainTrackDB: Double?
+    public let replayGainAlbumDB: Double?
+    public let replayGainPeak: Double?
+
+    public init(
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+        sourceOriginLabel: String = "本地无损",
+        localFilePath: String? = nil,
+        remoteByteSourceFactory: (@Sendable () async throws -> AudioByteSource)? = nil,
+        filenameHint: String = "",
+        cueStartFrame: Int64 = 0,
+        cueEndFrame: Int64 = 0,
+        replayGainTrackDB: Double? = nil,
+        replayGainAlbumDB: Double? = nil,
+        replayGainPeak: Double? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.sourceOriginLabel = sourceOriginLabel
+        self.localFilePath = localFilePath
+        self.remoteByteSourceFactory = remoteByteSourceFactory
+        self.filenameHint = filenameHint.isEmpty
+            ? (localFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "\(title).flac")
+            : filenameHint
+        self.cueStartFrame = cueStartFrame
+        self.cueEndFrame = cueEndFrame
+        self.replayGainTrackDB = replayGainTrackDB
+        self.replayGainAlbumDB = replayGainAlbumDB
+        self.replayGainPeak = replayGainPeak
+    }
+
+    public var isDSDFile: Bool {
+        let ext = (filenameHint as NSString).pathExtension.lowercased()
+        return ext == "dsf" || ext == "dff"
+    }
+}

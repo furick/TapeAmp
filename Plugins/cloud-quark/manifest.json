@@ -1,0 +1,11 @@
+{
+  "id": "cloud-quark",
+  "name": "夸克网盘直连插件",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "直接浏览并无损流式播放夸克网盘中的音乐文件，凭证安全存于 macOS Keychain，自动注入 Referer/Cookie 实现 Range 精准拖拽。",
+  "entry": "main.js",
+  "extensionPoints": ["cloudSource"],
+  "allowedDomains": ["drive-pc.quark.cn", "pan.quark.cn", "*.quark.cn"],
+  "defaultEnabled": true
+}

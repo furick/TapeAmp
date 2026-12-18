@@ -1,0 +1,13 @@
+{
+  "id": "netease-comments",
+  "name": "网易云音乐热评 & 词图源",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "展示当前歌曲网易云精彩热评与最新评论，支持手动重选匹配、扫码登录、点赞及发表/回复评论，同时为 MusicTag 批量工作台提供网易云歌词与封面刮削。",
+  "entry": "main.js",
+  "extensionPoints": ["inspectorTab", "metadataProvider"],
+  "allowedDomains": ["music.163.com", "interface.music.163.com", "interface3.music.163.com"],
+  "tabTitle": "热评",
+  "tabIcon": "bubble.left.and.text.bubble.right",
+  "defaultEnabled": true
+}

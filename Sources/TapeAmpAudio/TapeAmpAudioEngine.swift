@@ -1,0 +1,1024 @@
+import Foundation
+import CoreAudio
+import CAudioBridge
+import TapeAmpSources
+
+/// High-level audiophile audio engine coordinating:
+/// - Local & Remote (`RemoteAVIOBridge`) FFmpeg PCM decoding + Native DSD (DSF/DFF + DoP/FIR)
+/// - Default Bounded Streaming Pipeline (~6MB RAM) + Optional Opt-In Full-Track Memory Preload
+/// - Sample-Accurate Gapless Next-Track Pre-Opening
+/// - 1-Click Pure Direct True Bypass DSP (PEQ / ReplayGain / libsoxr VHQ)
+/// - CoreAudio HAL Direct Output (Hog / Integer / Auto-SR / Hybrid Device Profiles / Anti-Blast Auto-Pause)
+/// - Read-Only Accelerating vDSP VU & Spectrum Metering
+public final class TapeAmpAudioEngine: @unchecked Sendable {
+    public struct StatusUpdate: Sendable {
+        public let state: PlaybackState
+        public let currentTime: Double
+        public let duration: Double
+        public let streamFormat: AudioStreamFormat?
+        public let signalPath: SignalPathSnapshot
+        public let trackId: String?
+        public let statusNotice: String?
+    }
+
+    public let deviceManager: CoreAudioDeviceManager
+    public let meterEngine: AudioMeterEngine
+    public let dspPipeline: DSPPipeline
+    private let halOutput: CoreAudioHALOutput
+
+    private let stateLock = NSLock()
+    private var _state: PlaybackState = .stopped
+    private var _volume: Float = 1.0
+    private var _selectedDeviceUID: String?
+    private var _fullMemoryPreloadEnabled: Bool = false // Default OFF to uphold ~20-35MB background RAM target!
+
+    // Dedicated playback/decode worker
+    private var workerThread: Thread?
+    private var playbackGeneration: UInt64 = 0
+    private var seekTargetSeconds: Double?
+    private var stopRequested: Bool = false
+    private var pausedFlag: Bool = false
+    private var currentTrack: PlayableTrackDescriptor?
+    private var nextGaplessTrack: PlayableTrackDescriptor?
+
+    // Callbacks
+    public var onStatusUpdate: (@Sendable (StatusUpdate) -> Void)?
+    public var onTrackFinished: (@Sendable (String, Bool) -> Void)? // (trackId, gaplessContinued)
+    public var onUnreachableRemoteTrack: (@Sendable (String, String) -> Void)? // (trackId, reason)
+    public var onError: (@Sendable (String) -> Void)?
+
+    public init(
+        deviceManager: CoreAudioDeviceManager = .shared,
+        meterEngine: AudioMeterEngine = AudioMeterEngine(),
+        dspConfig: DSPConfiguration = DSPConfiguration()
+    ) {
+        self.deviceManager = deviceManager
+        self.meterEngine = meterEngine
+        self.dspPipeline = DSPPipeline(config: dspConfig)
+        self.halOutput = CoreAudioHALOutput(deviceManager: deviceManager, ringBufferBytes: 2 * 1024 * 1024)
+
+        self.deviceManager.onActiveDeviceUnplugged = { [weak self] reason in
+            guard let self else { return }
+            self.pause()
+            self.emitNotice(reason)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    // MARK: - Settings & Device Selection
+
+    public var fullMemoryPreloadEnabled: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _fullMemoryPreloadEnabled }
+        set { stateLock.lock(); _fullMemoryPreloadEnabled = newValue; stateLock.unlock() }
+    }
+
+    public func syncVolumeFromHardware() -> Float {
+        if let dev = resolveOutputDevice(), let hw = deviceManager.getHardwareVolume(dev.id) {
+            stateLock.lock()
+            _volume = hw
+            stateLock.unlock()
+            return hw
+        }
+        return volume
+    }
+
+    public var volume: Float {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _volume }
+        set {
+            let clamped = max(0.0, min(1.0, newValue))
+            stateLock.lock()
+            _volume = clamped
+            stateLock.unlock()
+            if let dev = resolveOutputDevice() {
+                let profile = deviceManager.profile(for: dev)
+                if !profile.fixedVolumeBypass {
+                    _ = deviceManager.setHardwareVolume(dev.id, scalar: clamped)
+                }
+            }
+        }
+    }
+
+    public var state: PlaybackState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _state
+    }
+
+    public func selectOutputDevice(uid: String?) {
+        stateLock.lock()
+        _selectedDeviceUID = uid
+        let activeTrack = currentTrack
+        let wasPlaying = (_state == .playing)
+        stateLock.unlock()
+
+        if let track = activeTrack, wasPlaying {
+            // Re-open on new device seamlessly
+            play(track: track)
+        }
+    }
+
+    public func updateDSPConfig(_ config: DSPConfiguration) {
+        dspPipeline.updateConfig(config)
+    }
+
+    public func setNextGaplessTrack(_ track: PlayableTrackDescriptor?) {
+        stateLock.lock()
+        nextGaplessTrack = track
+        stateLock.unlock()
+    }
+
+    public func resolveOutputDevice() -> AudioOutputDevice? {
+        let devices = deviceManager.listOutputDevices()
+        stateLock.lock()
+        let desiredUID = _selectedDeviceUID
+        stateLock.unlock()
+        if let uid = desiredUID, let match = devices.first(where: { $0.uid == uid }) {
+            return match
+        }
+        return devices.first(where: { $0.isDefault }) ?? devices.first
+    }
+
+    // MARK: - Playback Transport
+
+    public func play(track: PlayableTrackDescriptor, startAtSeconds: Double = 0) {
+        stateLock.lock()
+        playbackGeneration &+= 1
+        let gen = playbackGeneration
+        stopRequested = false
+        pausedFlag = false
+        seekTargetSeconds = startAtSeconds > 0 ? startAtSeconds : nil
+        currentTrack = track
+        _state = .buffering
+        stateLock.unlock()
+
+        halOutput.flushRingBuffer()
+        meterEngine.reset()
+
+        emitStatus(state: .buffering, currentTime: startAtSeconds, duration: 0, format: nil, signalPath: .idle, trackId: track.id, notice: nil)
+
+        let thread = Thread { [weak self] in
+            self?.runDecodeLoop(initialTrack: track, generation: gen)
+        }
+        thread.name = "com.tapeamp.audio.decode"
+        thread.qualityOfService = .userInitiated
+        workerThread = thread
+        thread.start()
+    }
+
+    public func pause() {
+        stateLock.lock()
+        guard _state == .playing || _state == .buffering else {
+            stateLock.unlock()
+            return
+        }
+        pausedFlag = true
+        _state = .paused
+        let trackId = currentTrack?.id
+        stateLock.unlock()
+
+        halOutput.pauseHardware()
+        meterEngine.reset()
+        emitStatusUpdateOnlyState(.paused, trackId: trackId)
+    }
+
+    public func resume() {
+        stateLock.lock()
+        guard _state == .paused else {
+            stateLock.unlock()
+            return
+        }
+        pausedFlag = false
+        _state = .playing
+        let trackId = currentTrack?.id
+        stateLock.unlock()
+
+        _ = halOutput.resumeHardware()
+        emitStatusUpdateOnlyState(.playing, trackId: trackId)
+    }
+
+    public func togglePlayPause() {
+        switch state {
+        case .playing, .buffering: pause()
+        case .paused: resume()
+        case .stopped: break
+        }
+    }
+
+    public func seek(to seconds: Double) {
+        stateLock.lock()
+        seekTargetSeconds = max(0, seconds)
+        stateLock.unlock()
+        halOutput.flushRingBuffer()
+    }
+
+    public func stop() {
+        stateLock.lock()
+        playbackGeneration &+= 1
+        stopRequested = true
+        pausedFlag = false
+        _state = .stopped
+        currentTrack = nil
+        nextGaplessTrack = nil
+        stateLock.unlock()
+
+        halOutput.stopAndRelease()
+        halOutput.flushRingBuffer()
+        meterEngine.reset()
+        emitStatus(state: .stopped, currentTime: 0, duration: 0, format: nil, signalPath: .idle, trackId: nil, notice: nil)
+    }
+
+    // MARK: - Decode & Feeder Loop (Dedicated High-Priority Thread)
+
+    private final class OpenedStream {
+        let track: PlayableTrackDescriptor
+        let format: AudioStreamFormat
+        var ffmpegDecoder: OpaquePointer?
+        var avioBridge: RemoteAVIOBridge?
+        var avioOpaque: Unmanaged<RemoteAVIOBridge>?
+        var dsdDecoder: DSDDecoder?
+        var useDoP: Bool = false
+        // Optional full-track memory preload storage (only allocated when user explicitly enables it)
+        var preloadedPCM: Data?
+        var preloadCursorBytes: Int = 0
+
+        init(track: PlayableTrackDescriptor, format: AudioStreamFormat) {
+            self.track = track
+            self.format = format
+        }
+
+        deinit {
+            close()
+        }
+
+        func close() {
+            avioBridge?.cancel()
+            if let dec = ffmpegDecoder {
+                pd_decoder_close(dec)
+                ffmpegDecoder = nil
+            }
+            if let opaque = avioOpaque {
+                opaque.release()
+                avioOpaque = nil
+            }
+            avioBridge = nil
+            dsdDecoder = nil
+            preloadedPCM = nil
+        }
+    }
+
+    private func isCancelled(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopRequested || playbackGeneration != generation
+    }
+
+    private func runDecodeLoop(initialTrack: PlayableTrackDescriptor, generation: UInt64) {
+        defer {
+            if isCancelled(generation) {
+                // Only stop hardware if no newer playback generation took over
+                stateLock.lock()
+                let isLatest = (playbackGeneration == generation)
+                stateLock.unlock()
+                if isLatest {
+                    halOutput.stopAndRelease()
+                }
+            }
+        }
+
+        var activeTrack = initialTrack
+        var preopenedNext: OpenedStream?
+
+        while !isCancelled(generation) {
+            guard let device = resolveOutputDevice() else {
+                onError?("未找到可用的 macOS 音频输出设备")
+                return
+            }
+            let profile = deviceManager.profile(for: device)
+            deviceManager.startMonitoring(activeDeviceID: device.id)
+
+            // Open stream (or adopt pre-opened gapless stream!)
+            let stream: OpenedStream
+            if let pre = preopenedNext, pre.track.id == activeTrack.id {
+                stream = pre
+                preopenedNext = nil
+            } else {
+                preopenedNext?.close()
+                preopenedNext = nil
+                do {
+                    stream = try openStreamSync(track: activeTrack, device: device, profile: profile)
+                } catch {
+                    if !isCancelled(generation) {
+                        if case AudioSourceError.unreachableOffline(let reason) = error {
+                            onUnreachableRemoteTrack?(activeTrack.id, reason)
+                        } else if activeTrack.localFilePath == nil {
+                            onUnreachableRemoteTrack?(activeTrack.id, "\(activeTrack.sourceOriginLabel) 连接超时或离线")
+                        } else {
+                            onError?("无法打开音频《\(activeTrack.title)》: \(error.localizedDescription)")
+                        }
+                    }
+                    return
+                }
+            }
+
+            if isCancelled(generation) {
+                stream.close()
+                return
+            }
+
+            // Determine target sample rate & software vs hardware volume
+            let sourceRate = stream.format.sampleRate
+            let currentDevRate = deviceManager.currentNominalSampleRate(device.id)
+            let targetRate = dspPipeline.targetSampleRate(
+                sourceRate: sourceRate,
+                deviceSupportedRates: device.supportedSampleRates,
+                autoSampleRate: profile.autoSampleRate,
+                currentDeviceRate: currentDevRate,
+                isDoP: stream.useDoP
+            )
+
+            stateLock.lock()
+            let userVol = _volume
+            let wantPreload = _fullMemoryPreloadEnabled
+            stateLock.unlock()
+
+            let useHardwareOrFixedVol = profile.fixedVolumeBypass || device.supportsHardwareVolume
+            let softwareVol: Float = useHardwareOrFixedVol ? 1.0 : userVol
+            // NEVER overwrite the user's macOS hardware volume on track change!
+            // Hardware volume is adjusted ONLY when the user explicitly drags TapeAmp's volume control or uses macOS volume keys.
+
+            let rgLinear = dspPipeline.computeReplayGainLinear(
+                trackDB: activeTrack.replayGainTrackDB,
+                albumDB: activeTrack.replayGainAlbumDB,
+                peak: activeTrack.replayGainPeak
+            )
+
+            let bitExactPath = dspPipeline.isBitExactPassThrough(
+                sourceFormat: stream.format.sampleFormat,
+                sourceRate: sourceRate,
+                outputRate: targetRate,
+                softwareVolume: softwareVol,
+                replayGainLinear: rgLinear
+            )
+
+            let outputSampleFormat: AudioSampleFormat = bitExactPath ? stream.format.sampleFormat : .f32
+
+            // Configure & start CoreAudio HAL (skip restart if already running identical format for true gapless!)
+            let activeHAL: CoreAudioHALOutput.ActiveOutputConfig
+            if let existing = halOutput.activeConfig,
+               existing.deviceID == device.id,
+               abs(existing.sampleRate - Double(targetRate)) < 1.0,
+               existing.inputFormat == outputSampleFormat,
+               existing.channels >= stream.format.channels {
+                activeHAL = existing
+            } else {
+                do {
+                    activeHAL = try halOutput.configureAndStart(
+                        device: device,
+                        profile: profile,
+                        targetSampleRate: Double(targetRate),
+                        inputFormat: outputSampleFormat,
+                        channels: stream.format.channels,
+                        allowIntegerMode: bitExactPath
+                    )
+                } catch {
+                    stream.close()
+                    onError?(error.localizedDescription)
+                    return
+                }
+            }
+
+            // Optional opt-in Full-Track Memory Preload (only if user explicitly toggled ON and track <= 250MB PCM)
+            if wantPreload && !stream.format.isDSD, let dec = stream.ffmpegDecoder {
+                let estBytes = Int64(stream.format.durationSeconds * Double(sourceRate))
+                    * Int64(stream.format.channels * stream.format.sampleFormat.bytesPerSample)
+                if estBytes > 0 && estBytes <= 250 * 1024 * 1024 {
+                    stream.preloadedPCM = preloadEntirePCM(decoder: dec, format: stream.format, generation: generation)
+                }
+            }
+
+            let signalPath = buildSignalPath(
+                track: activeTrack,
+                format: stream.format,
+                hal: activeHAL,
+                device: device,
+                profile: profile,
+                bitExactPath: bitExactPath,
+                useDoP: stream.useDoP,
+                isFullPreload: stream.preloadedPCM != nil,
+                softwareVol: softwareVol
+            )
+
+            stateLock.lock()
+            _state = pausedFlag ? .paused : .playing
+            let effectiveState = _state
+            stateLock.unlock()
+
+            emitStatus(
+                state: effectiveState,
+                currentTime: 0,
+                duration: stream.format.durationSeconds,
+                format: stream.format,
+                signalPath: signalPath,
+                trackId: activeTrack.id,
+                notice: nil
+            )
+
+            // Decode loop (strictly bounded chunk size + lean ~0.25s ring fill so live EQ & seek respond instantly!)
+            let chunkFrames = 2048
+            let frameStride = stream.format.channels * stream.format.sampleFormat.bytesPerSample
+            var decodeBuf = Data(count: chunkFrames * frameStride)
+            var lastUIEmit: CFAbsoluteTime = 0
+            var eof = false
+            var remotePrefetchAttempted = false
+            var gaplessPreopenAttempted = false
+            var currentHALFormat = activeHAL.inputFormat
+
+            while !eof && !isCancelled(generation) {
+                // Handle pause cleanly
+                stateLock.lock()
+                let isPaused = pausedFlag
+                let pendingSeek = seekTargetSeconds
+                if pendingSeek != nil { seekTargetSeconds = nil }
+                let liveVol = _volume
+                stateLock.unlock()
+
+                if let targetSec = pendingSeek {
+                    performSeek(stream: stream, seconds: targetSec)
+                    dspPipeline.reset()
+                    emitStatus(
+                        state: isPaused ? .paused : .playing,
+                        currentTime: targetSec,
+                        duration: stream.format.durationSeconds,
+                        format: stream.format,
+                        signalPath: signalPath,
+                        trackId: activeTrack.id,
+                        notice: nil
+                    )
+                }
+
+                if isPaused {
+                    usleep(20_000)
+                    continue
+                }
+
+                // Keep ring buffer comfortably lean (~0.25s) so real-time EQ adjustments take effect within ~250ms!
+                let liveBytesPerSec = max(1, Int(activeHAL.sampleRate)) * stream.format.channels * currentHALFormat.bytesPerSample
+                let targetLeadBytes = max(49152, liveBytesPerSec / 4)
+                if halOutput.ringBufferAvailableRead >= targetLeadBytes || halOutput.ringBufferAvailableWrite < max(65536, chunkFrames * 8) {
+                    usleep(8_000)
+                    continue
+                }
+
+                // Read next decoded PCM / DoP chunk
+                let framesRead: Int
+                let chunkData: Data
+                let chunkFormat: AudioSampleFormat
+
+                if let preloaded = stream.preloadedPCM {
+                    let remain = preloaded.count - stream.preloadCursorBytes
+                    if remain <= 0 {
+                        framesRead = 0
+                        chunkData = Data()
+                        chunkFormat = stream.format.sampleFormat
+                    } else {
+                        let bytesToTake = min(remain, chunkFrames * frameStride)
+                        let aligned = (bytesToTake / frameStride) * frameStride
+                        chunkData = preloaded.subdata(in: stream.preloadCursorBytes..<(stream.preloadCursorBytes + aligned))
+                        stream.preloadCursorBytes += aligned
+                        framesRead = aligned / frameStride
+                        chunkFormat = stream.format.sampleFormat
+                    }
+                } else if let dsd = stream.dsdDecoder {
+                    let sem = DispatchSemaphore(value: 0)
+                    var dsdData = Data()
+                    var dsdFrames = 0
+                    Task.detached(priority: .userInitiated) {
+                        if stream.useDoP {
+                            if let dop = try? await dsd.readNextDoPFrames(), !dop.isEmpty {
+                                dsdFrames = dop.count / stream.format.channels
+                                dsdData = dop.withUnsafeBufferPointer { Data(buffer: $0) }
+                            }
+                        } else {
+                            if let pcm = try? await dsd.readNextPCMFloatFrames(), !pcm.isEmpty {
+                                dsdFrames = pcm.count / stream.format.channels
+                                dsdData = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
+                            }
+                        }
+                        sem.signal()
+                    }
+                    sem.wait()
+                    framesRead = dsdFrames
+                    chunkData = dsdData
+                    chunkFormat = stream.format.sampleFormat
+                } else if let dec = stream.ffmpegDecoder {
+                    let n = decodeBuf.withUnsafeMutableBytes { raw -> Int32 in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                        return pd_decoder_read_frames(dec, ptr, Int32(chunkFrames))
+                    }
+                    if n <= 0 {
+                        framesRead = 0
+                        chunkData = Data()
+                        chunkFormat = stream.format.sampleFormat
+                    } else {
+                        framesRead = Int(n)
+                        chunkData = decodeBuf.prefix(framesRead * frameStride)
+                        chunkFormat = stream.format.sampleFormat
+                    }
+                } else {
+                    framesRead = 0
+                    chunkData = Data()
+                    chunkFormat = stream.format.sampleFormat
+                }
+
+                if framesRead <= 0 {
+                    eof = true
+                    break
+                }
+
+                let liveSwVol: Float = useHardwareOrFixedVol ? 1.0 : liveVol
+                let liveRG = dspPipeline.computeReplayGainLinear(
+                    trackDB: activeTrack.replayGainTrackDB,
+                    albumDB: activeTrack.replayGainAlbumDB,
+                    peak: activeTrack.replayGainPeak
+                )
+                let processed = dspPipeline.process(
+                    inputData: chunkData,
+                    inputFormat: chunkFormat,
+                    frameCount: framesRead,
+                    channels: stream.format.channels,
+                    sourceRate: sourceRate,
+                    outputRate: Int(activeHAL.sampleRate),
+                    softwareVolume: liveSwVol,
+                    replayGainLinear: liveRG
+                )
+
+                // CRITICAL: If toggling Pure Direct <-> EQ switched output format (.s16 <-> .f32),
+                // atomically flush & switch CoreAudio HAL inputFormat so ZERO byte-misalignment clipping can ever occur!
+                if processed.format != currentHALFormat {
+                    halOutput.switchInputFormatSafely(processed.format)
+                    currentHALFormat = processed.format
+                }
+
+                // Read-only tap for VU / FFT meters (zero mutation of output buffer!)
+                if meterEngine.isEnabled && processed.frameCount > 0 {
+                    meterEngine.ingestReadOnly(
+                        data: processed.data,
+                        format: processed.format,
+                        frameCount: processed.frameCount,
+                        channels: stream.format.channels
+                    )
+                }
+
+                // Write processed bytes into lock-free CoreAudio ring buffer
+                var offset = 0
+                while offset < processed.data.count && !isCancelled(generation) {
+                    let slice = offset == 0 ? processed.data : processed.data.subdata(in: offset..<processed.data.count)
+                    let written = halOutput.writePCM(slice)
+                    offset += written
+                    if offset < processed.data.count {
+                        usleep(5_000)
+                    }
+                }
+
+                // Compute elapsed time & emit throttled UI progress (~10Hz)
+                let elapsed = currentElapsedSeconds(stream: stream, activeRate: activeHAL.sampleRate)
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastUIEmit >= 0.1 {
+                    lastUIEmit = now
+                    emitStatus(
+                        state: .playing,
+                        currentTime: elapsed,
+                        duration: stream.format.durationSeconds,
+                        format: stream.format,
+                        signalPath: signalPath,
+                        trackId: activeTrack.id,
+                        notice: nil
+                    )
+                }
+
+                // T - 15s Hybrid Queue Pre-Warm: pull first 1.5 MB of upcoming remote track into L2 Disk Cache
+                // (Eliminates 1-3s NAS/cloud cold-start stutter while keeping RAM strictly <= 6 MB!)
+                let remainingSec = stream.format.durationSeconds - elapsed
+                let shouldPrefetchRemote = !remotePrefetchAttempted
+                    && stream.format.durationSeconds > 5
+                    && (remainingSec <= 15.0 || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.75)
+                if shouldPrefetchRemote {
+                    remotePrefetchAttempted = true
+                    stateLock.lock()
+                    let upcoming = nextGaplessTrack
+                    stateLock.unlock()
+                    if let upcoming, upcoming.localFilePath == nil, let factory = upcoming.remoteByteSourceFactory {
+                        Task.detached(priority: .utility) {
+                            if let src = try? await factory() {
+                                _ = await RemoteStreamCache.shared.prefetchPrefix(source: src, bytes: 1_572_864)
+                            }
+                        }
+                    }
+                }
+
+                // Gapless lookahead: pre-open next queued track 10s before end (bounded <1MB overhead)
+                if !gaplessPreopenAttempted && stream.format.durationSeconds > 12 && remainingSec < 10.0 {
+                    gaplessPreopenAttempted = true
+                    stateLock.lock()
+                    let upcoming = nextGaplessTrack
+                    stateLock.unlock()
+                    if let upcoming {
+                        preopenedNext = try? openStreamSync(track: upcoming, device: device, profile: profile)
+                    }
+                }
+            }
+
+            let finishedTrackId = activeTrack.id
+            stream.close()
+
+            if isCancelled(generation) {
+                preopenedNext?.close()
+                return
+            }
+
+            // Check if a gapless next track is queued
+            stateLock.lock()
+            let nextTrack = nextGaplessTrack
+            nextGaplessTrack = nil
+            if let nextTrack {
+                currentTrack = nextTrack
+            }
+            stateLock.unlock()
+
+            if let nextTrack {
+                onTrackFinished?(finishedTrackId, true)
+                activeTrack = nextTrack
+                continue
+            } else {
+                // Drain remaining ring buffer cleanly before marking stopped
+                while halOutput.ringBufferAvailableRead > 0 && !isCancelled(generation) {
+                    usleep(15_000)
+                }
+                if !isCancelled(generation) {
+                    halOutput.stopAndRelease()
+                    stateLock.lock()
+                    _state = .stopped
+                    stateLock.unlock()
+                    meterEngine.reset()
+                    emitStatus(state: .stopped, currentTime: 0, duration: stream.format.durationSeconds, format: stream.format, signalPath: .idle, trackId: finishedTrackId, notice: nil)
+                    onTrackFinished?(finishedTrackId, false)
+                }
+                return
+            }
+        }
+    }
+
+    // MARK: - Stream Opening Helpers
+
+    private func openStreamSync(
+        track: PlayableTrackDescriptor,
+        device: AudioOutputDevice,
+        profile: DeviceAudioProfile
+    ) throws -> OpenedStream {
+        // 1. Handle Native DSD (.dsf / .dff)
+        if track.isDSDFile {
+            let byteSource = try resolveByteSourceSync(for: track)
+            let sem = DispatchSemaphore(value: 0)
+            var dsdResult: Result<DSDDecoder, Error>?
+            Task.detached {
+                do {
+                    let dec = try await DSDDecoder(byteSource: byteSource)
+                    dsdResult = .success(dec)
+                } catch {
+                    dsdResult = .failure(error)
+                }
+                sem.signal()
+            }
+            sem.wait()
+            let dsd = try dsdResult!.get()
+
+            let dopRate = dsd.header.dopPCMRate
+            let canDoP = profile.enableDoP
+                && profile.exclusiveHogMode
+                && dspPipeline.config.isPureDirectBypass
+                && !device.transport.isWireless
+                && device.supportedSampleRates.contains(where: { abs($0 - Double(dopRate)) < 1.0 })
+
+            let pcmOutRate = canDoP ? dopRate : max(44100, dsd.header.dsdSampleRate / 32)
+            let streamFmt = AudioStreamFormat(
+                sampleRate: pcmOutRate,
+                channels: dsd.header.channels,
+                bitsPerSample: canDoP ? 24 : 32,
+                sampleFormat: canDoP ? .dop24 : .f32,
+                codecName: dsd.header.container.rawValue.uppercased(),
+                durationSeconds: dsd.header.durationSeconds,
+                bitrate: Int64(dsd.header.dsdSampleRate * dsd.header.channels),
+                isDSD: true,
+                dsdMultiplier: dsd.header.dsdMultiplier
+            )
+            let opened = OpenedStream(track: track, format: streamFmt)
+            opened.dsdDecoder = dsd
+            opened.useDoP = canDoP
+            return opened
+        }
+
+        // 2. FFmpeg PCM decoder (Local File or Remote AudioByteSource via Custom AVIOContext)
+        var info = PDStreamInfo()
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let dec: OpaquePointer?
+        var avioBridge: RemoteAVIOBridge?
+        var avioOpaque: Unmanaged<RemoteAVIOBridge>?
+
+        if let localPath = track.localFilePath {
+            dec = pd_decoder_open_file(localPath, &info, &errBuf, errBuf.count)
+        } else {
+            let byteSource = try resolveByteSourceSync(for: track)
+            let bridge = RemoteAVIOBridge(source: byteSource)
+            let retained = Unmanaged.passRetained(bridge)
+            avioBridge = bridge
+            avioOpaque = retained
+            dec = pd_decoder_open_custom(
+                retained.toOpaque(),
+                RemoteAVIOBridge.readCallback,
+                RemoteAVIOBridge.seekCallback,
+                track.filenameHint,
+                &info,
+                &errBuf,
+                errBuf.count
+            )
+            if dec == nil {
+                retained.release()
+                avioOpaque = nil
+            }
+        }
+
+        guard let validDec = dec else {
+            let errMsg = String(cString: errBuf)
+            throw AudioSourceError.ioFailed(errMsg.isEmpty ? "FFmpeg 解码器打开失败" : errMsg)
+        }
+
+        if track.cueStartFrame > 0 || track.cueEndFrame > 0 {
+            pd_decoder_set_frame_window(validDec, track.cueStartFrame, track.cueEndFrame)
+        }
+
+        let effectiveDuration: Double
+        if track.cueEndFrame > track.cueStartFrame && info.sample_rate > 0 {
+            effectiveDuration = Double(track.cueEndFrame - track.cueStartFrame) / Double(info.sample_rate)
+        } else if track.cueStartFrame > 0 && info.sample_rate > 0 {
+            effectiveDuration = max(0, info.duration_seconds - Double(track.cueStartFrame) / Double(info.sample_rate))
+        } else {
+            effectiveDuration = info.duration_seconds
+        }
+
+        let sampleFmt: AudioSampleFormat
+        switch info.sample_format {
+        case PD_SAMPLE_S16: sampleFmt = .s16
+        case PD_SAMPLE_S32: sampleFmt = .s32
+        default: sampleFmt = .f32
+        }
+
+        let codecStr = withUnsafePointer(to: info.codec_name) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 64) { String(cString: $0) }
+        }
+
+        let streamFmt = AudioStreamFormat(
+            sampleRate: Int(info.sample_rate),
+            channels: Int(info.channels),
+            bitsPerSample: Int(info.bits_per_sample),
+            sampleFormat: sampleFmt,
+            codecName: codecStr.isEmpty ? "PCM" : codecStr,
+            durationSeconds: effectiveDuration,
+            bitrate: info.bitrate,
+            isDSD: false,
+            dsdMultiplier: 0
+        )
+
+        let opened = OpenedStream(track: track, format: streamFmt)
+        opened.ffmpegDecoder = validDec
+        opened.avioBridge = avioBridge
+        opened.avioOpaque = avioOpaque
+        return opened
+    }
+
+    private func resolveByteSourceSync(for track: PlayableTrackDescriptor) throws -> AudioByteSource {
+        if let localPath = track.localFilePath {
+            return try LocalFileByteSource(path: localPath)
+        }
+        guard let factory = track.remoteByteSourceFactory else {
+            throw AudioSourceError.notFound("缺少音频源")
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var result: Result<AudioByteSource, Error>?
+        Task.detached {
+            do {
+                let src = try await factory()
+                result = .success(src)
+            } catch {
+                result = .failure(error)
+            }
+            sem.signal()
+        }
+        // 1.5s fast-fail circuit breaker when remote NAS/cloud is offline so mixed queues never freeze!
+        let waitRes = sem.wait(timeout: .now() + 1.8)
+        if waitRes == .timedOut {
+            throw AudioSourceError.unreachableOffline("\(track.sourceOriginLabel) 当前离线，已自动跳过")
+        }
+        guard let finalRes = result else {
+            throw AudioSourceError.unreachableOffline("\(track.sourceOriginLabel) 无法连接")
+        }
+        return try finalRes.get()
+    }
+
+    private func preloadEntirePCM(decoder: OpaquePointer, format: AudioStreamFormat, generation: UInt64) -> Data? {
+        let chunkFrames = 8192
+        let stride = format.channels * format.sampleFormat.bytesPerSample
+        var temp = Data(count: chunkFrames * stride)
+        var full = Data()
+        while !isCancelled(generation) {
+            let n = temp.withUnsafeMutableBytes { raw -> Int32 in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return pd_decoder_read_frames(decoder, ptr, Int32(chunkFrames))
+            }
+            if n <= 0 { break }
+            full.append(temp.prefix(Int(n) * stride))
+        }
+        return full.isEmpty ? nil : full
+    }
+
+    private func performSeek(stream: OpenedStream, seconds: Double) {
+        if let preloaded = stream.preloadedPCM {
+            let frameStride = stream.format.channels * stream.format.sampleFormat.bytesPerSample
+            let targetFrame = Int(seconds * Double(stream.format.sampleRate))
+            let bytePos = max(0, min(preloaded.count, targetFrame * frameStride))
+            stream.preloadCursorBytes = (bytePos / frameStride) * frameStride
+        } else if let dsd = stream.dsdDecoder {
+            dsd.seek(toSeconds: seconds)
+        } else if let dec = stream.ffmpegDecoder {
+            let targetFrame = Int64(seconds * Double(stream.format.sampleRate))
+            _ = pd_decoder_seek_frame(dec, targetFrame)
+        }
+    }
+
+    private func currentElapsedSeconds(stream: OpenedStream, activeRate: Double) -> Double {
+        let bufferedSeconds = Double(halOutput.ringBufferAvailableRead)
+            / Double(max(1, Int(activeRate) * stream.format.channels * stream.format.sampleFormat.bytesPerSample))
+        let rawSeconds: Double
+        if stream.preloadedPCM != nil {
+            let stride = max(1, stream.format.channels * stream.format.sampleFormat.bytesPerSample)
+            rawSeconds = Double(stream.preloadCursorBytes / stride) / Double(max(1, stream.format.sampleRate))
+        } else if let dsd = stream.dsdDecoder {
+            rawSeconds = dsd.currentSeconds
+        } else if let dec = stream.ffmpegDecoder {
+            rawSeconds = Double(pd_decoder_current_frame(dec)) / Double(max(1, stream.format.sampleRate))
+        } else {
+            rawSeconds = 0
+        }
+        return max(0, min(stream.format.durationSeconds, rawSeconds - bufferedSeconds))
+    }
+
+    private func buildSignalPath(
+        track: PlayableTrackDescriptor,
+        format: AudioStreamFormat,
+        hal: CoreAudioHALOutput.ActiveOutputConfig,
+        device: AudioOutputDevice,
+        profile: DeviceAudioProfile,
+        bitExactPath: Bool,
+        useDoP: Bool,
+        isFullPreload: Bool,
+        softwareVol: Float
+    ) -> SignalPathSnapshot {
+        let rateMatched = abs(Double(format.sampleRate) - hal.sampleRate) < 1.0
+        let isTrueBitPerfect = bitExactPath && rateMatched && !device.transport.isWireless && (hal.isHogActive || !profile.exclusiveHogMode)
+
+        let purity: SignalPathPurity
+        if isTrueBitPerfect && (hal.isHogActive || hal.isIntegerActive || useDoP) {
+            purity = .bitPerfect
+        } else if rateMatched && bitExactPath && !device.transport.isWireless {
+            purity = .highQuality
+        } else {
+            purity = .resampled
+        }
+
+        var steps: [SignalPathStep] = [
+            SignalPathStep(
+                id: "source",
+                title: "音源输入 · \(track.sourceOriginLabel)",
+                detail: format.displayBadge,
+                purity: .bitPerfect
+            ),
+            SignalPathStep(
+                id: "buffer",
+                title: isFullPreload ? "整轨内存预加载" : "有界流式缓冲 (~6MB 低内存)",
+                detail: isFullPreload ? "全轨驻留 RAM · 0 磁盘抖动" : "无锁 SPSC 环 + 真无缝预读",
+                purity: .bitPerfect
+            )
+        ]
+
+        if useDoP {
+            steps.append(SignalPathStep(
+                id: "dop",
+                title: "DoP 原生 DSD 装帧",
+                detail: "0x05/0xFA 标记直通 @ \(Int(hal.sampleRate / 1000))kHz / 24-bit",
+                purity: .bitPerfect
+            ))
+        } else if bitExactPath {
+            steps.append(SignalPathStep(
+                id: "dsp",
+                title: "纯音直通 (True Bypass)",
+                detail: "0 浮点运算 · 原始比特零干预",
+                purity: .bitPerfect
+            ))
+        } else {
+            var dspParts: [String] = []
+            if !dspPipeline.config.isPureDirectBypass && dspPipeline.config.peqEnabled { dspParts.append("10段 PEQ") }
+            if !dspPipeline.config.isPureDirectBypass && dspPipeline.config.replayGainMode != .off { dspParts.append("ReplayGain") }
+            if !rateMatched { dspParts.append("libsoxr VHQ -> \(Int(hal.sampleRate))Hz") }
+            if abs(softwareVol - 1.0) > 0.001 { dspParts.append("软件音量 \(Int(softwareVol * 100))%") }
+            steps.append(SignalPathStep(
+                id: "dsp",
+                title: "DSP / 重采样处理",
+                detail: dspParts.isEmpty ? "32-bit 浮点通道" : dspParts.joined(separator: " + "),
+                purity: .resampled
+            ))
+        }
+
+        let outModeDetail: String
+        if device.transport.isWireless {
+            outModeDetail = "\(device.transport.rawValue) · 系统平滑回退模式"
+        } else {
+            var flags: [String] = []
+            if hal.isHogActive { flags.append("Hog 独占") }
+            if hal.isIntegerActive { flags.append("Integer 整数模式") }
+            flags.append("\(hal.physicalBitsPerChannel)-bit / \(String(format: "%.1f", hal.sampleRate / 1000.0))kHz")
+            outModeDetail = flags.joined(separator: " · ")
+        }
+
+        steps.append(SignalPathStep(
+            id: "output",
+            title: "CoreAudio HAL · \(device.name)",
+            detail: outModeDetail,
+            purity: purity
+        ))
+
+        return SignalPathSnapshot(
+            purity: purity,
+            deviceName: device.name,
+            deviceTransport: device.transport,
+            sourceRate: format.sampleRate,
+            outputRate: Int(hal.sampleRate),
+            sourceBits: format.bitsPerSample,
+            isHogActive: hal.isHogActive,
+            isIntegerActive: hal.isIntegerActive,
+            isDoPActive: useDoP,
+            isDSPActive: !bitExactPath,
+            isFullMemoryPreload: isFullPreload,
+            steps: steps
+        )
+    }
+
+    private func emitStatus(
+        state: PlaybackState,
+        currentTime: Double,
+        duration: Double,
+        format: AudioStreamFormat?,
+        signalPath: SignalPathSnapshot,
+        trackId: String?,
+        notice: String?
+    ) {
+        onStatusUpdate?(StatusUpdate(
+            state: state,
+            currentTime: currentTime,
+            duration: duration,
+            streamFormat: format,
+            signalPath: signalPath,
+            trackId: trackId,
+            statusNotice: notice
+        ))
+    }
+
+    private func emitStatusUpdateOnlyState(_ state: PlaybackState, trackId: String?) {
+        onStatusUpdate?(StatusUpdate(
+            state: state,
+            currentTime: -1,
+            duration: -1,
+            streamFormat: nil,
+            signalPath: .idle,
+            trackId: trackId,
+            statusNotice: nil
+        ))
+    }
+
+    private func emitNotice(_ notice: String) {
+        stateLock.lock()
+        let st = _state
+        let tid = currentTrack?.id
+        stateLock.unlock()
+        onStatusUpdate?(StatusUpdate(
+            state: st,
+            currentTime: -1,
+            duration: -1,
+            streamFormat: nil,
+            signalPath: .idle,
+            trackId: tid,
+            statusNotice: notice
+        ))
+    }
+}

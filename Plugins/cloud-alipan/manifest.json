@@ -1,0 +1,11 @@
+{
+  "id": "cloud-alipan",
+  "name": "阿里云盘直连插件",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "直接浏览并无损流式播放阿里云盘中的音乐文件，支持 RefreshToken 凭证安全存 Keychain、自动续签防过期直链及 Referer 注入。",
+  "entry": "main.js",
+  "extensionPoints": ["cloudSource"],
+  "allowedDomains": ["auth.aliyundrive.com", "api.aliyundrive.com", "api.alipan.com", "openapi.alipan.com", "*.aliyundrive.com", "*.alipan.com"],
+  "defaultEnabled": true
+}

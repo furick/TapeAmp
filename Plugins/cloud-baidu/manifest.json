@@ -1,0 +1,11 @@
+{
+  "id": "cloud-baidu",
+  "name": "百度网盘直连插件",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "直接浏览并流式播放百度网盘中的无损音乐（支持 OpenAPI access_token 或网页 Cookie），配合 TapeAmp 磁盘流缓存有效缓解限速抖动。",
+  "entry": "main.js",
+  "extensionPoints": ["cloudSource"],
+  "allowedDomains": ["pan.baidu.com", "d.pcs.baidu.com", "*.baidu.com"],
+  "defaultEnabled": true
+}
