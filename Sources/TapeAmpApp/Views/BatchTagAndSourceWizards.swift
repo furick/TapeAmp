@@ -480,8 +480,8 @@ public struct AddRemoteSourceSheet: View {
     @State private var selectedKind: RemoteSourceKind = .smb
     @State private var name: String = ""
     @State private var endpointURL: String = "smb://192.168.1.10/Music"
-    @State private var host: String = "192.168.1.10"
-    @State private var port: String = "22"
+    @State private var host: String = ""
+    @State private var port: String = ""
     @State private var username: String = ""
     @State private var secret: String = ""
     @State private var rootPath: String = "/"
@@ -517,6 +517,7 @@ public struct AddRemoteSourceSheet: View {
                 .onChange(of: selectedKind) { _, newKind in applyKindDefaults(newKind) }
 
                 TextField("显示名称", text: $name, prompt: Text("例如：群晖无损音乐 / 阿里云盘 HiFi"))
+                    .accessibilityIdentifier("remoteSourceNameField")
 
                 if selectedKind == .dlna {
                     HStack {
@@ -584,8 +585,11 @@ public struct AddRemoteSourceSheet: View {
                     TextField("远程音乐目录", text: $rootPath)
                 } else {
                     TextField(endpointLabel, text: $endpointURL)
-                    TextField("用户名（可选 / Jellyfin 留空则直接填 API Key）", text: $username)
-                    SecureField("密码 / Token / API Key", text: $secret)
+                        .accessibilityIdentifier("remoteSourceEndpointField")
+                    TextField("用户名（可选 / SMB 留空将使用系统钥匙串）", text: $username)
+                        .accessibilityIdentifier("remoteSourceUsernameField")
+                    SecureField(selectedKind == .smb ? "密码（可选，留空自动使用 macOS 钥匙串）" : "密码 / Token / API Key", text: $secret)
+                        .accessibilityIdentifier("remoteSourceSecretField")
                     if selectedKind == .webdav || selectedKind == .openlist {
                         TextField("起始目录路径", text: $rootPath)
                     }
@@ -600,7 +604,9 @@ public struct AddRemoteSourceSheet: View {
                 HStack {
                     Image(systemName: testSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundColor(testSucceeded ? .green : .orange)
-                    Text(testStatus).font(.system(size: 12))
+                    Text(testStatus)
+                        .font(.system(size: 12))
+                        .accessibilityIdentifier("remoteSourceTestStatus")
                     Spacer()
                 }
                 .padding(.horizontal, 16)
@@ -614,10 +620,12 @@ public struct AddRemoteSourceSheet: View {
                     Text(isTesting ? "连接测试中..." : "测试连接")
                 }
                 .disabled(isTesting)
+                .accessibilityIdentifier("testRemoteSourceButton")
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存音源") { saveSource() }
                     .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("saveRemoteSourceButton")
             }
             .padding(14)
         }
@@ -656,6 +664,9 @@ public struct AddRemoteSourceSheet: View {
 
     private func applyKindDefaults(_ kind: RemoteSourceKind) {
         testStatus = nil
+        host = ""
+        port = ""
+        rootPath = "/"
         includeInUnifiedLibrary = RemoteSourceConfig.defaultIncludeInLibrary(for: kind)
         switch kind {
         case .smb: endpointURL = "smb://192.168.1.10/Music"; name = "NAS (SMB)"
@@ -672,13 +683,39 @@ public struct AddRemoteSourceSheet: View {
     }
 
     private func buildConfig(id: String = UUID().uuidString) -> RemoteSourceConfig {
-        RemoteSourceConfig(
+        let trimmedEndpoint = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost: String
+        let resolvedPort: Int
+
+        switch selectedKind {
+        case .sftp:
+            resolvedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            resolvedPort = Int(port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
+        case .smb, .nfs:
+            if let parsed = try? NetFSMountSource.parseEndpoint(trimmedEndpoint, kind: selectedKind), !parsed.isLocalPath {
+                resolvedHost = parsed.host
+                resolvedPort = parsed.port ?? 0
+            } else {
+                resolvedHost = ""
+                resolvedPort = 0
+            }
+        default:
+            if let url = URL(string: trimmedEndpoint), let h = url.host {
+                resolvedHost = h
+                resolvedPort = url.port ?? 0
+            } else {
+                resolvedHost = ""
+                resolvedPort = 0
+            }
+        }
+
+        return RemoteSourceConfig(
             id: id,
             name: name.isEmpty ? selectedKind.rawValue : name,
             kind: selectedKind,
-            endpointURL: endpointURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            host: host.trimmingCharacters(in: .whitespacesAndNewlines),
-            port: Int(port) ?? 22,
+            endpointURL: trimmedEndpoint,
+            host: resolvedHost,
+            port: resolvedPort,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             rootPath: rootPath.isEmpty ? "/" : rootPath,
             bucket: bucket.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -707,14 +744,11 @@ public struct AddRemoteSourceSheet: View {
         testStatus = nil
         let tmpId = "test-\(UUID().uuidString)"
         let cfg = buildConfig(id: tmpId)
-        KeychainStore.shared.set(secret, forKey: cfg.secretKeyRef)
+        let manager = store.remoteManager
+        let secretValue = secret
         Task {
-            defer { KeychainStore.shared.delete(forKey: cfg.secretKeyRef) }
             do {
-                guard let provider = store.remoteManager.provider(for: cfg) else {
-                    throw AudioSourceError.protocolError("无法创建音源驱动")
-                }
-                let msg = try await provider.testConnection()
+                let msg = try await manager.testConnection(for: cfg, secret: secretValue)
                 testSucceeded = true
                 testStatus = msg
             } catch {

@@ -113,8 +113,8 @@ public enum NativeTagReaderWriter {
         if ext == "wav" {
             // O(1) RIFF chunk walker: skips straight over giant PCM `data` chunk to read exact trailing `id3 ` & `LIST/INFO` chunks!
             var wavMeta = parseWAVViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
-            if wavMeta.lyrics.isEmpty, let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
-                wavMeta.lyrics = sidecar
+            if let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
+                wavMeta.lyrics = LyricsEngine.preferredLyrics(embedded: wavMeta.lyrics, sidecar: sidecar)
             }
             if !wavMeta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
                 wavMeta.hasEmbeddedArtwork = true
@@ -132,8 +132,8 @@ public enum NativeTagReaderWriter {
             if mp4Meta.sampleRate == 0 || mp4Meta.duration <= 0 {
                 probeViaFFmpeg(path: path, ext: ext, into: &mp4Meta)
             }
-            if mp4Meta.lyrics.isEmpty, let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
-                mp4Meta.lyrics = sidecar
+            if let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
+                mp4Meta.lyrics = LyricsEngine.preferredLyrics(embedded: mp4Meta.lyrics, sidecar: sidecar)
             }
             if !mp4Meta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
                 mp4Meta.hasEmbeddedArtwork = true
@@ -169,9 +169,9 @@ public enum NativeTagReaderWriter {
             probeViaFFmpeg(path: path, ext: ext, into: &meta)
         }
 
-        // Check sidecar .lrc if embedded lyrics empty
-        if meta.lyrics.isEmpty, let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
-            meta.lyrics = sidecar
+        // Prefer synced sidecar .lrc over missing or unsynced embedded USLT lyrics
+        if let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
+            meta.lyrics = LyricsEngine.preferredLyrics(embedded: meta.lyrics, sidecar: sidecar)
         }
 
         if !meta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
@@ -190,7 +190,8 @@ public enum NativeTagReaderWriter {
     /// Low-bandwidth Remote Range Header-Only tag reader (reads <= 128KB head + optional 32KB tail; NEVER downloads full file!).
     public static func readRemoteHeaderOnly(
         byteSource: AudioByteSource,
-        includeArtwork: Bool = false
+        includeArtwork: Bool = false,
+        pathHint: String? = nil
     ) async -> AudioTagMetadata {
         let filename = byteSource.filenameHint
         let ext = (filename as NSString).pathExtension.lowercased()
@@ -212,7 +213,7 @@ public enum NativeTagReaderWriter {
             ext: ext,
             includeArtwork: includeArtwork
         )
-        applyFilenameFallback(&meta, filename: filename, ext: ext)
+        applyFilenameFallback(&meta, filename: filename, ext: ext, filePath: pathHint)
         return meta
     }
 
@@ -710,7 +711,8 @@ public enum NativeTagReaderWriter {
 
     private static func parseID3v1(_ tailData: Data, into meta: inout AudioTagMetadata) {
         guard tailData.count >= 128 else { return }
-        let v1 = tailData.suffix(128)
+        // Copy suffix slice into zero-indexed Data to prevent out-of-bounds crash on non-zero startIndex!
+        let v1 = Data(tailData.suffix(128))
         guard v1.prefix(3) == Data("TAG".utf8) else { return }
         let t = EncodingFixer.decodeRawBytes(v1.subdata(in: 3..<33))
         let a = EncodingFixer.decodeRawBytes(v1.subdata(in: 33..<63))
@@ -1753,22 +1755,43 @@ public enum NativeTagReaderWriter {
         return ext.uppercased()
     }
 
-    private static func hasSidecarArtwork(near audioURL: URL) -> Bool {
-        let dir = audioURL.deletingLastPathComponent()
-        let candidates = ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "Cover.jpg", "Folder.jpg"]
-        return candidates.contains { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+    public static func hasSidecarArtwork(near audioURL: URL) -> Bool {
+        sidecarArtworkURL(near: audioURL) != nil
     }
 
-    private static func findSidecarArtwork(near audioURL: URL) -> Data? {
+    private static func sidecarArtworkURL(near audioURL: URL) -> URL? {
         let dir = audioURL.deletingLastPathComponent()
+        let fm = FileManager.default
         let candidates = ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "Cover.jpg", "Folder.jpg"]
         for c in candidates {
             let u = dir.appendingPathComponent(c)
-            if FileManager.default.fileExists(atPath: u.path), let data = try? Data(contentsOf: u) {
-                return data
+            if fm.fileExists(atPath: u.path) {
+                return u
+            }
+        }
+        // Fallback for Windows Media Player / legacy music folders (`AlbumArt_{...}_Large.jpg`, `AlbumArtSmall.jpg`)
+        if let items = try? fm.contentsOfDirectory(atPath: dir.path) {
+            let artImages = items.filter { name in
+                guard !name.hasPrefix(".") else { return false }
+                let low = name.lowercased()
+                guard low.hasSuffix(".jpg") || low.hasSuffix(".jpeg") || low.hasSuffix(".png") else { return false }
+                return low.hasPrefix("albumart")
+            }.sorted { a, b in
+                let aLarge = a.lowercased().contains("large")
+                let bLarge = b.lowercased().contains("large")
+                if aLarge != bLarge { return aLarge }
+                return a.localizedStandardCompare(b) == .orderedAscending
+            }
+            if let first = artImages.first {
+                return dir.appendingPathComponent(first)
             }
         }
         return nil
+    }
+
+    private static func findSidecarArtwork(near audioURL: URL) -> Data? {
+        guard let u = sidecarArtworkURL(near: audioURL) else { return nil }
+        return try? Data(contentsOf: u)
     }
 
     private static func syncsafeInt(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Int {

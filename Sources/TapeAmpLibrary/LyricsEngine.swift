@@ -163,4 +163,20 @@ public enum LyricsEngine {
         guard FileManager.default.fileExists(atPath: lrcURL.path) else { return nil }
         return try? EncodingFixer.decodeTextFile(at: lrcURL)
     }
+
+    /// Resolves the best lyrics between embedded tags and a sidecar `.lrc`:
+    /// - Uses sidecar when embedded is empty.
+    /// - Prefers a timestamp-synced sidecar `.lrc` over unsynced plain-text embedded `USLT` lyrics.
+    public static func preferredLyrics(embedded: String, sidecar: String?) -> String {
+        guard let sidecar, !sidecar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return embedded
+        }
+        if embedded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return sidecar
+        }
+        if !parse(embedded).isSynced && parse(sidecar).isSynced {
+            return sidecar
+        }
+        return embedded
+    }
 }

@@ -719,6 +719,7 @@ public struct TrackListTableView: View {
                                 TrackRowItemView(
                                     track: track,
                                     index: idx + 1,
+                                    resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
                                     isCurrent: store.currentTrack?.id == track.id,
                                     isPlaying: store.playbackState == .playing,
                                     isSelected: store.selectedTrackIDs.contains(track.id),
@@ -768,6 +769,7 @@ public struct TrackListTableView: View {
 private struct TrackRowItemView: View {
     let track: TrackRecord
     let index: Int
+    let resolvedLocalAudioPath: String?
     let isCurrent: Bool
     let isPlaying: Bool
     let isSelected: Bool
@@ -805,7 +807,7 @@ private struct TrackRowItemView: View {
             HStack(spacing: 10) {
                 AsyncArtworkView(
                     artworkKey: track.artworkKey,
-                    localAudioPath: track.originType == .local ? track.filePath : nil,
+                    localAudioPath: resolvedLocalAudioPath,
                     remoteCoverURL: track.remoteDirectURL.flatMap(URL.init(string:)),
                     size: 36,
                     cornerRadius: 6
@@ -1074,6 +1076,7 @@ public struct PlayHistoryView: View {
                             PlayHistoryRowItemView(
                                 entry: entry,
                                 index: idx + 1,
+                                resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
                                 isCurrent: store.currentTrack?.id == track.id,
                                 isPlaying: store.playbackState == .playing,
                                 isSelected: store.selectedTrackIDs.contains(track.id),
@@ -1121,6 +1124,7 @@ public struct PlayHistoryView: View {
 private struct PlayHistoryRowItemView: View {
     let entry: PlayHistoryEntry
     let index: Int
+    let resolvedLocalAudioPath: String?
     let isCurrent: Bool
     let isPlaying: Bool
     let isSelected: Bool
@@ -1152,7 +1156,7 @@ private struct PlayHistoryRowItemView: View {
             HStack(spacing: 10) {
                 AsyncArtworkView(
                     artworkKey: track.artworkKey,
-                    localAudioPath: track.originType == .local ? track.filePath : nil,
+                    localAudioPath: resolvedLocalAudioPath,
                     remoteCoverURL: track.remoteDirectURL.flatMap(URL.init(string:)),
                     size: 36,
                     cornerRadius: 6
@@ -1472,6 +1476,7 @@ public struct RemoteSourceBrowserView: View {
                     .tint(palette.accent)
                     .controlSize(.small)
                     .disabled(isIndexing)
+                    .accessibilityIdentifier("syncRemoteDirectoryButton")
                 }
             }
             .padding(.horizontal, 14)
@@ -1618,7 +1623,7 @@ public struct RemoteSourceBrowserView: View {
             do {
                 guard let provider = store.remoteManager.provider(for: sourceConfig) else { return }
                 let count = try await store.scanner.indexRemoteDirectory(provider: provider, rootPath: currentPath)
-                _ = store.remoteManager.toggleIndexedPath(sourceId: sourceConfig.id, path: currentPath)
+                _ = store.remoteManager.addIndexedPath(sourceId: sourceConfig.id, path: currentPath)
                 store.showTemporaryBanner("已同步 \(count) 首曲目至曲库")
                 store.refreshLibraryState()
             } catch {

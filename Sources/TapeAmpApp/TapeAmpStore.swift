@@ -297,15 +297,50 @@ public final class TapeAmpStore: ObservableObject {
         ((isPlayerWindowVisible && !isWindowOccluded) || isMiniPlayerVisible) && playbackState == .playing
     }
 
-    public init(dbPath: String? = nil, artworkCache: ArtworkCache = .shared) throws {
-        self.database = try LibraryDatabase(path: dbPath)
-        self.artworkCache = artworkCache
+    public init(dbPath: String? = nil, artworkCache: ArtworkCache? = nil, dataDirectory: URL? = nil) throws {
+        let resolvedDataDir: URL?
+        if let dataDirectory {
+            resolvedDataDir = dataDirectory
+        } else if let envDir = ProcessInfo.processInfo.environment["TAPEAMP_DATA_DIR"], !envDir.isEmpty {
+            resolvedDataDir = URL(fileURLWithPath: envDir, isDirectory: true)
+        } else {
+            resolvedDataDir = nil
+        }
+
+        if let dir = resolvedDataDir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let effectiveDBPath = dbPath ?? resolvedDataDir?.appendingPathComponent("library.sqlite").path
+        let effectiveArtworkCache: ArtworkCache
+        if let artworkCache {
+            effectiveArtworkCache = artworkCache
+        } else if let dir = resolvedDataDir {
+            effectiveArtworkCache = ArtworkCache(diskDirectory: dir.appendingPathComponent("Covers", isDirectory: true))
+        } else {
+            effectiveArtworkCache = .shared
+        }
+
+        let effectiveRemoteManager: RemoteSourceManager
+        if let dir = resolvedDataDir {
+            let isolatedKeychain = KeychainStore(service: "com.tapeamp.app.isolated.\(dir.lastPathComponent)")
+            effectiveRemoteManager = RemoteSourceManager(
+                storageURL: dir.appendingPathComponent("remote_sources.json"),
+                keychain: isolatedKeychain,
+                cache: RemoteStreamCache.shared
+            )
+        } else {
+            effectiveRemoteManager = RemoteSourceManager(cache: RemoteStreamCache.shared)
+        }
+
+        self.database = try LibraryDatabase(path: effectiveDBPath)
+        self.artworkCache = effectiveArtworkCache
         self.streamCache = RemoteStreamCache.shared
         self.scanner = StreamingFolderScanner(database: database)
-        self.remoteManager = RemoteSourceManager(cache: streamCache)
+        self.remoteManager = effectiveRemoteManager
         self.reachabilityMonitor = SourceReachabilityMonitor.shared
         self.pluginHost = PluginHost(database: database)
-        self.batchTagEngine = BatchTagEngine(database: database, artworkCache: artworkCache)
+        self.batchTagEngine = BatchTagEngine(database: database, artworkCache: effectiveArtworkCache)
         self.audioEngine = TapeAmpAudioEngine()
 
         var actionBridge: ((RemoteMediaAction) -> Void)?
@@ -1411,13 +1446,34 @@ public final class TapeAmpStore: ObservableObject {
 
     // MARK: - Artwork & Lyrics
 
+    /// Non-blocking helper returning a local VFS path for local tracks OR already-mounted SMB/NFS tracks.
+    public func resolvedLocalAudioPath(for track: TrackRecord) -> String? {
+        if track.originType == .local {
+            return track.filePath
+        }
+        guard let mounted = remoteManager.provider(for: track.sourceId) as? MountedFileResolvingProvider else {
+            return nil
+        }
+        return mounted.resolvedLocalFilePath(forRemotePath: track.filePath)
+    }
+
     private func loadArtworkForCurrentTrack(_ track: TrackRecord) {
         let trackID = track.id
+        let remoteMgr = self.remoteManager
         Task {
+            var localPath: String? = track.originType == .local ? track.filePath : nil
+            if localPath == nil,
+               track.originType == .remote,
+               let mounted = remoteMgr.provider(for: track.sourceId) as? MountedFileResolvingProvider {
+                localPath = mounted.resolvedLocalFilePath(forRemotePath: track.filePath)
+                if localPath == nil {
+                    localPath = try? await mounted.resolveMountedLocalFilePath(forRemotePath: track.filePath)
+                }
+            }
             let remoteURL = track.remoteDirectURL.flatMap(URL.init(string:))
             let img = await artworkCache.loadImage(
                 key: track.artworkKey,
-                localAudioPath: track.originType == .local ? track.filePath : nil,
+                localAudioPath: localPath,
                 remoteCoverURL: track.originType == .remote ? remoteURL : nil,
                 bucket: .player
             )
@@ -1436,7 +1492,7 @@ public final class TapeAmpStore: ObservableObject {
             }
             let pal = await artworkCache.loadPalette(
                 key: track.artworkKey,
-                localAudioPath: track.originType == .local ? track.filePath : nil
+                localAudioPath: localPath
             )
             guard self.currentTrack?.id == trackID else { return }
             withAnimation(.easeInOut(duration: 0.55)) {
@@ -1460,12 +1516,26 @@ public final class TapeAmpStore: ObservableObject {
         let trackID = track.id
         let isLocal = track.originType == .local
         let filePath = track.filePath
+        let sourceId = track.sourceId
         let db = self.database
+        let remoteMgr = self.remoteManager
 
         Task.detached(priority: .userInitiated) { [weak self] in
             var raw = db.fetchTrack(id: trackID)?.embeddedLyrics ?? ""
-            if raw.isEmpty && isLocal {
-                raw = LyricsEngine.loadSidecarLyrics(forAudioFilePath: filePath) ?? ""
+            if raw.isEmpty || !LyricsEngine.parse(raw).isSynced {
+                let sidecar: String?
+                if isLocal {
+                    sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: filePath)
+                } else if let mounted = remoteMgr.provider(for: sourceId) as? MountedFileResolvingProvider {
+                    var localMounted = mounted.resolvedLocalFilePath(forRemotePath: filePath)
+                    if localMounted == nil {
+                        localMounted = try? await mounted.resolveMountedLocalFilePath(forRemotePath: filePath)
+                    }
+                    sidecar = localMounted.flatMap { LyricsEngine.loadSidecarLyrics(forAudioFilePath: $0) }
+                } else {
+                    sidecar = nil
+                }
+                raw = LyricsEngine.preferredLyrics(embedded: raw, sidecar: sidecar)
             }
             let finalRaw = raw
             await MainActor.run { [weak self] in

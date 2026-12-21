@@ -21,7 +21,9 @@ dist/
 .vscode/
 .idea/
 
-# Local Personal Agent Notes & Logs
+# Local Personal Agent Notes, Secrets & Logs
+.env
+.env.*
 AGENTS.local.md
 CLAUDE.local.md
 *.log

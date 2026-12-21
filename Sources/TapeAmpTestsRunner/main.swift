@@ -696,6 +696,19 @@ func runV2Tests() async {
         try assertTrue(prop.hasChanges, "Repaired proposal must report hasChanges")
     }
 
+    await runTest("NetFSMountSource URL & Subpath Parsing, Chinese Share Encoding & Reachability Port Isolation") {
+        try testNetFSAndReachabilityHelpers()
+    }
+
+    await runTest("RemoteSourceManager Idempotent Indexed Path & Mounted SMB Deep Scan + Sidecar .lrc/Cover") {
+        try await testMountedSMBDeepScanAndSidecars()
+    }
+
+    if let smbURL = ProcessInfo.processInfo.environment["TAPEAMP_TEST_SMB_URL"],
+       !smbURL.isEmpty {
+        await runLiveSMBVerificationSuite(shareRootURL: smbURL)
+    }
+
     if let scrapeDir = ProcessInfo.processInfo.environment["TAPEAMP_SCRAPE_TEST_DIR"],
        !scrapeDir.isEmpty,
        FileManager.default.fileExists(atPath: scrapeDir) {
@@ -1094,6 +1107,536 @@ func testShuffleGaplessDeterminism() throws {
         playingTrackId: repeatOnePlanned
     )
     try assertEqual(repeatOneResolved, 7, "repeat .one must stay at exact currentIndex")
+}
+
+// ============================================================================
+// [6] SMB / NetFS Unit Tests & Optional Env-Driven Live NAS Verification Suite
+// ============================================================================
+
+func testNetFSAndReachabilityHelpers() throws {
+    // 1. Standard SMB share root
+    let p1 = try NetFSMountSource.parseEndpoint("smb://10.0.0.5/Music", kind: .smb)
+    try assertEqual(p1.isLocalPath, false)
+    try assertEqual(p1.host, "10.0.0.5")
+    try assertEqual(p1.shareName, "Music")
+    try assertEqual(p1.subpath, "")
+    try assertEqual(p1.mountURL?.absoluteString, "smb://10.0.0.5/Music")
+
+    // 2. Chinese SMB share + nested subpath (prevents Samba status=80!)
+    let p2 = try NetFSMountSource.parseEndpoint("smb://10.0.0.5/音乐/流行精选", kind: .smb)
+    try assertEqual(p2.host, "10.0.0.5")
+    try assertEqual(p2.shareName, "音乐")
+    try assertEqual(p2.subpath, "流行精选")
+    try assertEqual(p2.mountURL?.absoluteString, "smb://10.0.0.5/%E9%9F%B3%E4%B9%90")
+
+    // 3. Pre-encoded SMB URL must not double-encode
+    let p3 = try NetFSMountSource.parseEndpoint("smb://10.0.0.5/%E9%9F%B3%E4%B9%90/Sub%20Dir/CD1", kind: .smb)
+    try assertEqual(p3.shareName, "音乐")
+    try assertEqual(p3.subpath, "Sub Dir/CD1")
+    try assertEqual(p3.mountURL?.absoluteString, "smb://10.0.0.5/%E9%9F%B3%E4%B9%90")
+
+    // 4. Bare SMB host without share name must throw invalidURL
+    var threwMissingShare = false
+    do {
+        _ = try NetFSMountSource.parseEndpoint("smb://10.0.0.5", kind: .smb)
+    } catch AudioSourceError.invalidURL {
+        threwMissingShare = true
+    }
+    try assertTrue(threwMissingShare, "Bare smb://host without share name must throw invalidURL")
+
+    // 5. NFS export keeps full export path
+    let p4 = try NetFSMountSource.parseEndpoint("nfs://10.0.0.5/fs/1001/nfs", kind: .nfs)
+    try assertEqual(p4.host, "10.0.0.5")
+    try assertEqual(p4.mountURL?.absoluteString, "nfs://10.0.0.5/fs/1001/nfs")
+    try assertEqual(p4.subpath, "")
+
+    // 6. Direct mounted /Volumes path bypass
+    let p5 = try NetFSMountSource.parseEndpoint("/Volumes/Music", kind: .smb)
+    try assertTrue(p5.isLocalPath, "Direct /Volumes path must set isLocalPath")
+    try assertEqual(p5.localPath, "/Volumes/Music")
+
+    // 7. Reachability probe endpoint ignores leaked SFTP host="192.168.1.10" & port=22!
+    let legacySMB = RemoteSourceConfig(
+        name: "SMB",
+        kind: .smb,
+        endpointURL: "smb://10.0.0.9/音乐/流行精选",
+        host: "192.168.1.10",
+        port: 22
+    )
+    let resolvedSMB = SourceReachabilityMonitor.resolveProbeEndpoint(for: legacySMB)
+    try assertEqual(resolvedSMB.host, "10.0.0.9", "SMB reachability must extract host from endpointURL")
+    try assertEqual(resolvedSMB.port, 445, "SMB reachability must default to port 445, never leaked port 22")
+
+    let legacyNFS = RemoteSourceConfig(
+        name: "NFS",
+        kind: .nfs,
+        endpointURL: "nfs://10.0.0.9/export/music",
+        host: "192.168.1.10",
+        port: 22
+    )
+    let resolvedNFS = SourceReachabilityMonitor.resolveProbeEndpoint(for: legacyNFS)
+    try assertEqual(resolvedNFS.host, "10.0.0.9")
+    try assertEqual(resolvedNFS.port, 2049, "NFS reachability must default to port 2049, never leaked port 22")
+
+    let customSFTP = RemoteSourceConfig(name: "SFTP", kind: .sftp, host: "10.0.0.9", port: 2222)
+    let resolvedSFTP = SourceReachabilityMonitor.resolveProbeEndpoint(for: customSFTP)
+    try assertEqual(resolvedSFTP.host, "10.0.0.9")
+    try assertEqual(resolvedSFTP.port, 2222)
+
+    // 8. Regression test: ID3v1 tag at end of 32KB tailData must not crash on non-zero slice startIndex!
+    var tail32K = Data(repeating: 0, count: 32 * 1024)
+    let v1Start = tail32K.count - 128
+    tail32K.replaceSubrange(v1Start..<(v1Start + 3), with: Data("TAG".utf8))
+    tail32K.replaceSubrange((v1Start + 3)..<(v1Start + 11), with: Data("TestSong".utf8))
+    tail32K.replaceSubrange((v1Start + 33)..<(v1Start + 43), with: Data("TestArtist".utf8))
+    tail32K.replaceSubrange((v1Start + 63)..<(v1Start + 72), with: Data("TestAlbum".utf8))
+    tail32K.replaceSubrange((v1Start + 93)..<(v1Start + 97), with: Data("2011".utf8))
+    let parsedV1 = NativeTagReaderWriter.parseHeaderAndTail(
+        headData: Data(),
+        tailData: tail32K,
+        fileSize: 4_000_000,
+        filename: "fallback.mp3",
+        ext: "mp3",
+        includeArtwork: false
+    )
+    try assertEqual(parsedV1.title, "TestSong", "ID3v1 title from 32KB tail slice must decode safely")
+    try assertEqual(parsedV1.artist, "TestArtist")
+    try assertEqual(parsedV1.album, "TestAlbum")
+    try assertEqual(parsedV1.year, 2011)
+}
+
+func testMountedSMBDeepScanAndSidecars() async throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_smb_unit_\(UUID().uuidString)")
+    let nested = dir.appendingPathComponent("L1/L2/L3/L4", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Create synthetic audio + sidecar .lrc + WMP-style AlbumArt*Large.jpg at depth 4
+    let wavURL = nested.appendingPathComponent("DeepTrack.wav")
+    try makeSyntheticWAV(at: wavURL.path, durationSeconds: 1.5)
+    let lrcURL = nested.appendingPathComponent("DeepTrack.lrc")
+    try "[00:00.50]Hello from depth four\n[00:01.20]Synced lyric line".write(to: lrcURL, atomically: true, encoding: .utf8)
+    let coverURL = nested.appendingPathComponent("AlbumArt_{TEST-UUID}_Large.jpg")
+    let coverPNG = try makeSyntheticCoverPNG(.fourSidedWhiteArt)
+    try coverPNG.write(to: coverURL)
+
+    // Test RemoteSourceManager.addIndexedPath idempotency
+    let storageURL = dir.appendingPathComponent("remote_sources.json")
+    let kc = KeychainStore(service: "com.tapeamp.unit.\(UUID().uuidString)")
+    let mgr = RemoteSourceManager(storageURL: storageURL, keychain: kc)
+    let cfg = RemoteSourceConfig(id: "smb-local-fixture", name: "Fixture SMB", kind: .smb, endpointURL: dir.path)
+    mgr.upsert(cfg, secret: nil)
+    try assertTrue(mgr.addIndexedPath(sourceId: cfg.id, path: "/"), "First addIndexedPath must return true")
+    try assertTrue(!mgr.addIndexedPath(sourceId: cfg.id, path: "/"), "Second addIndexedPath must be idempotent (false)")
+    try assertEqual(mgr.config(id: cfg.id)?.indexedPaths, ["/"])
+
+    // Test depth-4 remote scan + sidecar .lrc + AlbumArt*Large cover discovery
+    let db = try LibraryDatabase(path: dir.appendingPathComponent("lib.sqlite").path)
+    let scanner = StreamingFolderScanner(database: db)
+    guard let prov = mgr.provider(for: cfg) as? NetFSMountSource else {
+        throw TestFailure(message: "Expected NetFSMountSource provider")
+    }
+    let count = try await scanner.indexRemoteDirectory(provider: prov, rootPath: "/", maxDepth: 6)
+    try assertEqual(count, 1, "Depth-4 nested audio must be discovered with maxDepth=6")
+
+    let tracks = db.fetchAllTracks()
+    try assertEqual(tracks.count, 1)
+    let fullTrack = db.fetchTrack(id: tracks[0].id)!
+    try assertTrue(fullTrack.hasArtwork, "AlbumArt*Large sidecar must mark hasArtwork=true")
+    let parsedLrc = LyricsEngine.parse(fullTrack.embeddedLyrics)
+    try assertTrue(parsedLrc.isSynced && parsedLrc.lines.count == 2, "Sidecar .lrc must be ingested during mounted SMB scan")
+    let preferred = LyricsEngine.preferredLyrics(embedded: "Plain unsynced lyrics\nLine 2", sidecar: "[00:01.00]Synced override")
+    try assertTrue(LyricsEngine.parse(preferred).isSynced, "Synced sidecar .lrc must override unsynced embedded USLT lyrics")
+
+    // Verify non-blocking local path resolution + artwork extraction
+    let resolved = prov.resolvedLocalFilePath(forRemotePath: fullTrack.filePath)
+    try assertEqual(resolved, wavURL.path)
+    let artData = NativeTagReaderWriter.extractArtworkData(localPath: resolved!)
+    try assertTrue((artData?.count ?? 0) > 100, "extractArtworkData must load AlbumArt*Large sidecar")
+}
+
+/// Optional live SMB integration verification (TC-02 .. TC-08), strictly env-driven (zero hardcoded IPs or secrets!).
+func runLiveSMBVerificationSuite(shareRootURL: String) async {
+    print("\n[6] Live SMB NAS Integration Verification (TC-02 ~ TC-08)")
+    let env = ProcessInfo.processInfo.environment
+    let smbUser = env["TAPEAMP_TEST_SMB_USER"] ?? ""
+    let smbPass = env["TAPEAMP_TEST_SMB_PASS"] ?? ""
+    let sampleSub = env["TAPEAMP_TEST_SMB_SAMPLE_SUBPATH"] ?? ""
+    let losslessSub = env["TAPEAMP_TEST_SMB_LOSSLESS_SUBPATH"] ?? ""
+
+    let isolatedKC = KeychainStore(service: "com.tapeamp.smb.live.\(UUID().uuidString)")
+    let rootCfg = RemoteSourceConfig(
+        id: "live-smb-root",
+        name: "Live SMB Root",
+        kind: .smb,
+        endpointURL: shareRootURL,
+        username: smbUser
+    )
+    if !smbPass.isEmpty {
+        isolatedKC.set(smbPass, forKey: rootCfg.secretKeyRef)
+    }
+    let rootProvider = NetFSMountSource(config: rootCfg, keychain: isolatedKC)
+
+    let sampleURL = sampleSub.isEmpty ? shareRootURL : "\(shareRootURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/\(sampleSub)"
+    let sampleCfg = RemoteSourceConfig(
+        id: "live-smb-sample",
+        name: "Live SMB Sample",
+        kind: .smb,
+        endpointURL: sampleURL,
+        username: smbUser
+    )
+    if !smbPass.isEmpty {
+        isolatedKC.set(smbPass, forKey: sampleCfg.secretKeyRef)
+    }
+    let sampleProvider = NetFSMountSource(config: sampleCfg, keychain: isolatedKC)
+
+    defer {
+        _ = sampleProvider.unmountIfOwned()
+        _ = rootProvider.unmountIfOwned()
+        isolatedKC.delete(forKey: rootCfg.secretKeyRef)
+        isolatedKC.delete(forKey: sampleCfg.secretKeyRef)
+    }
+
+    // TC-02: Online & Offline Reachability Probe
+    await runTest("TC-02 SMB Reachability Probe (Online SMB:445 & Unreachable Fast-Fail <= 2.0s)") {
+        let tOnline = CFAbsoluteTimeGetCurrent()
+        let onlineState = await SourceReachabilityMonitor.shared.probe(config: rootCfg)
+        let dtOnlineMs = (CFAbsoluteTimeGetCurrent() - tOnline) * 1000
+        try assertEqual(onlineState, .online, "Online SMB host must probe .online")
+
+        // Use closed local port (immune to Clash/Surge TUN fake-IP) + unreachable RFC1918 LAN IP
+        let refusedCfg = RemoteSourceConfig(name: "Refused SMB", kind: .smb, endpointURL: "smb://127.0.0.1:44501/Music", host: "192.168.1.10", port: 22)
+        let tRef = CFAbsoluteTimeGetCurrent()
+        let refusedState = await SourceReachabilityMonitor.shared.probe(config: refusedCfg)
+        let dtRefMs = (CFAbsoluteTimeGetCurrent() - tRef) * 1000
+        try assertEqual(refusedState, .offline, "Refused SMB port must probe .offline")
+        try assertTrue(dtRefMs < 500, "Refused SMB probe must fast-fail < 500ms, took \(Int(dtRefMs)) ms")
+
+        let offlineCfg = RemoteSourceConfig(name: "Offline LAN SMB", kind: .smb, endpointURL: "smb://192.168.254.254/Music", host: "192.168.1.10", port: 22)
+        let tOff = CFAbsoluteTimeGetCurrent()
+        let offlineState = await SourceReachabilityMonitor.shared.probe(config: offlineCfg)
+        let dtOffMs = (CFAbsoluteTimeGetCurrent() - tOff) * 1000
+        try assertEqual(offlineState, .offline, "Unreachable LAN SMB host must probe .offline")
+        try assertTrue(dtOffMs < 2200, "Offline LAN probe must fast-fail < 2.2s, took \(Int(dtOffMs)) ms")
+        print(String(format: "     📡 Online: %.1f ms | Refused: %.1f ms | LAN Timeout: %.1f ms", dtOnlineMs, dtRefMs, dtOffMs))
+    }
+
+    // TC-03: Mount Root & Subpath Splitting + Warm Reuse + Bad-Password Error Handling
+    await runTest("TC-03 NetFSMountSource Share Root + Subpath Mount, Warm Reuse & Auth-Error Guard") {
+        // Verify wrong explicit password produces clear localized mountFailed message
+        let badCfg = RemoteSourceConfig(id: "live-smb-badpass", name: "Bad Pass", kind: .smb, endpointURL: shareRootURL, username: smbUser)
+        isolatedKC.set("__invalid_probe_password__", forKey: badCfg.secretKeyRef)
+        defer { isolatedKC.delete(forKey: badCfg.secretKeyRef) }
+        let badProv = NetFSMountSource(config: badCfg, keychain: isolatedKC)
+        var gotAuthFail = false
+        do {
+            _ = try await badProv.ensureMounted()
+        } catch AudioSourceError.mountFailed(let msg) {
+            gotAuthFail = msg.contains("认证失败") || msg.contains("80")
+        }
+        try assertTrue(gotAuthFail, "Invalid SMB password must surface clear Chinese auth-failure error")
+
+        let rootURL = try await rootProvider.ensureMounted()
+        try assertTrue(FileManager.default.fileExists(atPath: rootURL.path), "Mounted root path must exist")
+        let subURL = try await sampleProvider.ensureMounted()
+        try assertTrue(FileManager.default.fileExists(atPath: subURL.path), "Mounted subpath must exist")
+        if !sampleSub.isEmpty {
+            try assertEqual(subURL.lastPathComponent, sampleSub, "Subpath mount must resolve inside share root")
+        }
+        let tWarm = CFAbsoluteTimeGetCurrent()
+        _ = try await sampleProvider.ensureMounted()
+        let dtWarmMs = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
+        try assertTrue(dtWarmMs < 200, "Warm mount reuse must be < 200ms, got \(dtWarmMs) ms")
+        print(String(format: "     💾 Mounted root: %@ | subpath: %@ | warm reuse: %.1f ms | auth-error guard: OK", rootURL.path, subURL.path, dtWarmMs))
+    }
+
+    // TC-04 & TC-05: Sample Set Listing, Indexing, FTS5, Idempotency, Lyrics & Artwork
+    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_smb_live_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var sampleTrackRecords: [TrackRecord] = []
+    await runTest("TC-04 SMB Sample Set Listing, SQLite Indexing, FTS5 Search & Re-Index Idempotency") {
+        let entries = try await sampleProvider.listDirectory(path: "/")
+        let audioEntries = entries.filter { !$0.isDirectory && $0.isSupportedAudioFile }
+        try assertTrue(!audioEntries.isEmpty, "Expected audio entries in sample SMB directory")
+
+        let db = try LibraryDatabase(path: tempDir.appendingPathComponent("sample.sqlite").path)
+        let scanner = StreamingFolderScanner(database: db)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let firstCount = try await scanner.indexRemoteDirectory(provider: sampleProvider, rootPath: "/")
+        let dtScan = CFAbsoluteTimeGetCurrent() - t0
+        try assertTrue(firstCount >= audioEntries.count, "Indexed count (\(firstCount)) must be >= top-level audio count (\(audioEntries.count))")
+
+        // Idempotent second sync must not duplicate track rows
+        _ = try await scanner.indexRemoteDirectory(provider: sampleProvider, rootPath: "/")
+        let all = db.fetchAllTracks()
+        try assertEqual(all.count, firstCount, "Re-indexing same SMB directory must not duplicate rows")
+        sampleTrackRecords = all.compactMap { db.fetchTrack(id: $0.id) }
+
+        if let firstWord = all.first?.title.split(separator: " ").first.map(String.init), !firstWord.isEmpty {
+            let tFts = CFAbsoluteTimeGetCurrent()
+            let hits = db.searchTracks(query: firstWord)
+            let dtFtsMs = (CFAbsoluteTimeGetCurrent() - tFts) * 1000
+            try assertTrue(!hits.isEmpty, "FTS5 search for '\(firstWord)' must return hits")
+            try assertTrue(dtFtsMs < 50, "FTS5 search must be < 50ms, took \(dtFtsMs) ms")
+            print(String(format: "     📚 Sample indexed: %d tracks in %.2fs | FTS5('%@')=%d hits in %.2f ms", firstCount, dtScan, firstWord, hits.count, dtFtsMs))
+        }
+    }
+
+    await runTest("TC-05 SMB Sidecar .lrc Lyrics, Artwork Extraction & Dominant Palette") {
+        let tracksWithLrc = sampleTrackRecords.filter { !$0.embeddedLyrics.isEmpty }
+        var syncedCount = 0
+        for t in tracksWithLrc {
+            let parsed = LyricsEngine.parse(t.embeddedLyrics)
+            if parsed.isSynced && !parsed.lines.isEmpty {
+                syncedCount += 1
+            }
+        }
+        try assertTrue(syncedCount > 0, "Expected at least 1 synced .lrc track in SMB sample directory")
+
+        let artCache = ArtworkCache(diskDirectory: tempDir.appendingPathComponent("covers"))
+        var extractedCovers = 0
+        for t in sampleTrackRecords.prefix(8) {
+            if let localPath = sampleProvider.resolvedLocalFilePath(forRemotePath: t.filePath),
+               let img = await artCache.loadImage(key: t.artworkKey, localAudioPath: localPath, bucket: .player) {
+                let pal = await artCache.loadPalette(key: t.artworkKey, localAudioPath: localPath)
+                if img.size.width > 0 && (pal.primaryR + pal.primaryG + pal.primaryB) >= 0 {
+                    extractedCovers += 1
+                }
+            }
+        }
+        try assertTrue(extractedCovers > 0, "Expected at least 1 cover image extracted from SMB sample tracks")
+        print("     🎨 Synced .lrc tracks: \(syncedCount)/\(sampleTrackRecords.count) | Extracted covers: \(extractedCovers)/\(min(8, sampleTrackRecords.count))")
+    }
+
+    // Collect up to 3 representative lossless entries (distinct extensions where possible) from losslessSub
+    var sampledLosslessEntries: [(RemoteEntry, String)] = []
+    if !losslessSub.isEmpty {
+        let losslessRoot = "/\(losslessSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+        if let topDirs = try? await rootProvider.listDirectory(path: losslessRoot) {
+            var seenExts: Set<String> = []
+            func findSamples(dirPath: String, depth: Int) async {
+                guard sampledLosslessEntries.count < 3, depth <= 4 else { return }
+                guard let items = try? await rootProvider.listDirectory(path: dirPath) else { return }
+                for item in items where !item.isDirectory && item.isSupportedAudioFile {
+                    let ext = (item.name as NSString).pathExtension.lowercased()
+                    if ["flac", "wav", "ape", "m4a", "alac", "dsf", "dff", "wv", "aiff"].contains(ext) && !seenExts.contains(ext) {
+                        seenExts.insert(ext)
+                        sampledLosslessEntries.append((item, ext))
+                        if sampledLosslessEntries.count >= 3 { return }
+                    }
+                }
+                for item in items where item.isDirectory {
+                    await findSamples(dirPath: item.path, depth: depth + 1)
+                    if sampledLosslessEntries.count >= 3 { return }
+                }
+            }
+            for sub in topDirs.filter(\.isDirectory).prefix(12) {
+                await findSamples(dirPath: sub.path, depth: 1)
+                if sampledLosslessEntries.count >= 3 { break }
+            }
+        }
+    }
+
+    // TC-06: Multi-Format Decode & Bit-Exact PCM SHA-256 Parity
+    await runTest("TC-06 SMB Multi-Format Decode & 100% Bit-Exact PCM SHA-256 Parity") {
+        var targets: [(provider: NetFSMountSource, entry: RemoteEntry, label: String)] = []
+        if let sampleEntries = try? await sampleProvider.listDirectory(path: "/"),
+           let firstAudio = sampleEntries.first(where: { !$0.isDirectory && $0.isSupportedAudioFile }) {
+            targets.append((sampleProvider, firstAudio, "sample/\(firstAudio.name)"))
+        }
+        for (e, ext) in sampledLosslessEntries {
+            targets.append((rootProvider, e, "lossless(\(ext))/\(e.name)"))
+        }
+        try assertTrue(!targets.isEmpty, "Need at least 1 audio file for decode verification")
+
+        for item in targets {
+            let localPath = try await item.provider.resolveMountedLocalFilePath(forRemotePath: item.entry.path)
+            let byteSrc = try await item.provider.openByteSource(for: item.entry)
+            let ext = (item.entry.name as NSString).pathExtension.lowercased()
+            if ext == "dsf" || ext == "dff" {
+                let dsd = try await DSDDecoder(byteSource: byteSrc)
+                try assertTrue(dsd.header.dsdSampleRate > 0 && dsd.header.channels > 0, "DSD header invalid")
+                print("     💿 Decoded DSD: \(item.label) (\(dsd.header.dsdSampleRate) Hz, \(dsd.header.channels)ch)")
+            } else {
+                let localHash = decodeFirstFramesHash(path: localPath)
+                let remoteHash = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: item.entry.name)
+                try assertEqual(remoteHash, localHash, "Bit-exact PCM SHA-256 mismatch on \(item.label)")
+                print("     ✅ Bit-Exact PCM parity: \(item.label)")
+            }
+        }
+    }
+
+    // TC-07: Random Seek (25% / 75%), T-15s Prefetch & Offline Fast-Fail Circuit Breaker
+    await runTest("TC-07 SMB Random Seek (25%/75%), T-15s Disk Prefetch & Offline Fast-Fail") {
+        let seekEntry: (NetFSMountSource, RemoteEntry)
+        if let firstLossless = sampledLosslessEntries.first(where: { $0.1 != "dsf" && $0.1 != "dff" }) {
+            seekEntry = (rootProvider, firstLossless.0)
+        } else if let sampleEntries = try? await sampleProvider.listDirectory(path: "/"),
+                  let firstAudio = sampleEntries.first(where: { !$0.isDirectory && $0.isSupportedAudioFile }) {
+            seekEntry = (sampleProvider, firstAudio)
+        } else {
+            throw TestFailure(message: "No audio entry available for seek test")
+        }
+
+        let byteSrc = try await seekEntry.0.openByteSource(for: seekEntry.1)
+        let bridge = RemoteAVIOBridge(source: byteSrc)
+        let retained = Unmanaged.passRetained(bridge)
+        var info = PDStreamInfo()
+        var errBuf = [CChar](repeating: 0, count: 256)
+        guard let dec = pd_decoder_open_custom(
+            retained.toOpaque(),
+            RemoteAVIOBridge.readCallback,
+            RemoteAVIOBridge.seekCallback,
+            seekEntry.1.name,
+            &info,
+            &errBuf,
+            errBuf.count
+        ) else {
+            retained.release()
+            throw TestFailure(message: "Failed to open SMB stream for seek: \(String(cString: errBuf))")
+        }
+        defer {
+            pd_decoder_close(dec)
+            retained.release()
+        }
+
+        let dur = max(4.0, info.duration_seconds)
+        let sr = Double(max(1, info.sample_rate))
+        for frac in [0.25, 0.75] {
+            let targetFrame = Int64(dur * frac * sr)
+            let tSeek = CFAbsoluteTimeGetCurrent()
+            let ok = pd_decoder_seek_frame(dec, targetFrame)
+            var buf = [UInt8](repeating: 0, count: 4096 * 8)
+            let readFrames = pd_decoder_read_frames(dec, &buf, 4096)
+            let dtSeekMs = (CFAbsoluteTimeGetCurrent() - tSeek) * 1000
+            try assertEqual(ok, 0, "Seek to \(Int(frac * 100))% must succeed")
+            try assertTrue(readFrames > 0, "Must decode frames after seek")
+            try assertTrue(dtSeekMs < 1000, "Seek latency should be < 1000ms, got \(Int(dtSeekMs)) ms")
+        }
+
+        // T-15s Prefetch into L2 Disk Cache with 0 L1 RAM bloat
+        let cacheDir = tempDir.appendingPathComponent("stream_cache")
+        let cache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: cacheDir)
+        let pulled = await cache.prefetchPrefix(source: byteSrc, bytes: 1_572_864)
+        try assertTrue(pulled > 0, "Prefetch must pull leading bytes")
+        try assertTrue(cache.hasCachedPrefix(sourceId: byteSrc.identifier, minChunks: 1), "hasCachedPrefix must report true")
+        try assertEqual(cache.currentMemoryUsageBytes(), 0, "Disk-preferred prefetch must keep L1 RAM at 0")
+
+        // Offline mount fast-fail check (use unreachable RFC1918 LAN IP, immune to TUN fake-IP)
+        let offlineCfg = RemoteSourceConfig(id: "offline-test", name: "Offline", kind: .smb, endpointURL: "smb://192.168.254.254/Music")
+        let offlineProv = NetFSMountSource(config: offlineCfg, keychain: isolatedKC)
+        let tFail = CFAbsoluteTimeGetCurrent()
+        var threwOffline = false
+        do {
+            _ = try await offlineProv.ensureMounted()
+        } catch AudioSourceError.unreachableOffline {
+            threwOffline = true
+        }
+        let dtFailMs = (CFAbsoluteTimeGetCurrent() - tFail) * 1000
+        try assertTrue(threwOffline, "Offline SMB ensureMounted must throw unreachableOffline")
+        try assertTrue(dtFailMs < 2200, "Offline SMB fast-fail must finish < 2.2s, got \(Int(dtFailMs)) ms")
+        print(String(format: "     ⏩ Seek 25%%/75%% OK | Prefetched: %d KB (0 B RAM) | Offline fast-fail: %.1f ms", pulled / 1024, dtFailMs))
+    }
+
+    // TC-08: Bounded Large Lossless Library Stress Test (Top-level list + First 3 subdirs, <= 100 tracks, <= 30s)
+    if !losslessSub.isEmpty {
+        await runTest("TC-08 Bounded Large Lossless Stress (All Top Dirs + First 3 Subdirs / Max 100 Tracks / Header-Only)") {
+            let losslessRoot = "/\(losslessSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            let tList = CFAbsoluteTimeGetCurrent()
+            let topItems = try await rootProvider.listDirectory(path: losslessRoot)
+            let dtListMs = (CFAbsoluteTimeGetCurrent() - tList) * 1000
+            let subdirs = topItems.filter(\.isDirectory)
+            try assertTrue(!subdirs.isEmpty, "Expected subdirectories inside lossless root")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("lossless.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            let memBefore = currentPhysicalMemoryMB()
+            let tScan = CFAbsoluteTimeGetCurrent()
+            var totalIndexed = 0
+            let trackBudget = 100
+
+            for sub in subdirs.prefix(3) {
+                let remaining = trackBudget - totalIndexed
+                if remaining <= 0 || (CFAbsoluteTimeGetCurrent() - tScan) > 25.0 { break }
+                let n = try await scanner.indexRemoteDirectory(
+                    provider: rootProvider,
+                    rootPath: sub.path,
+                    maxDepth: 6,
+                    maxTracks: remaining
+                )
+                totalIndexed += n
+            }
+            let dtScan = CFAbsoluteTimeGetCurrent() - tScan
+            let memAfter = currentPhysicalMemoryMB()
+            try assertTrue(totalIndexed > 0, "Expected lossless tracks indexed from first 3 subdirs")
+            try assertTrue(memAfter < 100.0, "Physical memory RSS must stay < 100 MB, got \(String(format: "%.1f", memAfter)) MB")
+
+            // Verify header-only byte budget on up to 5 indexed tracks
+            let sampleTracks = Array(db.fetchAllTracks().prefix(5))
+            var maxHeaderBytes = 0
+            for t in sampleTracks {
+                let entry = RemoteEntry(id: t.id, name: (t.filePath as NSString).lastPathComponent, path: t.filePath, isDirectory: false, size: t.fileSize)
+                let baseSrc = try await rootProvider.openByteSource(for: entry)
+                let counter = CountingByteSource(wrapping: baseSrc)
+                _ = await NativeTagReaderWriter.readRemoteHeaderOnly(byteSource: counter, includeArtwork: false, pathHint: t.filePath)
+                maxHeaderBytes = max(maxHeaderBytes, counter.bytesRead)
+                try assertTrue(counter.bytesRead <= 170 * 1024, "Header-only scan read too much (\(counter.bytesRead) B) for \(t.filePath)")
+            }
+
+            print(String(format: "     📦 Top dirs: %d (%.1f ms) | Indexed: %d tracks (first 3 dirs) in %.2fs | Max header read: %d KB | RSS: %.1f -> %.1f MB",
+                         subdirs.count, dtListMs, totalIndexed, dtScan, maxHeaderBytes / 1024, memBefore, memAfter))
+        }
+    }
+}
+
+final class CountingByteSource: AudioByteSource, @unchecked Sendable {
+    private let base: AudioByteSource
+    private let lock = NSLock()
+    private var _bytesRead: Int = 0
+
+    init(wrapping base: AudioByteSource) { self.base = base }
+    var identifier: String { base.identifier }
+    var filenameHint: String { base.filenameHint }
+    var totalSize: Int64? { base.totalSize }
+    var supportsRangeSeek: Bool { base.supportsRangeSeek }
+    var bytesRead: Int { lock.withLock { _bytesRead } }
+
+    func read(offset: Int64, length: Int) async throws -> Data {
+        let d = try await base.read(offset: offset, length: length)
+        lock.withLock { _bytesRead += d.count }
+        return d
+    }
+}
+
+func decodeRemoteFirstFramesHash(byteSource: AudioByteSource, filenameHint: String) throws -> SHA256Digest {
+    let bridge = RemoteAVIOBridge(source: byteSource)
+    let retained = Unmanaged.passRetained(bridge)
+    var info = PDStreamInfo()
+    var errBuf = [CChar](repeating: 0, count: 256)
+    guard let dec = pd_decoder_open_custom(
+        retained.toOpaque(),
+        RemoteAVIOBridge.readCallback,
+        RemoteAVIOBridge.seekCallback,
+        filenameHint,
+        &info,
+        &errBuf,
+        errBuf.count
+    ) else {
+        retained.release()
+        throw TestFailure(message: "Failed to open remote stream \(filenameHint): \(String(cString: errBuf))")
+    }
+    defer {
+        pd_decoder_close(dec)
+        retained.release()
+    }
+    let stride = Int(info.channels) * (info.sample_format == PD_SAMPLE_S16 ? 2 : 4)
+    var buf = Data(count: 8192 * max(4, stride))
+    let n = buf.withUnsafeMutableBytes { raw in
+        pd_decoder_read_frames(dec, raw.bindMemory(to: UInt8.self).baseAddress!, 8192)
+    }
+    return SHA256.hash(data: buf.prefix(max(0, Int(n)) * stride))
 }
 
 sem.wait()

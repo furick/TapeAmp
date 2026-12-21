@@ -925,8 +925,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             }
             sem.signal()
         }
-        // 1.5s fast-fail circuit breaker when remote NAS/cloud is offline so mixed queues never freeze!
-        let waitRes = sem.wait(timeout: .now() + 1.8)
+        // Offline NAS hosts fast-fail in <= 1.5s via TCP reachability pre-check inside NetFSMountSource;
+        // allow up to 6.0s here so cold SMB/NFS first-time mounts (~1.5-3.0s) are not falsely declared offline!
+        let waitRes = sem.wait(timeout: .now() + 6.0)
         if waitRes == .timedOut {
             throw AudioSourceError.unreachableOffline("\(track.sourceOriginLabel) 当前离线，已自动跳过")
         }

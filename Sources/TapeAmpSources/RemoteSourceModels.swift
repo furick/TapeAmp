@@ -225,3 +225,12 @@ public protocol RemoteSourceProvider: Sendable {
     func listDirectory(path: String) async throws -> [RemoteEntry]
     func openByteSource(for entry: RemoteEntry) async throws -> AudioByteSource
 }
+
+/// Optional capability for kernel-mounted NAS providers (SMB / NFS) whose remote paths map
+/// directly onto local VFS files once mounted, enabling lazy cover extraction and sidecar `.lrc` lookup.
+public protocol MountedFileResolvingProvider: RemoteSourceProvider {
+    /// Non-blocking check returning the mounted local path if the share is already mounted.
+    func resolvedLocalFilePath(forRemotePath remotePath: String) -> String?
+    /// Async mount-and-resolve helper for background playback artwork/lyrics hydration.
+    func resolveMountedLocalFilePath(forRemotePath remotePath: String) async throws -> String
+}
