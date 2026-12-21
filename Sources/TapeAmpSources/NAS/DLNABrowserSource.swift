@@ -200,20 +200,32 @@ public final class DLNABrowserSource: RemoteSourceProvider, @unchecked Sendable 
 
         for container in didlDoc.elements(named: "container") {
             let objId = container.attributes["id"] ?? UUID().uuidString
-            let title = container.firstValue(forTag: "title") ?? "Folder"
+            let rawTitle = container.firstValue(forTag: "title") ?? "Folder"
+            let title = RemoteTextSanitizer.repairMojibakeIfNeeded(rawTitle)
             results.append(RemoteEntry(
                 id: "\(sourceId):dlna:\(objId)",
-                name: title,
+                name: title.isEmpty ? rawTitle : title,
                 path: objId,
                 isDirectory: true
             ))
         }
 
         for item in didlDoc.elements(named: "item") {
+            // Strictly filter out non-audio DLNA items (videoItem / imageItem / photo)
+            let upnpClass = (item.firstValue(forTag: "class") ?? "").lowercased()
+            if !upnpClass.isEmpty && !upnpClass.contains("audio") {
+                continue
+            }
+
             let objId = item.attributes["id"] ?? UUID().uuidString
-            let title = item.firstValue(forTag: "title") ?? "Untitled"
-            let artist = item.firstValue(forTag: "artist") ?? item.firstValue(forTag: "creator")
-            let album = item.firstValue(forTag: "album")
+            let rawTitle = item.firstValue(forTag: "title") ?? "Untitled"
+            let title = {
+                let r = RemoteTextSanitizer.repairMojibakeIfNeeded(rawTitle)
+                return r.isEmpty ? rawTitle : r
+            }()
+            let artist = item.firstValue(forTag: "artist").map(RemoteTextSanitizer.repairMojibakeIfNeeded)
+                ?? item.firstValue(forTag: "creator").map(RemoteTextSanitizer.repairMojibakeIfNeeded)
+            let album = item.firstValue(forTag: "album").map(RemoteTextSanitizer.repairMojibakeIfNeeded)
             let artStr = item.firstValue(forTag: "albumArtURI")
             let artURL = artStr.flatMap { URL(string: $0) }
 
@@ -222,16 +234,24 @@ public final class DLNABrowserSource: RemoteSourceProvider, @unchecked Sendable 
             let chosenRes = resElems.first(where: {
                 let proto = ($0.attributes["protocolInfo"] ?? "").lowercased()
                 return proto.contains("flac") || proto.contains("wav") || proto.contains("lpcm") || proto.contains("dsf")
+            }) ?? resElems.first(where: {
+                let proto = ($0.attributes["protocolInfo"] ?? "").lowercased()
+                return proto.contains("audio/")
             }) ?? resElems.first
 
             guard let streamStr = chosenRes?.text.trimmingCharacters(in: .whitespacesAndNewlines),
                   let streamURL = URL(string: streamStr) else {
                 continue
             }
+            let protoInfo = (chosenRes?.attributes["protocolInfo"] ?? "").lowercased()
+            if upnpClass.isEmpty && !protoInfo.isEmpty && !protoInfo.contains("audio/") {
+                continue
+            }
 
             let size = chosenRes?.attributes["size"].flatMap { Int64($0) }
             let dur = chosenRes?.attributes["duration"].flatMap { parseDLNADuration($0) }
-            let filename = streamURL.lastPathComponent.contains(".") ? streamURL.lastPathComponent : "\(title).flac"
+            let ext = Self.inferAudioExtension(streamURL: streamURL, protocolInfo: protoInfo)
+            let filename = "\(title).\(ext)"
 
             results.append(RemoteEntry(
                 id: "\(sourceId):dlna:\(objId)",
@@ -240,18 +260,44 @@ public final class DLNABrowserSource: RemoteSourceProvider, @unchecked Sendable 
                 isDirectory: false,
                 size: size,
                 title: title,
-                artist: artist,
-                album: album,
+                artist: (artist?.isEmpty == false) ? artist : nil,
+                album: (album?.isEmpty == false) ? album : nil,
                 duration: dur,
                 coverURL: artURL,
-                directStreamURL: streamURL
+                directStreamURL: streamURL,
+                // Persist audio stream URL inside extraId so TrackRecord.remoteDirectURL stays dedicated to cover art!
+                extraId: streamURL.absoluteString
             ))
         }
         return results
     }
 
+    private static func inferAudioExtension(streamURL: URL, protocolInfo: String) -> String {
+        let urlExt = streamURL.pathExtension.lowercased()
+        if RemoteEntry.supportedAudioExtensions.contains(urlExt) {
+            return urlExt
+        }
+        if protocolInfo.contains("flac") { return "flac" }
+        if protocolInfo.contains("wav") || protocolInfo.contains("lpcm") || protocolInfo.contains("l16") { return "wav" }
+        if protocolInfo.contains("mpeg") || protocolInfo.contains("mp3") { return "mp3" }
+        if protocolInfo.contains("mp4") || protocolInfo.contains("m4a") || protocolInfo.contains("aac") { return "m4a" }
+        if protocolInfo.contains("ape") { return "ape" }
+        if protocolInfo.contains("dsf") || protocolInfo.contains("dsd") { return "dsf" }
+        if protocolInfo.contains("ogg") { return "ogg" }
+        if protocolInfo.contains("opus") { return "opus" }
+        return "mp3"
+    }
+
     public func openByteSource(for entry: RemoteEntry) async throws -> AudioByteSource {
-        guard let url = entry.directStreamURL else {
+        let resolvedURL: URL?
+        if let direct = entry.directStreamURL {
+            resolvedURL = direct
+        } else if let extra = entry.extraId, extra.hasPrefix("http"), let u = URL(string: extra) {
+            resolvedURL = u
+        } else {
+            resolvedURL = nil
+        }
+        guard let url = resolvedURL else {
             throw AudioSourceError.notFound("DLNA 条目缺少音频流 URL")
         }
         let raw = ExpiringURLByteSource(
@@ -326,10 +372,102 @@ public final class SimpleXMLTagExtractor: NSObject, XMLParserDelegate {
     private var stack: [SimpleXMLElement] = []
     private var root: SimpleXMLElement?
 
+    private static let gb18030Encoding: String.Encoding = {
+        let cfEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        return String.Encoding(rawValue: cfEnc)
+    }()
+
+    /// Sanitizes raw XML bytes before passing to strict Foundation `XMLParser`:
+    /// - Strips illegal XML 1.0 control bytes (< 0x20 except tab/LF/CR)
+    /// - Repairs raw GBK/GB18030 byte sequences embedded inside `encoding="utf-8"` responses
+    ///   (common in MiniDLNA / OpenWrt / NAS media servers, e.g. raw GBK MP3 titles!)
+    public static func sanitizeXMLData(_ data: Data) -> Data {
+        let hasIllegalControl = data.contains { $0 < 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }
+        let isValidUTF8 = (String(data: data, encoding: .utf8) != nil)
+        if isValidUTF8 && !hasIllegalControl {
+            return data
+        }
+
+        let bytes = [UInt8](data)
+        let n = bytes.count
+        var out = Data()
+        out.reserveCapacity(n + 64)
+
+        func utf8SequenceLength(at idx: Int) -> Int {
+            let b0 = bytes[idx]
+            if b0 < 0x80 { return 1 }
+            if (b0 & 0xE0) == 0xC0, idx + 1 < n {
+                let b1 = bytes[idx + 1]
+                if b0 >= 0xC2 && (b1 & 0xC0) == 0x80 { return 2 }
+            } else if (b0 & 0xF0) == 0xE0, idx + 2 < n {
+                let b1 = bytes[idx + 1], b2 = bytes[idx + 2]
+                let validB1 = (b0 == 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
+                    : (b0 == 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
+                    : ((b1 & 0xC0) == 0x80)
+                if validB1 && (b2 & 0xC0) == 0x80 { return 3 }
+            } else if (b0 & 0xF8) == 0xF0, idx + 3 < n {
+                let b1 = bytes[idx + 1], b2 = bytes[idx + 2], b3 = bytes[idx + 3]
+                let validB1 = (b0 == 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
+                    : (b0 == 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
+                    : (b0 <= 0xF4 && (b1 & 0xC0) == 0x80)
+                if validB1 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 { return 4 }
+            }
+            return 0
+        }
+
+        var i = 0
+        while i < n {
+            let b = bytes[i]
+            if b < 0x20 {
+                if b == 0x09 || b == 0x0A || b == 0x0D { out.append(b) }
+                i += 1
+                continue
+            }
+            if b < 0x80 {
+                out.append(b)
+                i += 1
+                continue
+            }
+            // Check if a contiguous non-ASCII run is valid UTF-8 or raw GBK/GB18030
+            var runEnd = i
+            while runEnd < n && bytes[runEnd] >= 0x80 {
+                runEnd += 1
+            }
+            let runData = Data(bytes[i..<runEnd])
+            // Prefer UTF-8 if the entire high-byte run decodes cleanly as UTF-8
+            if String(data: runData, encoding: .utf8) != nil {
+                out.append(runData)
+            } else if let gbkStr = String(data: runData, encoding: gb18030Encoding),
+                      let utf8 = gbkStr.data(using: .utf8) {
+                out.append(utf8)
+            } else {
+                // Byte-by-byte mixed fallback
+                var j = i
+                while j < runEnd {
+                    let uLen = utf8SequenceLength(at: j)
+                    if uLen > 0 && j + uLen <= runEnd {
+                        out.append(contentsOf: bytes[j..<(j + uLen)])
+                        j += uLen
+                    } else if j + 1 < runEnd,
+                              let s = String(data: Data(bytes[j..<(j + 2)]), encoding: gb18030Encoding),
+                              let u = s.data(using: .utf8) {
+                        out.append(u)
+                        j += 2
+                    } else {
+                        j += 1
+                    }
+                }
+            }
+            i = runEnd
+        }
+        return out
+    }
+
     public func parse(data: Data) -> SimpleXMLElement? {
         stack.removeAll()
         root = nil
-        let parser = XMLParser(data: data)
+        let cleanData = Self.sanitizeXMLData(data)
+        let parser = XMLParser(data: cleanData)
         parser.delegate = self
         guard parser.parse() else { return nil }
         return root

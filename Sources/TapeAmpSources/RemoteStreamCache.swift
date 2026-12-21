@@ -182,7 +182,9 @@ public final class RemoteStreamCache: @unchecked Sendable {
     /// so transitioning from a Local FLAC to a Remote NAS/Cloud/OSS track starts with 0ms network stutter and <=6MB RAM!
     @discardableResult
     public func prefetchPrefix(source: AudioByteSource, bytes: Int = 1_572_864) async -> Int {
-        guard source.supportsRangeSeek, bytes > 0 else { return 0 }
+        // Unwrap CachedAudioByteSource so T-15s prefetch reads directly from origin and writes ONLY to L2 Disk (0 B L1 RAM!)
+        let rawSource = (source as? CachedAudioByteSource)?.wrapped ?? source
+        guard rawSource.supportsRangeSeek, bytes > 0 else { return 0 }
         let cs = Int64(chunkSize)
         let numChunks = max(1, (bytes + chunkSize - 1) / chunkSize)
         var totalPrefetched = 0
@@ -190,8 +192,8 @@ public final class RemoteStreamCache: @unchecked Sendable {
         for i in 0..<Int64(numChunks) {
             if Task.isCancelled { break }
             let offset = i * cs
-            if let total = source.totalSize, offset >= total { break }
-            let key = chunkKey(sourceId: source.identifier, chunkIndex: i)
+            if let total = rawSource.totalSize, offset >= total { break }
+            let key = chunkKey(sourceId: rawSource.identifier, chunkIndex: i)
             let alreadyOnDisk: Bool = {
                 lock.lock()
                 let inMem = memCache[key] != nil
@@ -205,9 +207,9 @@ public final class RemoteStreamCache: @unchecked Sendable {
                 continue
             }
             do {
-                let chunk = try await source.read(offset: offset, length: chunkSize)
+                let chunk = try await rawSource.read(offset: offset, length: chunkSize)
                 if chunk.isEmpty { break }
-                putChunkDiskPreferred(sourceId: source.identifier, chunkIndex: i, data: chunk)
+                putChunkDiskPreferred(sourceId: rawSource.identifier, chunkIndex: i, data: chunk)
                 totalPrefetched += chunk.count
                 if chunk.count < chunkSize { break } // Reached EOF
             } catch {

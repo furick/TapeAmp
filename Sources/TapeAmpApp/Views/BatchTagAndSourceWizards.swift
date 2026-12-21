@@ -514,6 +514,7 @@ public struct AddRemoteSourceSheet: View {
                         Label(k.rawValue, systemImage: k.systemIcon).tag(k)
                     }
                 }
+                .accessibilityIdentifier("remoteSourceKindPicker")
                 .onChange(of: selectedKind) { _, newKind in applyKindDefaults(newKind) }
 
                 TextField("显示名称", text: $name, prompt: Text("例如：群晖无损音乐 / 阿里云盘 HiFi"))
@@ -525,6 +526,7 @@ public struct AddRemoteSourceSheet: View {
                             Label(isScanningDLNA ? "正在局域网 SSDP 扫描..." : "扫描局域网 DLNA / UPnP 服务器", systemImage: "dot.radiowaves.left.and.right")
                         }
                         .disabled(isScanningDLNA)
+                        .accessibilityIdentifier("scanDLNAButton")
                         Spacer()
                     }
                     if !dlnaServers.isEmpty {
@@ -539,10 +541,12 @@ public struct AddRemoteSourceSheet: View {
                                     name = srv.friendlyName
                                     endpointURL = srv.contentDirectoryControlURL.absoluteString
                                 }
+                                .accessibilityIdentifier("selectDLNAServerButton")
                             }
                         }
                     }
                     TextField("ContentDirectory 控制地址", text: $endpointURL)
+                        .accessibilityIdentifier("remoteSourceEndpointField")
                 } else if selectedKind == .s3 {
                     Picker("对象存储预设", selection: $s3Preset) {
                         ForEach(S3ProviderPreset.allCases) { p in
@@ -579,10 +583,15 @@ public struct AddRemoteSourceSheet: View {
                         .foregroundColor(.secondary)
                 } else if selectedKind == .sftp {
                     TextField("NAS / 服务器主机地址", text: $host)
+                        .accessibilityIdentifier("sftpHostField")
                     TextField("端口", text: $port)
+                        .accessibilityIdentifier("sftpPortField")
                     TextField("SSH 用户名", text: $username)
+                        .accessibilityIdentifier("sftpUsernameField")
                     SecureField("密码（或留空使用 ~/.ssh 默认私钥）", text: $secret)
+                        .accessibilityIdentifier("sftpSecretField")
                     TextField("远程音乐目录", text: $rootPath)
+                        .accessibilityIdentifier("sftpRootPathField")
                 } else {
                     TextField(endpointLabel, text: $endpointURL)
                         .accessibilityIdentifier("remoteSourceEndpointField")
@@ -590,8 +599,9 @@ public struct AddRemoteSourceSheet: View {
                         .accessibilityIdentifier("remoteSourceUsernameField")
                     SecureField(selectedKind == .smb ? "密码（可选，留空自动使用 macOS 钥匙串）" : "密码 / Token / API Key", text: $secret)
                         .accessibilityIdentifier("remoteSourceSecretField")
-                    if selectedKind == .webdav || selectedKind == .openlist {
-                        TextField("起始目录路径", text: $rootPath)
+                    if selectedKind == .nfs || selectedKind == .webdav || selectedKind == .openlist {
+                        TextField("起始目录路径（可选，如 /Music/Lossless）", text: $rootPath)
+                            .accessibilityIdentifier("remoteRootPathField")
                     }
                 }
 

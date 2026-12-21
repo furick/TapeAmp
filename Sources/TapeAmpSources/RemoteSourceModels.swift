@@ -234,3 +234,51 @@ public protocol MountedFileResolvingProvider: RemoteSourceProvider {
     /// Async mount-and-resolve helper for background playback artwork/lyrics hydration.
     func resolveMountedLocalFilePath(forRemotePath remotePath: String) async throws -> String
 }
+
+/// Lightweight metadata sanitizer for DLNA / Subsonic / Jellyfin responses:
+/// strips control bytes (e.g. `\x01`) and repairs classic GBK-as-Latin1 mojibake (e.g. `ÀîÏãÀ¼` -> `李香兰`)
+/// while preserving valid European accented characters (e.g. `Beyoncé`).
+public enum RemoteTextSanitizer {
+    private static let gb18030Encoding: String.Encoding = {
+        let cfEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        return String.Encoding(rawValue: cfEnc)
+    }()
+
+    public static func repairMojibakeIfNeeded(_ raw: String) -> String {
+        let cleaned = String(raw.unicodeScalars.filter { s in
+            s.value >= 0x20 || s.value == 0x09 || s.value == 0x0A || s.value == 0x0D
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+
+        let hasHighLatin1 = cleaned.unicodeScalars.contains { $0.value >= 0x80 && $0.value <= 0xFF }
+        let allFitLatin1 = cleaned.unicodeScalars.allSatisfy { $0.value <= 0xFF }
+        guard hasHighLatin1 && allFitLatin1, let rawBytes = cleaned.data(using: .isoLatin1) else {
+            return cleaned
+        }
+
+        if let decoded = String(data: rawBytes, encoding: gb18030Encoding) {
+            let origScore = plausibilityScore(cleaned)
+            let newScore = plausibilityScore(decoded)
+            let hasCJK = decoded.unicodeScalars.contains {
+                (0x4E00...0x9FFF).contains($0.value) || (0x3000...0x303F).contains($0.value) || $0.value == 0x00B7
+            }
+            if hasCJK && newScore > origScore {
+                return decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return cleaned
+    }
+
+    private static func plausibilityScore(_ s: String) -> Int {
+        var score = 0
+        for sc in s.unicodeScalars {
+            let v = sc.value
+            if v == 0xFFFD { score -= 50 }
+            else if (0x4E00...0x9FFF).contains(v) { score += 5 }
+            else if (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) || v == 0x00B7 { score += 3 }
+            else if (0x20...0x7E).contains(v) { score += 1 }
+            else if (0x80...0xFF).contains(v) { score -= 2 }
+        }
+        return score
+    }
+}

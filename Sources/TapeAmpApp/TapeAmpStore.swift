@@ -992,8 +992,8 @@ public final class TapeAmpStore: ObservableObject {
             fileSize: entry.size ?? 0,
             hasArtwork: entry.coverURL != nil,
             artworkKey: ArtworkCache.makeKey(for: entry.id),
-            remoteExtraId: entry.extraId,
-            remoteDirectURL: entry.directStreamURL?.absoluteString ?? entry.coverURL?.absoluteString
+            remoteExtraId: entry.extraId ?? entry.directStreamURL?.absoluteString,
+            remoteDirectURL: entry.coverURL?.absoluteString
         )
     }
 
@@ -1036,6 +1036,13 @@ public final class TapeAmpStore: ObservableObject {
             )
         } else {
             let mgr = self.remoteManager
+            let streamDirectURL: URL? = {
+                if let extra = track.remoteExtraId,
+                   (extra.hasPrefix("http://") || extra.hasPrefix("https://")) {
+                    return URL(string: extra)
+                }
+                return nil
+            }()
             let entry = RemoteEntry(
                 id: track.id,
                 name: (track.filePath as NSString).lastPathComponent,
@@ -1046,7 +1053,8 @@ public final class TapeAmpStore: ObservableObject {
                 artist: track.artist,
                 album: track.album,
                 duration: track.duration,
-                directStreamURL: track.remoteDirectURL.flatMap(URL.init(string:)),
+                coverURL: track.remoteDirectURL.flatMap(URL.init(string:)),
+                directStreamURL: streamDirectURL,
                 extraId: track.remoteExtraId
             )
             return PlayableTrackDescriptor(

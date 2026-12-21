@@ -704,9 +704,21 @@ func runV2Tests() async {
         try await testMountedSMBDeepScanAndSidecars()
     }
 
+    await runTest("DLNA/Subsonic Mojibake Auto-Repair, Non-Audio Filtering & Stream/Cover URL Decoupling") {
+        try await testDLNASubsonicMojibakeAndStreamDecoupling()
+    }
+
     if let smbURL = ProcessInfo.processInfo.environment["TAPEAMP_TEST_SMB_URL"],
        !smbURL.isEmpty {
         await runLiveSMBVerificationSuite(shareRootURL: smbURL)
+    }
+
+    let p2Env = ProcessInfo.processInfo.environment
+    if !(p2Env["TAPEAMP_TEST_NFS_URL"] ?? "").isEmpty
+        || p2Env["TAPEAMP_TEST_DLNA_ENABLED"] == "1"
+        || !(p2Env["TAPEAMP_TEST_SUBSONIC_URL"] ?? "").isEmpty
+        || !(p2Env["TAPEAMP_TEST_SFTP_HOST"] ?? "").isEmpty {
+        await runLivePhase2MultiProtocolSuite()
     }
 
     if let scrapeDir = ProcessInfo.processInfo.environment["TAPEAMP_SCRAPE_TEST_DIR"],
@@ -1637,6 +1649,542 @@ func decodeRemoteFirstFramesHash(byteSource: AudioByteSource, filenameHint: Stri
         pd_decoder_read_frames(dec, raw.bindMemory(to: UInt8.self).baseAddress!, 8192)
     }
     return SHA256.hash(data: buf.prefix(max(0, Int(n)) * stride))
+}
+
+// ============================================================================
+// [7] Phase 2 Unit Tests & Optional Env-Driven Multi-Protocol Suite (NFS / DLNA / Subsonic / SFTP)
+// ============================================================================
+
+final class MockDLNAProvider: RemoteSourceProvider, @unchecked Sendable {
+    let config: RemoteSourceConfig
+    let entries: [RemoteEntry]
+    init(config: RemoteSourceConfig, entries: [RemoteEntry]) {
+        self.config = config
+        self.entries = entries
+    }
+    func testConnection() async throws -> String { "OK" }
+    func listDirectory(path: String) async throws -> [RemoteEntry] { entries }
+    func openByteSource(for entry: RemoteEntry) async throws -> AudioByteSource {
+        throw AudioSourceError.unsupportedOperation("mock")
+    }
+}
+
+func testDLNASubsonicMojibakeAndStreamDecoupling() async throws {
+    // 1. RemoteTextSanitizer repairs GBK-as-Latin1 without harming valid UTF-8 / European accents
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("ÇéÒÑÊÅ"), "情已逝", "GBK-as-Latin1 title repair")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("ÀîÏãÀ¼"), "李香兰", "GBK-as-Latin1 title repair 2")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("Track¡¤Alpha"), "Track·Alpha", "GBK-as-Latin1 middle dot repair")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("\u{01}"), "", "Control-byte-only string must clean to empty")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("Beyoncé"), "Beyoncé", "Valid French accent must be preserved")
+
+    // 2. DLNA SOAP XML filtering (video/image excluded) + mojibake repair + stream/cover URL decoupling
+    let soapXML = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+      <s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+        <Result>&lt;DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;
+          &lt;item id="a1"&gt;
+            &lt;dc:title&gt;ÀîÏãÀ¼&lt;/dc:title&gt;
+            &lt;upnp:artist&gt;ÕÅÑ§ÓÑ&lt;/upnp:artist&gt;
+            &lt;upnp:class&gt;object.item.audioItem.musicTrack&lt;/upnp:class&gt;
+            &lt;upnp:albumArtURI&gt;http://10.0.0.5:8200/AlbumArt/1.jpg&lt;/upnp:albumArtURI&gt;
+            &lt;res size="4487247" duration="0:06:34.817" protocolInfo="http-get:*:audio/mpeg:*"&gt;http://10.0.0.5:8200/MediaItems/1.mp3&lt;/res&gt;
+          &lt;/item&gt;
+          &lt;item id="v1"&gt;
+            &lt;dc:title&gt;Movie&lt;/dc:title&gt;
+            &lt;upnp:class&gt;object.item.videoItem.movie&lt;/upnp:class&gt;
+            &lt;res protocolInfo="http-get:*:video/mp4:*"&gt;http://10.0.0.5:8200/MediaItems/2.mp4&lt;/res&gt;
+          &lt;/item&gt;
+          &lt;item id="i1"&gt;
+            &lt;dc:title&gt;Photo&lt;/dc:title&gt;
+            &lt;upnp:class&gt;object.item.imageItem.photo&lt;/upnp:class&gt;
+            &lt;res protocolInfo="http-get:*:image/jpeg:*"&gt;http://10.0.0.5:8200/MediaItems/3.jpg&lt;/res&gt;
+          &lt;/item&gt;
+        &lt;/DIDL-Lite&gt;</Result>
+      </u:BrowseResponse></s:Body>
+    </s:Envelope>
+    """.data(using: .utf8)!
+
+    let parsedDLNA = DLNABrowserSource.parseBrowseSOAPResponse(soapXML, sourceId: "dlna-unit")
+    try assertEqual(parsedDLNA.count, 1, "Video and photo DLNA items must be filtered out")
+    try assertEqual(parsedDLNA[0].title, "李香兰")
+    try assertEqual(parsedDLNA[0].artist, "张学友")
+    try assertEqual(parsedDLNA[0].name, "李香兰.mp3")
+    try assertEqual(parsedDLNA[0].coverURL?.absoluteString, "http://10.0.0.5:8200/AlbumArt/1.jpg")
+    try assertEqual(parsedDLNA[0].directStreamURL?.absoluteString, "http://10.0.0.5:8200/MediaItems/1.mp3")
+    try assertEqual(parsedDLNA[0].extraId, "http://10.0.0.5:8200/MediaItems/1.mp3")
+
+    // 2b. Verify raw unencoded GBK bytes embedded inside a UTF-8 DLNA SOAP response (real MiniDLNA quirk!)
+    var mixedGBKXML = Data("""
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+      <s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+        <Result>&lt;DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="gbk1"&gt;&lt;dc:title&gt;
+    """.utf8)
+    // Raw GBK bytes for "思念是一种病" + illegal 0x01 control byte
+    mixedGBKXML.append(contentsOf: [0xCB, 0xBC, 0xC4, 0xEE, 0xCA, 0xC7, 0xD2, 0xBB, 0xD6, 0xD6, 0xB2, 0xA1, 0x01])
+    mixedGBKXML.append(Data("""
+     (Live)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.audioItem.musicTrack&lt;/upnp:class&gt;&lt;res protocolInfo="http-get:*:audio/mpeg:*"&gt;http://10.0.0.5:8200/MediaItems/7.mp3&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</Result>
+      </u:BrowseResponse></s:Body>
+    </s:Envelope>
+    """.utf8))
+    let parsedMixedGBK = DLNABrowserSource.parseBrowseSOAPResponse(mixedGBKXML, sourceId: "dlna-gbk")
+    try assertEqual(parsedMixedGBK.count, 1, "Raw GBK bytes inside UTF-8 DLNA XML must parse cleanly")
+    try assertEqual(parsedMixedGBK[0].title, "思念是一种病 (Live)", "Raw GBK XML title must repair cleanly to Chinese")
+
+    // 3. Verify StreamingFolderScanner keeps remoteDirectURL dedicated to coverURL and remoteExtraId for audio stream
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_p2_unit_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let db = try LibraryDatabase(path: tmpDir.appendingPathComponent("lib.sqlite").path)
+    let scanner = StreamingFolderScanner(database: db)
+    let noCoverEntry = RemoteEntry(
+        id: "dlna-unit:dlna:a2",
+        name: "Track.mp3",
+        path: "a2",
+        isDirectory: false,
+        size: 1024,
+        title: "Track",
+        duration: 120,
+        coverURL: nil,
+        directStreamURL: URL(string: "http://10.0.0.5:8200/MediaItems/99.mp3"),
+        extraId: "http://10.0.0.5:8200/MediaItems/99.mp3"
+    )
+    let mockProv = MockDLNAProvider(
+        config: RemoteSourceConfig(id: "dlna-unit", name: "Mock DLNA", kind: .dlna, endpointURL: "http://10.0.0.5:8200/ctl/ContentDir"),
+        entries: [parsedDLNA[0], noCoverEntry]
+    )
+    let indexed = try await scanner.indexRemoteDirectory(provider: mockProv, rootPath: "0")
+    try assertEqual(indexed, 2)
+    let tWithCover = db.fetchTrack(id: parsedDLNA[0].id)!
+    let tNoCover = db.fetchTrack(id: noCoverEntry.id)!
+    try assertEqual(tWithCover.remoteDirectURL, "http://10.0.0.5:8200/AlbumArt/1.jpg", "Cover URL must stay in remoteDirectURL")
+    try assertEqual(tWithCover.remoteExtraId, "http://10.0.0.5:8200/MediaItems/1.mp3", "Audio stream URL must persist in remoteExtraId")
+    try assertEqual(tNoCover.remoteDirectURL, nil, "Missing coverURL must NOT fall back to audio stream URL in remoteDirectURL")
+    try assertEqual(tNoCover.remoteExtraId, "http://10.0.0.5:8200/MediaItems/99.mp3")
+
+    // 4. Subsonic error throw & control-character sanitization
+    let subFail = #"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"Wrong username or password"}}}"#.data(using: .utf8)!
+    var threwAuth = false
+    do {
+        _ = try SubsonicSource.parseAlbumListJSON(subFail, sourceId: "sub") { _ in nil }
+    } catch AudioSourceError.authenticationFailed {
+        threwAuth = true
+    }
+    try assertTrue(threwAuth, "Subsonic status=failed must throw authenticationFailed")
+
+    let subCtrl = #"{"subsonic-response":{"status":"ok","albumList2":{"album":[{"id":"1","name":"\u0001","artist":"Track¡¤Alpha"}]}}}"#.data(using: .utf8)!
+    let subAlbums = try SubsonicSource.parseAlbumListJSON(subCtrl, sourceId: "sub") { _ in nil }
+    try assertEqual(subAlbums.count, 1)
+    try assertEqual(subAlbums[0].album, "未命名专辑")
+    try assertEqual(subAlbums[0].artist, "Track·Alpha")
+}
+
+/// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).
+func runLivePhase2MultiProtocolSuite() async {
+    print("\n[7] Live Multi-Protocol NAS Verification (P2-02 ~ P2-08: NFS / DLNA / Navidrome / SFTP)")
+    let env = ProcessInfo.processInfo.environment
+    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_p2_live_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let isolatedKC = KeychainStore(service: "com.tapeamp.p2.live.\(UUID().uuidString)")
+    var nfsMountedRoot: URL?
+    var nfsCleanupProvider: NetFSMountSource?
+    defer { _ = nfsCleanupProvider?.unmountIfOwned() }
+
+    // --- NFS (P2-02 & P2-03) ---
+    if let nfsURL = env["TAPEAMP_TEST_NFS_URL"], !nfsURL.isEmpty {
+        let nfsSampleSub = env["TAPEAMP_TEST_NFS_SAMPLE_SUBPATH"] ?? ""
+        let nfsLosslessSub = env["TAPEAMP_TEST_NFS_LOSSLESS_SUBPATH"] ?? ""
+        let nfsCfg = RemoteSourceConfig(id: "live-nfs-root", name: "Live NFS", kind: .nfs, endpointURL: nfsURL)
+        let nfsProv = NetFSMountSource(config: nfsCfg, keychain: isolatedKC)
+        nfsCleanupProvider = nfsProv
+
+        await runTest("P2-02 NFS Reachability(2049), Mount, Sample Index (Synced .lrc + Covers) & Warm Reuse") {
+            let st = await SourceReachabilityMonitor.shared.probe(config: nfsCfg)
+            try assertEqual(st, .online, "NFS host must probe .online on port 2049")
+
+            let mounted = try await nfsProv.ensureMounted()
+            nfsMountedRoot = mounted
+            let tWarm = CFAbsoluteTimeGetCurrent()
+            _ = try await nfsProv.ensureMounted()
+            let dtWarmMs = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
+            try assertTrue(dtWarmMs < 50, "NFS warm mount reuse must be < 50ms, got \(dtWarmMs) ms")
+
+            let sampleRoot = nfsSampleSub.isEmpty ? "/" : "/\(nfsSampleSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("nfs_sample.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            let tScan = CFAbsoluteTimeGetCurrent()
+            let count = try await scanner.indexRemoteDirectory(provider: nfsProv, rootPath: sampleRoot)
+            let dtScan = CFAbsoluteTimeGetCurrent() - tScan
+            try assertTrue(count > 0, "Expected audio tracks indexed from NFS sample dir")
+
+            let full = db.fetchAllTracks().compactMap { db.fetchTrack(id: $0.id) }
+            let syncedLrc = full.filter { !$0.embeddedLyrics.isEmpty && LyricsEngine.parse($0.embeddedLyrics).isSynced }.count
+            try assertTrue(syncedLrc > 0, "Expected synced .lrc tracks over NFS")
+            let artCache = ArtworkCache(diskDirectory: tempDir.appendingPathComponent("nfs_covers"))
+            var covers = 0
+            for t in full.prefix(5) {
+                if let lp = nfsProv.resolvedLocalFilePath(forRemotePath: t.filePath),
+                   await artCache.loadImage(key: t.artworkKey, localAudioPath: lp, bucket: .player) != nil {
+                    covers += 1
+                }
+            }
+            try assertTrue(covers > 0, "Expected cover artwork extracted over NFS")
+            print(String(format: "     🗂️ NFS mounted: %@ (warm: %.1f ms) | Indexed: %d tracks in %.2fs | .lrc: %d | covers: %d/5",
+                         mounted.path, dtWarmMs, count, dtScan, syncedLrc, covers))
+        }
+
+        if !nfsLosslessSub.isEmpty {
+            await runTest("P2-03 NFS Lossless Top Listing, Multi-Format Bit-Exact Decode & Random Seek") {
+                let losslessRoot = "/\(nfsLosslessSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+                let tList = CFAbsoluteTimeGetCurrent()
+                let top = try await nfsProv.listDirectory(path: losslessRoot)
+                let dtListMs = (CFAbsoluteTimeGetCurrent() - tList) * 1000
+                let subdirs = top.filter(\.isDirectory)
+                try assertTrue(!subdirs.isEmpty, "Expected lossless subdirs over NFS")
+
+                var picks: [(RemoteEntry, String)] = []
+                var seenExts: Set<String> = []
+                func walkFind(_ path: String, depth: Int) async {
+                    guard picks.count < 3, depth <= 4 else { return }
+                    guard let items = try? await nfsProv.listDirectory(path: path) else { return }
+                    for it in items where !it.isDirectory && it.isSupportedAudioFile {
+                        let ext = (it.name as NSString).pathExtension.lowercased()
+                        if ["flac", "wav", "m4a", "ape", "alac"].contains(ext) && !seenExts.contains(ext) {
+                            seenExts.insert(ext)
+                            picks.append((it, ext))
+                            if picks.count >= 3 { return }
+                        }
+                    }
+                    for it in items where it.isDirectory {
+                        await walkFind(it.path, depth: depth + 1)
+                        if picks.count >= 3 { return }
+                    }
+                }
+                for d in subdirs.prefix(10) {
+                    await walkFind(d.path, depth: 1)
+                    if picks.count >= 3 { break }
+                }
+                try assertTrue(!picks.isEmpty, "Expected lossless audio samples over NFS")
+
+                for (entry, ext) in picks {
+                    let localPath = try await nfsProv.resolveMountedLocalFilePath(forRemotePath: entry.path)
+                    let byteSrc = try await nfsProv.openByteSource(for: entry)
+                    let hLocal = decodeFirstFramesHash(path: localPath)
+                    let hRemote = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: entry.name)
+                    try assertEqual(hRemote, hLocal, "NFS Bit-Exact PCM mismatch on \(entry.name)")
+                    print("     ✅ NFS Bit-Exact (\(ext)): \(entry.name)")
+                }
+
+                // Random Seek on first lossless sample
+                let firstSrc = try await nfsProv.openByteSource(for: picks[0].0)
+                try verifySeekOnByteSource(firstSrc, filenameHint: picks[0].0.name)
+                let rss = currentPhysicalMemoryMB()
+                try assertTrue(rss < 100.0, "RSS must stay < 100MB, got \(rss)")
+                print(String(format: "     📦 NFS Top dirs: %d (%.1f ms) | Seek 25%%/75%% OK | RSS: %.1f MB", subdirs.count, dtListMs, rss))
+            }
+        }
+    }
+
+    // --- DLNA / UPnP (P2-04 & P2-05) ---
+    if env["TAPEAMP_TEST_DLNA_ENABLED"] == "1" {
+        var discoveredControlURL: String?
+        var dlnaSampleEntries: [RemoteEntry] = []
+
+        await runTest("P2-04 DLNA SSDP Discovery, Audio-Only Filter, Mojibake Repair & Stream/Cover Separation") {
+            let servers = await DLNABrowserSource.discoverMediaServers(timeoutSeconds: 2.5)
+            try assertTrue(!servers.isEmpty, "Expected at least 1 DLNA MediaServer discovered via SSDP on LAN")
+            let srv = servers[0]
+            discoveredControlURL = srv.contentDirectoryControlURL.absoluteString
+
+            let cfg = RemoteSourceConfig(id: "live-dlna", name: srv.friendlyName, kind: .dlna, endpointURL: srv.contentDirectoryControlURL.absoluteString)
+            let prov = DLNABrowserSource(config: cfg)
+            let msg = try await prov.testConnection()
+            try assertTrue(msg.contains("成功"), "DLNA testConnection must succeed")
+
+            let root = try await prov.listDirectory(path: "0")
+            var items: [RemoteEntry] = []
+            if let musicDir = root.first(where: { $0.isDirectory && $0.name.lowercased().contains("music") }) {
+                let mChildren = try await prov.listDirectory(path: musicDir.path)
+                if let allMusic = mChildren.first(where: { $0.isDirectory && $0.name.lowercased().contains("all") }) {
+                    items = try await prov.listDirectory(path: allMusic.path)
+                }
+            }
+            let audioOnly = items.filter { !$0.isDirectory }
+            try assertTrue(!audioOnly.isEmpty, "Expected audio tracks inside DLNA Music/All Music")
+            dlnaSampleEntries = Array(audioOnly.prefix(20))
+
+            for e in dlnaSampleEntries {
+                try assertTrue(e.extraId?.hasPrefix("http") == true, "DLNA entry must persist stream URL in extraId")
+            }
+            let cjkRepaired = dlnaSampleEntries.filter { e in
+                (e.title ?? "").unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            }
+            try assertTrue(!cjkRepaired.isEmpty, "Expected GBK-as-Latin1 DLNA titles repaired to CJK")
+            print("     📡 DLNA discovered '\(srv.friendlyName)' | All Music page: \(audioOnly.count) | Repaired CJK samples: \(cjkRepaired.prefix(4).compactMap(\.title).joined(separator: ", "))")
+        }
+
+        await runTest("P2-05 DLNA HTTP Range Decode, Seek, T-15s Prefetch & SQLite Stream-Reconstruct Round-Trip") {
+            guard let ctrlURL = discoveredControlURL, !dlnaSampleEntries.isEmpty else {
+                throw TestFailure(message: "DLNA discovery produced no tracks")
+            }
+            let cfg = RemoteSourceConfig(id: "live-dlna", name: "Live DLNA", kind: .dlna, endpointURL: ctrlURL)
+            let cache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("dlna_cache"))
+            let prov = DLNABrowserSource(config: cfg, cache: cache)
+
+            for e in dlnaSampleEntries.prefix(2) {
+                let byteSrc = try await prov.openByteSource(for: e)
+                let h = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: e.name)
+                try assertTrue(!h.description.isEmpty, "DLNA decode must produce PCM frames")
+                try verifySeekOnByteSource(byteSrc, filenameHint: e.name)
+            }
+
+            let first = dlnaSampleEntries[0]
+            let prefCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("dlna_pref_cache"))
+            let prefProv = DLNABrowserSource(config: cfg, cache: prefCache)
+            let prefSrc = try await prefProv.openByteSource(for: first)
+            let pulled = await prefCache.prefetchPrefix(source: prefSrc, bytes: 1_572_864)
+            try assertTrue(pulled > 0 && prefCache.hasCachedPrefix(sourceId: prefSrc.identifier, minChunks: 1), "DLNA prefetch must populate L2 disk cache")
+            try assertEqual(prefCache.currentMemoryUsageBytes(), 0, "DLNA disk prefetch must keep L1 RAM at 0")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("dlna.sqlite").path)
+            let mockProv = MockDLNAProvider(config: cfg, entries: Array(dlnaSampleEntries.prefix(3)))
+            let scanner = StreamingFolderScanner(database: db)
+            _ = try await scanner.indexRemoteDirectory(provider: mockProv, rootPath: "0")
+            let saved = db.fetchTrack(id: first.id)!
+            try assertEqual(saved.remoteDirectURL, first.coverURL?.absoluteString, "DLNA remoteDirectURL must match coverURL only")
+            let reconstructed = RemoteEntry(
+                id: saved.id, name: first.name, path: saved.filePath, isDirectory: false,
+                size: saved.fileSize > 0 ? saved.fileSize : nil, title: saved.title,
+                directStreamURL: nil, extraId: saved.remoteExtraId
+            )
+            let reconSrc = try await prov.openByteSource(for: reconstructed)
+            _ = try decodeRemoteFirstFramesHash(byteSource: reconSrc, filenameHint: reconstructed.name)
+            print("     🎵 DLNA 2-track decode + Seek + \(pulled / 1024) KB prefetch (0 B RAM) + SQLite extraId playback OK")
+        }
+    }
+
+    // --- Navidrome / Subsonic (P2-06 & P2-07) ---
+    if let subURL = env["TAPEAMP_TEST_SUBSONIC_URL"], !subURL.isEmpty {
+        let subUser = env["TAPEAMP_TEST_SUBSONIC_USER"] ?? ""
+        let subPass = env["TAPEAMP_TEST_SUBSONIC_PASS"] ?? ""
+        let subCfg = RemoteSourceConfig(id: "live-subsonic", name: "Live Navidrome", kind: .subsonic, endpointURL: subURL, username: subUser)
+        isolatedKC.set(subPass, forKey: subCfg.secretKeyRef)
+        defer { isolatedKC.delete(forKey: subCfg.secretKeyRef) }
+        let subCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("sub_cache"))
+        let subProv = SubsonicSource(config: subCfg, keychain: isolatedKC, cache: subCache)
+
+        var subSampleSongs: [RemoteEntry] = []
+        await runTest("P2-06 Navidrome Auth, Wrong-Password Guard, Album Listing, 2-Album Index & Cover Fetch") {
+            let okMsg = try await subProv.testConnection()
+            try assertTrue(okMsg.contains("成功"), "Navidrome testConnection must succeed")
+
+            let badCfg = RemoteSourceConfig(id: "live-sub-bad", name: "Bad Sub", kind: .subsonic, endpointURL: subURL, username: subUser)
+            isolatedKC.set("__wrong_navidrome_pass__", forKey: badCfg.secretKeyRef)
+            defer { isolatedKC.delete(forKey: badCfg.secretKeyRef) }
+            let badProv = SubsonicSource(config: badCfg, keychain: isolatedKC)
+            var threwAuth = false
+            do { _ = try await badProv.testConnection() } catch AudioSourceError.authenticationFailed { threwAuth = true }
+            try assertTrue(threwAuth, "Wrong Navidrome password must throw authenticationFailed")
+
+            let albums = try await subProv.listDirectory(path: "/")
+            try assertTrue(!albums.isEmpty, "Expected albums from Navidrome")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("subsonic.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            var indexedTotal = 0
+            var albumsScanned = 0
+            for alb in albums.prefix(10) {
+                if albumsScanned >= 2 || indexedTotal >= 50 { break }
+                let songs = try await subProv.listDirectory(path: alb.path)
+                guard !songs.isEmpty else { continue }
+                if subSampleSongs.count < 2 {
+                    subSampleSongs.append(contentsOf: songs.prefix(2 - subSampleSongs.count))
+                }
+                let n = try await scanner.indexRemoteDirectory(provider: subProv, rootPath: alb.path, maxDepth: 1, maxTracks: 50 - indexedTotal)
+                indexedTotal += n
+                albumsScanned += 1
+            }
+            try assertTrue(indexedTotal > 0, "Expected songs indexed from first 2 Navidrome albums")
+            let firstTrack = db.fetchAllTracks()[0]
+            let kw = firstTrack.title.split(separator: " ").first.map(String.init) ?? firstTrack.title
+            try assertTrue(!db.searchTracks(query: kw).isEmpty, "FTS5 search must find Navidrome track")
+
+            let artCache = ArtworkCache(diskDirectory: tempDir.appendingPathComponent("sub_covers"))
+            var coverOK = false
+            for alb in albums.prefix(10) {
+                if let curl = alb.coverURL,
+                   await artCache.loadImage(key: ArtworkCache.makeKey(for: alb.id), remoteCoverURL: curl, bucket: .player) != nil {
+                    coverOK = true
+                    break
+                }
+            }
+            try assertTrue(coverOK, "Expected at least 1 Navidrome cover image loaded via ArtworkCache")
+            print("     🎶 \(okMsg) | Albums: \(albums.count) | Indexed 2 albums (\(indexedTotal) tracks) | Cover fetch: OK")
+        }
+
+        await runTest("P2-07 Navidrome format=raw Lossless Stream Decode, Random Seek & T-15s Prefetch") {
+            try assertTrue(!subSampleSongs.isEmpty, "Expected sample songs from Navidrome")
+            for s in subSampleSongs.prefix(2) {
+                let byteSrc = try await subProv.openByteSource(for: s)
+                _ = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: s.name)
+                try verifySeekOnByteSource(byteSrc, filenameHint: s.name)
+                print("     ✅ Navidrome raw stream + Seek OK: \(s.name)")
+            }
+            // Use an isolated fresh cache for disk-preferred T-15s prefetch so prior playback L1 RAM does not skew assertion
+            let prefCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("sub_pref_cache"))
+            let prefProv = SubsonicSource(config: subCfg, keychain: isolatedKC, cache: prefCache)
+            let prefSrc = try await prefProv.openByteSource(for: subSampleSongs[0])
+            let pulled = await prefCache.prefetchPrefix(source: prefSrc, bytes: 1_572_864)
+            try assertTrue(pulled > 0 && prefCache.hasCachedPrefix(sourceId: prefSrc.identifier, minChunks: 1), "Navidrome prefetch must cache chunks")
+            try assertEqual(prefCache.currentMemoryUsageBytes(), 0, "Navidrome disk prefetch must keep L1 RAM at 0")
+            print("     ⏩ Navidrome T-15s prefetch: \(pulled / 1024) KB (0 B L1 RAM)")
+        }
+    }
+
+    // --- SFTP / libssh (P2-08) ---
+    if let sftpHost = env["TAPEAMP_TEST_SFTP_HOST"], !sftpHost.isEmpty {
+        let sftpPort = Int(env["TAPEAMP_TEST_SFTP_PORT"] ?? "22") ?? 22
+        let sftpUser = env["TAPEAMP_TEST_SFTP_USER"] ?? ""
+        let sftpPass = env["TAPEAMP_TEST_SFTP_PASS"] ?? ""
+        let sftpSamplePath = env["TAPEAMP_TEST_SFTP_SAMPLE_PATH"] ?? "/"
+        let sftpLosslessPath = env["TAPEAMP_TEST_SFTP_LOSSLESS_PATH"] ?? ""
+
+        let sftpCfg = RemoteSourceConfig(
+            id: "live-sftp",
+            name: "Live SFTP",
+            kind: .sftp,
+            host: sftpHost,
+            port: sftpPort,
+            username: sftpUser,
+            rootPath: sftpSamplePath
+        )
+        isolatedKC.set(sftpPass, forKey: sftpCfg.secretKeyRef)
+        defer { isolatedKC.delete(forKey: sftpCfg.secretKeyRef) }
+        let sftpCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("sftp_cache"))
+        let sftpProv = SFTPSource(config: sftpCfg, keychain: isolatedKC, cache: sftpCache)
+        defer { sftpProv.closePooledMetaSession() }
+
+        await runTest("P2-08 SFTP (libssh) Full-Read Loop, Pooled Browse, Bit-Exact Lossless Decode, Seek & Offline Fast-Fail") {
+            let okMsg = try await sftpProv.testConnection()
+            try assertTrue(okMsg.contains("成功"), "SFTP testConnection must succeed")
+
+            let tPool = CFAbsoluteTimeGetCurrent()
+            let sampleEntries = try await sftpProv.listDirectory(path: sftpSamplePath)
+            let dtPoolMs = (CFAbsoluteTimeGetCurrent() - tPool) * 1000
+            try assertTrue(!sampleEntries.isEmpty, "Expected entries in SFTP sample directory")
+            try assertTrue(dtPoolMs < 500, "Pooled SFTP listDirectory should be < 500ms, got \(Int(dtPoolMs)) ms")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("sftp.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            let tIdx = CFAbsoluteTimeGetCurrent()
+            let idxCount = try await scanner.indexRemoteDirectory(provider: sftpProv, rootPath: sftpSamplePath, maxDepth: 4)
+            let dtIdx = CFAbsoluteTimeGetCurrent() - tIdx
+            try assertTrue(idxCount > 0, "Expected tracks indexed over SFTP")
+
+            if let bigSample = sampleEntries.first(where: { !$0.isDirectory && ($0.size ?? 0) > 512 * 1024 }) {
+                let rawSrc = try await sftpProv.openByteSource(for: bigSample)
+                let counter = CountingByteSource(wrapping: rawSrc)
+                let chunk192K = try await counter.read(offset: 0, length: 192 * 1024)
+                try assertEqual(chunk192K.count, 192 * 1024, "pd_sftp_read_at must loop to full 192KB (zero 32KB short-read truncation)")
+                let hdrCounter = CountingByteSource(wrapping: rawSrc)
+                _ = await NativeTagReaderWriter.readRemoteHeaderOnly(byteSource: hdrCounter, includeArtwork: false, pathHint: bigSample.path)
+                try assertTrue(hdrCounter.bytesRead <= 170 * 1024, "SFTP header-only read must stay <= 170KB")
+            }
+
+            if !sftpLosslessPath.isEmpty {
+                let topLossless = try await sftpProv.listDirectory(path: sftpLosslessPath)
+                var sftpLosslessPicks: [RemoteEntry] = []
+                func findLossless(_ p: String, depth: Int) async {
+                    guard sftpLosslessPicks.count < 2, depth <= 3 else { return }
+                    guard let items = try? await sftpProv.listDirectory(path: p) else { return }
+                    for it in items where !it.isDirectory && it.isSupportedAudioFile {
+                        let ext = (it.name as NSString).pathExtension.lowercased()
+                        if ["flac", "wav", "m4a"].contains(ext) {
+                            sftpLosslessPicks.append(it)
+                            if sftpLosslessPicks.count >= 2 { return }
+                        }
+                    }
+                    for it in items where it.isDirectory {
+                        await findLossless(it.path, depth: depth + 1)
+                        if sftpLosslessPicks.count >= 2 { return }
+                    }
+                }
+                for d in topLossless.filter(\.isDirectory).prefix(6) {
+                    await findLossless(d.path, depth: 1)
+                    if sftpLosslessPicks.count >= 2 { break }
+                }
+                try assertTrue(!sftpLosslessPicks.isEmpty, "Expected lossless samples over SFTP")
+                for e in sftpLosslessPicks {
+                    let sftpSrc = try await sftpProv.openByteSource(for: e)
+                    let sftpHash = try decodeRemoteFirstFramesHash(byteSource: sftpSrc, filenameHint: e.name)
+                    try verifySeekOnByteSource(sftpSrc, filenameHint: e.name)
+                    if let nfsBase = nfsMountedRoot, let nfsURLStr = env["TAPEAMP_TEST_NFS_URL"],
+                       let nfsExportPath = URL(string: nfsURLStr)?.path,
+                       e.path.hasPrefix(nfsExportPath) {
+                        let rel = String(e.path.dropFirst(nfsExportPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let localCopy = nfsBase.appendingPathComponent(rel).path
+                        if FileManager.default.fileExists(atPath: localCopy) {
+                            let localHash = decodeFirstFramesHash(path: localCopy)
+                            try assertEqual(sftpHash, localHash, "SFTP Bit-Exact PCM SHA-256 mismatch on \(e.name)")
+                            print("     ✅ SFTP Bit-Exact PCM parity + Seek OK: \(e.name)")
+                            continue
+                        }
+                    }
+                    print("     ✅ SFTP lossless decode + Seek OK: \(e.name)")
+                }
+            }
+
+            let offCfg = RemoteSourceConfig(id: "sftp-off", name: "Offline SFTP", kind: .sftp, host: "192.168.254.254", port: 22, username: "none")
+            let offProv = SFTPSource(config: offCfg, keychain: isolatedKC)
+            let tOff = CFAbsoluteTimeGetCurrent()
+            var threwOffline = false
+            do { _ = try await offProv.listDirectory(path: "/") } catch AudioSourceError.unreachableOffline { threwOffline = true }
+            let dtOffMs = (CFAbsoluteTimeGetCurrent() - tOff) * 1000
+            try assertTrue(threwOffline, "Offline SFTP must throw unreachableOffline")
+            try assertTrue(dtOffMs < 2200, "Offline SFTP fast-fail must be < 2.2s, got \(Int(dtOffMs)) ms")
+            print(String(format: "     🔐 SFTP pooled browse: %.1f ms | Indexed: %d tracks in %.2fs | 192KB full-read: OK | Offline fast-fail: %.1f ms",
+                         dtPoolMs, idxCount, dtIdx, dtOffMs))
+        }
+    }
+}
+
+func verifySeekOnByteSource(_ byteSrc: AudioByteSource, filenameHint: String) throws {
+    let bridge = RemoteAVIOBridge(source: byteSrc)
+    let retained = Unmanaged.passRetained(bridge)
+    var info = PDStreamInfo()
+    var errBuf = [CChar](repeating: 0, count: 256)
+    guard let dec = pd_decoder_open_custom(
+        retained.toOpaque(),
+        RemoteAVIOBridge.readCallback,
+        RemoteAVIOBridge.seekCallback,
+        filenameHint,
+        &info,
+        &errBuf,
+        errBuf.count
+    ) else {
+        retained.release()
+        throw TestFailure(message: "Failed to open stream \(filenameHint) for seek: \(String(cString: errBuf))")
+    }
+    defer {
+        pd_decoder_close(dec)
+        retained.release()
+    }
+    let dur = max(4.0, info.duration_seconds)
+    let sr = Double(max(1, info.sample_rate))
+    for frac in [0.25, 0.75] {
+        let targetFrame = Int64(dur * frac * sr)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let ok = pd_decoder_seek_frame(dec, targetFrame)
+        var buf = [UInt8](repeating: 0, count: 4096 * 8)
+        let frames = pd_decoder_read_frames(dec, &buf, 4096)
+        let dtMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        try assertEqual(ok, 0, "Seek \(Int(frac * 100))% on \(filenameHint) must succeed")
+        try assertTrue(frames > 0, "Must decode frames after seek on \(filenameHint)")
+        try assertTrue(dtMs < 1500, "Seek latency on \(filenameHint) should be < 1500ms, got \(Int(dtMs)) ms")
+    }
 }
 
 sem.wait()

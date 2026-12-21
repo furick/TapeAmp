@@ -71,14 +71,22 @@ public final class SubsonicSource: RemoteSourceProvider, @unchecked Sendable {
         let clean = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
         if clean.isEmpty || clean == "albums" {
-            let url = try buildURL(endpoint: "getAlbumList2", extraParams: [
-                "type": "alphabeticalByName",
-                "size": "500"
-            ])
-            let (data, _) = try await session.data(from: url)
-            return try Self.parseAlbumListJSON(data, sourceId: config.id) { coverId in
-                try? self.buildURL(endpoint: "getCoverArt", extraParams: ["id": coverId, "size": "600"])
+            var allAlbums: [RemoteEntry] = []
+            let pageSize = 500
+            for page in 0..<4 {
+                let url = try buildURL(endpoint: "getAlbumList2", extraParams: [
+                    "type": "alphabeticalByName",
+                    "size": "\(pageSize)",
+                    "offset": "\(page * pageSize)"
+                ])
+                let (data, _) = try await session.data(from: url)
+                let batch = try Self.parseAlbumListJSON(data, sourceId: config.id) { coverId in
+                    try? self.buildURL(endpoint: "getCoverArt", extraParams: ["id": coverId, "size": "600"])
+                }
+                allAlbums.append(contentsOf: batch)
+                if batch.count < pageSize { break }
             }
+            return allAlbums
         }
 
         if clean.hasPrefix("album/") {
@@ -101,15 +109,24 @@ public final class SubsonicSource: RemoteSourceProvider, @unchecked Sendable {
         coverURLBuilder: (String) -> URL?
     ) throws -> [RemoteEntry] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let sub = root["subsonic-response"] as? [String: Any],
-              let list = sub["albumList2"] as? [String: Any],
+              let sub = root["subsonic-response"] as? [String: Any] else {
+            throw AudioSourceError.protocolError("Subsonic 专辑列表响应无效")
+        }
+        if (sub["status"] as? String) == "failed" {
+            let errMsg = (sub["error"] as? [String: Any])?["message"] as? String ?? "Subsonic 认证失败"
+            throw AudioSourceError.authenticationFailed(errMsg)
+        }
+        guard let list = sub["albumList2"] as? [String: Any],
               let albums = list["album"] as? [[String: Any]] else {
             return []
         }
         return albums.compactMap { a in
             guard let id = a["id"] as? String else { return nil }
-            let name = a["name"] as? String ?? (a["title"] as? String ?? "Album")
-            let artist = a["artist"] as? String
+            let rawName = a["name"] as? String ?? (a["title"] as? String ?? "Album")
+            let cleanedName = RemoteTextSanitizer.repairMojibakeIfNeeded(rawName)
+            let name = cleanedName.isEmpty ? "未命名专辑" : cleanedName
+            let rawArtist = a["artist"] as? String
+            let artist = rawArtist.map(RemoteTextSanitizer.repairMojibakeIfNeeded).flatMap { $0.isEmpty ? nil : $0 }
             let coverId = a["coverArt"] as? String
             let label = artist.map { "\($0) - \(name)" } ?? name
             return RemoteEntry(
@@ -132,17 +149,25 @@ public final class SubsonicSource: RemoteSourceProvider, @unchecked Sendable {
         streamURLBuilder: (String) -> URL?
     ) throws -> [RemoteEntry] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let sub = root["subsonic-response"] as? [String: Any],
-              let album = sub["album"] as? [String: Any],
+              let sub = root["subsonic-response"] as? [String: Any] else {
+            throw AudioSourceError.protocolError("Subsonic 曲目列表响应无效")
+        }
+        if (sub["status"] as? String) == "failed" {
+            let errMsg = (sub["error"] as? [String: Any])?["message"] as? String ?? "Subsonic 认证失败"
+            throw AudioSourceError.authenticationFailed(errMsg)
+        }
+        guard let album = sub["album"] as? [String: Any],
               let songs = album["song"] as? [[String: Any]] else {
             return []
         }
         return songs.compactMap { s in
             guard let id = s["id"] as? String else { return nil }
-            let title = s["title"] as? String ?? "Untitled"
-            let artist = s["artist"] as? String
-            let albumName = s["album"] as? String
-            let suffix = s["suffix"] as? String ?? "flac"
+            let rawTitle = s["title"] as? String ?? "Untitled"
+            let cleanedTitle = RemoteTextSanitizer.repairMojibakeIfNeeded(rawTitle)
+            let title = cleanedTitle.isEmpty ? "Untitled" : cleanedTitle
+            let artist = (s["artist"] as? String).map(RemoteTextSanitizer.repairMojibakeIfNeeded).flatMap { $0.isEmpty ? nil : $0 }
+            let albumName = (s["album"] as? String).map(RemoteTextSanitizer.repairMojibakeIfNeeded).flatMap { $0.isEmpty ? nil : $0 }
+            let suffix = (s["suffix"] as? String)?.lowercased() ?? "flac"
             let size = (s["size"] as? NSNumber)?.int64Value
             let dur = (s["duration"] as? NSNumber)?.doubleValue
             let coverId = s["coverArt"] as? String

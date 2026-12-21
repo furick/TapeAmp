@@ -296,10 +296,14 @@ public final class StreamingFolderScanner: @unchecked Sendable {
             let mountedLocalPath = mountedProvider?.resolvedLocalFilePath(forRemotePath: entry.path)
 
             if let title = entry.title, !title.isEmpty, entry.duration != nil {
+                let fixedTitle = EncodingFixer.repairMojibakeStringIfNeeded(title)
+                let fixedArtist = EncodingFixer.repairMojibakeStringIfNeeded(entry.artist ?? "未知艺术家")
+                let fixedAlbum = EncodingFixer.repairMojibakeStringIfNeeded(entry.album ?? "未知专辑")
                 meta = AudioTagMetadata(
-                    title: title,
-                    artist: entry.artist ?? "未知艺术家",
-                    album: entry.album ?? "未知专辑",
+                    title: fixedTitle.text,
+                    artist: fixedArtist.text,
+                    album: fixedAlbum.text,
+                    encodingRepaired: fixedTitle.wasRepaired || fixedArtist.wasRepaired || fixedAlbum.wasRepaired,
                     sampleRate: 44100,
                     bitDepth: 16,
                     channels: 2,
@@ -364,8 +368,9 @@ public final class StreamingFolderScanner: @unchecked Sendable {
                 hasArtwork: entry.coverURL != nil || meta.hasEmbeddedArtwork || sidecarCoverFound,
                 artworkKey: artKey,
                 encodingRepaired: meta.encodingRepaired,
-                remoteExtraId: entry.extraId,
-                remoteDirectURL: entry.coverURL?.absoluteString ?? entry.directStreamURL?.absoluteString
+                remoteExtraId: entry.extraId ?? entry.directStreamURL?.absoluteString,
+                // Keep remoteDirectURL strictly for artwork cover URLs (never store audio stream URLs here!)
+                remoteDirectURL: entry.coverURL?.absoluteString
             )
 
             batch.append(record)
