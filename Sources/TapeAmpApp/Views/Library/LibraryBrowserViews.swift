@@ -129,7 +129,7 @@ public struct AlbumWallView: View {
     public var body: some View {
         if let album = selectedAlbum {
             albumDetailView(album)
-                .task(id: album.id) {
+                .task(id: "\(album.id)|\(store.libraryDataRevision)") {
                     let db = store.database
                     let albName = album.album
                     let albArtist = album.albumArtist
@@ -171,6 +171,17 @@ public struct AlbumWallView: View {
                                 onSelect: {
                                     loadedAlbumTracks = []
                                     selectedAlbum = album
+                                },
+                                onScrapeAlbum: {
+                                    let db = store.database
+                                    let albName = album.album
+                                    let albArtist = album.albumArtist
+                                    Task.detached(priority: .userInitiated) {
+                                        let tracks = db.fetchTracks(album: albName, albumArtist: albArtist)
+                                        await MainActor.run {
+                                            store.openBatchTagStudio(for: tracks)
+                                        }
+                                    }
                                 }
                             )
                         }
@@ -221,7 +232,7 @@ public struct AlbumWallView: View {
                 .disabled(albumTracks.isEmpty)
 
                 Button(action: { store.openBatchTagStudio(for: albumTracks) }) {
-                    Label("MusicTag 整理", systemImage: "wand.and.stars")
+                    Label("标签与刮削", systemImage: "tag")
                         .font(.system(size: 11.5))
                 }
                 .buttonStyle(.bordered)
@@ -307,6 +318,7 @@ private struct AlbumCardItemView: View {
     let palette: SkinPalette
     let onPlay: () -> Void
     let onSelect: () -> Void
+    let onScrapeAlbum: () -> Void
 
     @State private var isHovered = false
 
@@ -380,6 +392,12 @@ private struct AlbumCardItemView: View {
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("播放专辑", action: onPlay)
+            Button("查看专辑详情", action: onSelect)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+        }
     }
 }
 
@@ -396,7 +414,7 @@ public struct ArtistBrowserView: View {
     public var body: some View {
         if let artist = selectedArtist {
             artistDetailView(artist)
-                .task(id: artist.id) {
+                .task(id: "\(artist.id)|\(store.libraryDataRevision)") {
                     let db = store.database
                     let name = artist.name
                     let tracks = await Task.detached(priority: .userInitiated) {
@@ -914,7 +932,7 @@ private struct TrackRowItemView: View {
             Button(track.isFavorite ? "取消红心" : "加入红心收藏", action: onToggleFavorite)
             Divider()
             Button("添加到歌单...", action: onAddToPlaylist)
-            Button("MusicTag 标签编辑 / 在线刮削...", action: onOpenBatchStudio)
+            Button("编辑标签 / 在线刮削...", action: onOpenBatchStudio)
             if track.originType == .local {
                 Divider()
                 Button("在访达中显示原始文件") {
@@ -1226,7 +1244,7 @@ private struct PlayHistoryRowItemView: View {
             Button(track.isFavorite ? "取消红心" : "加入红心收藏", action: onToggleFavorite)
             Divider()
             Button("添加到歌单...", action: onAddToPlaylist)
-            Button("MusicTag 标签编辑 / 在线刮削...", action: onOpenBatchStudio)
+            Button("编辑标签 / 在线刮削...", action: onOpenBatchStudio)
             if track.originType == .local {
                 Divider()
                 Button("在访达中显示原始文件") {

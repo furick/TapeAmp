@@ -14,8 +14,11 @@ public struct BatchTagStudioSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var proposals: [BatchTagProposal] = []
+    @State private var sourcePrefs: [ScraperSourcePreference] = []
     @State private var missingFieldsOnly: Bool = true
     @State private var writeToAudioFiles: Bool = true
+    @State private var exportSidecarCover: Bool = false
+    @State private var exportSidecarLyrics: Bool = false
     @State private var compressCoverMaxPx: Int = 1000
     @State private var filenameTemplate: String = "{artist} - {title}"
     @State private var batchAlbum: String = ""
@@ -25,6 +28,7 @@ public struct BatchTagStudioSheet: View {
     @State private var findText: String = ""
     @State private var replaceText: String = ""
     @State private var isScraping: Bool = false
+    @State private var scrapingTrackID: String?
     @State private var scrapeProgressText: String = ""
     @State private var isCommitting: Bool = false
     @State private var statusMessage: String?
@@ -39,18 +43,18 @@ public struct BatchTagStudioSheet: View {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("批量标签与在线匹配")
+                    Text("批量标签与在线刮削")
                         .font(.system(size: 16, weight: .bold))
-                    Text("已选中 \(proposals.count) 首曲目")
+                    Text("已加载 \(proposals.count) 首曲目 · 已勾选 \(proposals.filter(\.isChecked).count) 首")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                 }
                 Spacer()
                 Button(action: runOneClickMagicMatch) {
-                    Label(isScraping ? scrapeProgressText : "在线匹配标签", systemImage: "wand.and.stars")
+                    Label(isScraping ? scrapeProgressText : "一键在线刮削", systemImage: "sparkles")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isScraping || proposals.isEmpty)
+                .disabled(isScraping || proposals.filter(\.isChecked).isEmpty || sourcePrefs.filter(\.isEnabled).isEmpty)
             }
             .padding(16)
 
@@ -60,10 +64,53 @@ public struct BatchTagStudioSheet: View {
                 // Left Toolbox: Batch Field Edit, Template Extract, Text/Encoding Tools
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        GroupBox("匹配选项") {
+                        GroupBox("刮削音源与优先级") {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(Array(sourcePrefs.enumerated()), id: \.element.id) { idx, pref in
+                                    HStack(spacing: 6) {
+                                        Toggle(isOn: Binding(
+                                            get: { sourcePrefs[idx].isEnabled },
+                                            set: { newVal in
+                                                sourcePrefs[idx].isEnabled = newVal
+                                                store.batchTagEngine.updateSourcePreferences(sourcePrefs)
+                                            }
+                                        )) {
+                                            HStack(spacing: 5) {
+                                                Text("\(idx + 1)")
+                                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                    .foregroundColor(.secondary)
+                                                    .frame(width: 14, alignment: .trailing)
+                                                Text(pref.name)
+                                                    .font(.system(size: 12))
+                                            }
+                                        }
+                                        .toggleStyle(.checkbox)
+                                        Spacer()
+                                        Button(action: { moveSource(at: idx, by: -1) }) {
+                                            Image(systemName: "chevron.up").font(.system(size: 9.5, weight: .semibold))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx == 0)
+                                        Button(action: { moveSource(at: idx, by: 1) }) {
+                                            Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .semibold))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(idx == sourcePrefs.count - 1)
+                                    }
+                                }
+                            }
+                            .padding(6)
+                        }
+
+                        GroupBox("刮削选项") {
                             VStack(alignment: .leading, spacing: 8) {
                                 Toggle("仅补全缺失字段", isOn: $missingFieldsOnly)
+                                    .onChange(of: missingFieldsOnly) { _, newValue in
+                                        reapplySelectedCandidates(missingOnly: newValue)
+                                    }
                                 Toggle("同时写入音频文件", isOn: $writeToAudioFiles)
+                                Toggle("导出目录封面 (cover.jpg)", isOn: $exportSidecarCover)
+                                Toggle("导出外挂歌词 (.lrc)", isOn: $exportSidecarLyrics)
                                 HStack {
                                     Text("封面最大边长:")
                                     Picker("", selection: $compressCoverMaxPx) {
@@ -109,7 +156,7 @@ public struct BatchTagStudioSheet: View {
                             .padding(6)
                         }
 
-                        GroupBox("批量文本清理 & 编码/繁简修复") {
+                        GroupBox("批量文本清理 & 繁简转换") {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     TextField("查找", text: $findText).textFieldStyle(.roundedBorder)
@@ -129,7 +176,7 @@ public struct BatchTagStudioSheet: View {
                 }
                 .frame(minWidth: 270, maxWidth: 310)
 
-                // Right Side: Diff Preview Table
+                // Right Side: Diff Preview Table with Live Cover Art Preview
                 VStack(spacing: 0) {
                     HStack {
                         Text("变更预览（仅勾选且有改动的曲目会被保存）")
@@ -146,52 +193,107 @@ public struct BatchTagStudioSheet: View {
 
                     List {
                         ForEach($proposals) { $prop in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 8) {
-                                    Toggle("", isOn: $prop.isChecked).labelsHidden()
-                                    TextField("标题", text: $prop.proposedTitle).textFieldStyle(.roundedBorder)
-                                    TextField("歌手", text: $prop.proposedArtist).textFieldStyle(.roundedBorder).frame(width: 120)
-                                    TextField("专辑", text: $prop.proposedAlbum).textFieldStyle(.roundedBorder).frame(width: 140)
-                                    TextField("年份", value: $prop.proposedYear, format: .number).textFieldStyle(.roundedBorder).frame(width: 58)
+                            HStack(alignment: .center, spacing: 10) {
+                                Toggle("", isOn: $prop.isChecked).labelsHidden()
+
+                                // Cover preview: shows newly scraped cover immediately, or existing track cover
+                                Group {
+                                    if let coverURL = prop.proposedCoverURL {
+                                        AsyncImage(url: coverURL) { phase in
+                                            switch phase {
+                                            case .success(let img):
+                                                img.resizable().aspectRatio(contentMode: .fill)
+                                            case .failure:
+                                                Color.secondary.opacity(0.18)
+                                                    .overlay(Image(systemName: "photo").font(.system(size: 12)).foregroundColor(.secondary))
+                                            default:
+                                                ProgressView().scaleEffect(0.55)
+                                            }
+                                        }
+                                        .frame(width: 42, height: 42)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.green.opacity(0.75), lineWidth: 1.5))
+                                    } else {
+                                        AsyncArtworkView(
+                                            artworkKey: prop.track.artworkKey,
+                                            localAudioPath: prop.track.originType == .local ? prop.track.filePath : nil,
+                                            size: 42,
+                                            cornerRadius: 6
+                                        )
+                                    }
                                 }
-                                HStack(spacing: 10) {
-                                    if prop.hasChanges {
-                                        Text("已修改")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Color.orange.opacity(0.22)).foregroundColor(.orange).cornerRadius(3)
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 8) {
+                                        TextField("标题", text: $prop.proposedTitle).textFieldStyle(.roundedBorder)
+                                        TextField("歌手", text: $prop.proposedArtist).textFieldStyle(.roundedBorder).frame(width: 118)
+                                        TextField("专辑", text: $prop.proposedAlbum).textFieldStyle(.roundedBorder).frame(width: 132)
+                                        TextField("年份", value: $prop.proposedYear, format: .number).textFieldStyle(.roundedBorder).frame(width: 56)
+                                        Button(action: { runSingleTrackMatch(trackId: prop.id, onlySourceId: nil) }) {
+                                            if scrapingTrackID == prop.id {
+                                                ProgressView().scaleEffect(0.55).frame(width: 16, height: 16)
+                                            } else {
+                                                Image(systemName: "arrow.clockwise")
+                                                    .font(.system(size: 11))
+                                            }
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(isScraping || scrapingTrackID != nil)
+                                        .help("按当前标题与歌手重新刮削此曲")
                                     }
-                                    if prop.proposedCoverURL != nil {
-                                        Text("含新高清封面")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.2)).foregroundColor(.green).cornerRadius(3)
-                                    }
-                                    if prop.proposedLyrics != prop.track.embeddedLyrics && !prop.proposedLyrics.isEmpty {
-                                        Text("含新同步歌词")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Color.blue.opacity(0.2)).foregroundColor(.blue).cornerRadius(3)
-                                    }
-                                    Text(prop.statusNote.isEmpty ? (prop.track.filePath as NSString).lastPathComponent : prop.statusNote)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if prop.candidates.count > 1 {
-                                        Menu("切换匹配 (\(prop.candidates.count))") {
-                                            ForEach(prop.candidates) { cand in
-                                                Button("\(cand.sourceName): \(cand.artist) - \(cand.title) [\(cand.album)]") {
-                                                    prop.applyCandidate(cand, missingFieldsOnly: missingFieldsOnly)
+                                    HStack(spacing: 8) {
+                                        if prop.hasChanges {
+                                            Text("已修改")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Color.orange.opacity(0.22)).foregroundColor(.orange).cornerRadius(3)
+                                        }
+                                        if prop.proposedCoverURL != nil {
+                                            Text("新封面")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.2)).foregroundColor(.green).cornerRadius(3)
+                                        }
+                                        if prop.proposedLyrics != prop.track.embeddedLyrics && !prop.proposedLyrics.isEmpty {
+                                            Text("新歌词")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.2)).foregroundColor(.blue).cornerRadius(3)
+                                        }
+                                        Text(prop.statusNote.isEmpty ? (prop.track.filePath as NSString).lastPathComponent : prop.statusNote)
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Menu("指定源") {
+                                            ForEach(sourcePrefs) { src in
+                                                Button("用 \(src.name) 重搜") {
+                                                    runSingleTrackMatch(trackId: prop.id, onlySourceId: src.id)
                                                 }
                                             }
                                         }
                                         .menuStyle(.borderlessButton)
+                                        .font(.system(size: 10.5))
                                         .fixedSize()
+                                        .disabled(isScraping || scrapingTrackID != nil)
+
+                                        if prop.candidates.count > 1 {
+                                            Menu("切换匹配 (\(prop.candidates.count))") {
+                                                ForEach(prop.candidates) { cand in
+                                                    Button("\(cand.sourceName): \(cand.artist) - \(cand.title) [\(cand.album)]\(cand.year > 0 ? " (\(cand.year))" : "")") {
+                                                        let artMissing = !prop.track.hasArtwork || ArtworkCache.shared.hasKnownMissing(key: prop.track.artworkKey)
+                                                        prop.applyCandidate(cand, missingFieldsOnly: missingFieldsOnly, artworkMissingOnDisk: artMissing)
+                                                    }
+                                                }
+                                            }
+                                            .menuStyle(.borderlessButton)
+                                            .font(.system(size: 10.5))
+                                            .fixedSize()
+                                        }
                                     }
                                 }
                             }
-                            .padding(.vertical, 3)
+                            .padding(.vertical, 4)
                         }
                     }
                 }
@@ -214,9 +316,40 @@ public struct BatchTagStudioSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 960, height: 640)
+        .frame(width: 1000, height: 650)
         .onAppear {
             proposals = initialTracks.map { BatchTagProposal(track: $0) }
+            sourcePrefs = store.batchTagEngine.currentSourcePreferences()
+        }
+    }
+
+    private func moveSource(at index: Int, by offset: Int) {
+        let target = index + offset
+        guard sourcePrefs.indices.contains(index), sourcePrefs.indices.contains(target) else { return }
+        sourcePrefs.swapAt(index, target)
+        store.batchTagEngine.updateSourcePreferences(sourcePrefs)
+    }
+
+    private func reapplySelectedCandidates(missingOnly: Bool) {
+        for i in proposals.indices {
+            if let cand = proposals[i].selectedCandidate {
+                let artMissing = !proposals[i].track.hasArtwork || ArtworkCache.shared.hasKnownMissing(key: proposals[i].track.artworkKey)
+                proposals[i].applyCandidate(cand, missingFieldsOnly: missingOnly, artworkMissingOnDisk: artMissing)
+            }
+        }
+        updateSummaryMessage()
+    }
+
+    private func updateSummaryMessage() {
+        let checked = proposals.filter(\.isChecked)
+        let matched = checked.filter { !$0.candidates.isEmpty }.count
+        let changed = checked.filter(\.hasChanges).count
+        if matched == 0 {
+            statusMessage = "未匹配到在线结果，请检查网络或微调标题/歌手后重搜"
+        } else if changed == 0 && missingFieldsOnly {
+            statusMessage = "已匹配 \(matched)/\(checked.count) 首，原标签均完整；取消「仅补全缺失字段」即可覆盖"
+        } else {
+            statusMessage = "已匹配 \(matched)/\(checked.count) 首，共 \(changed) 首待写入"
         }
     }
 
@@ -270,13 +403,38 @@ public struct BatchTagStudioSheet: View {
         }
     }
 
+    private func runSingleTrackMatch(trackId: String, onlySourceId: String?) {
+        guard let idx = proposals.firstIndex(where: { $0.id == trackId }) else { return }
+        scrapingTrackID = trackId
+        let current = proposals[idx]
+        let missingOnly = missingFieldsOnly
+        let filterSet: Set<String>? = onlySourceId.map { [$0] }
+        Task {
+            let updated = await store.batchTagEngine.autoMatchSingle(
+                current,
+                missingFieldsOnly: missingOnly,
+                onlySourceIds: filterSet
+            )
+            if let targetIdx = proposals.firstIndex(where: { $0.id == trackId }) {
+                proposals[targetIdx] = updated
+            }
+            scrapingTrackID = nil
+            updateSummaryMessage()
+        }
+    }
+
     private func runOneClickMagicMatch() {
         isScraping = true
-        scrapeProgressText = "0/\(proposals.count)"
+        let checkedTotal = proposals.filter(\.isChecked).count
+        let enabledNames = sourcePrefs.filter(\.isEnabled).map(\.name).joined(separator: " → ")
+        scrapeProgressText = "0/\(checkedTotal)"
+        statusMessage = "正在按优先级刮削（\(enabledNames)）..."
+        let snapshot = proposals
+        let missingOnly = missingFieldsOnly
         Task {
             let updated = await store.batchTagEngine.batchAutoMatch(
-                proposals: proposals,
-                missingFieldsOnly: missingFieldsOnly
+                proposals: snapshot,
+                missingFieldsOnly: missingOnly
             ) { done, total in
                 Task { @MainActor in
                     self.scrapeProgressText = "刮削中 \(done)/\(total)"
@@ -284,20 +442,23 @@ public struct BatchTagStudioSheet: View {
             }
             self.proposals = updated
             self.isScraping = false
-            self.statusMessage = "在线批量刮削完成，请确认 Diff 后点击写入"
+            self.updateSummaryMessage()
         }
     }
 
     private func commitAll() {
         isCommitting = true
+        statusMessage = writeToAudioFiles ? "正在下载封面并安全写入音频文件..." : "正在保存至本地曲库..."
         Task {
             let res = await store.batchTagEngine.commitProposals(
                 proposals,
                 writeToAudioFiles: writeToAudioFiles,
-                compressCoverMaxPx: compressCoverMaxPx
+                compressCoverMaxPx: compressCoverMaxPx,
+                exportSidecarCover: exportSidecarCover,
+                exportSidecarLyrics: exportSidecarLyrics
             )
             self.isCommitting = false
-            store.refreshLibraryState()
+            store.didCommitTagEdits(res.updatedTracks)
             if res.failed.isEmpty {
                 store.showTemporaryBanner("已更新 \(res.succeeded) 首曲目标签")
                 dismiss()

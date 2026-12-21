@@ -139,21 +139,47 @@
     };
   }
 
+  function upgradeHTTPS(url) {
+    if (!url) return null;
+    const s = String(url).replace(/^http:\/\//i, "https://");
+    return s.indexOf("?") >= 0 ? s : (s + "?param=1000y1000");
+  }
+
   function searchSongs(title, artist, duration) {
     const kw = (title + " " + (artist === "未知艺术家" ? "" : artist)).trim();
     if (!kw) return [];
-    const resp = weapiPost("/weapi/cloudsearch/get/web", {
-      s: kw,
-      type: 1,
-      limit: 8,
-      offset: 0
+    let songs = [];
+    const pcUrl = BASE + "/api/cloudsearch/pc?s=" + encodeURIComponent(kw) + "&type=1&limit=8&offset=0";
+    const pcRes = tapeamp.fetch(pcUrl, {
+      method: "GET",
+      headers: {
+        "Referer": "https://music.163.com/",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
+      }
     });
-    const songs = (resp.json && resp.json.result && resp.json.result.songs) || [];
+    try {
+      const pcJson = JSON.parse(pcRes.body || "{}");
+      songs = (pcJson && pcJson.result && pcJson.result.songs) || [];
+    } catch (e) {}
+
+    if (!songs.length) {
+      const resp = weapiPost("/weapi/cloudsearch/get/web", {
+        s: kw,
+        type: 1,
+        limit: 8,
+        offset: 0
+      });
+      songs = (resp.json && resp.json.result && resp.json.result.songs) || [];
+    }
+
     return songs.map(s => {
       const artists = (s.ar || s.artists || []).map(a => a.name).join(" / ");
       const album = (s.al && s.al.name) || (s.album && s.album.name) || "";
       const durSec = Number(s.dt || s.duration || 0) / 1000.0;
-      const cover = (s.al && s.al.picUrl) || null;
+      const cover = upgradeHTTPS((s.al && s.al.picUrl) || null);
+      const pubMs = Number(s.publishTime || (s.album && s.album.publishTime) || 0);
+      const year = pubMs > 0 ? new Date(pubMs).getUTCFullYear() : 0;
+      const trackNo = Number(s.no || 0);
       let score = 0.5;
       if ((s.name || "").toLowerCase() === (title || "").toLowerCase()) score += 0.25;
       if (artist && artists.toLowerCase().indexOf(artist.toLowerCase()) >= 0) score += 0.15;
@@ -163,6 +189,8 @@
         title: String(s.name || ""),
         artist: artists,
         album: album,
+        year: year,
+        trackNumber: trackNo,
         durationSeconds: durSec,
         coverURL: cover,
         confidence: Math.min(0.99, score)
@@ -332,23 +360,30 @@
       return { ok: Number(resp.json && resp.json.code) === 200 };
     },
 
-    // MetadataProvider hook: plugs directly into MusicTag Batch Scraper!
+    // MetadataProvider hook: plugs directly into BatchTagEngine!
     searchMetadata: function (args) {
       const songs = searchSongs(args.title || "", args.artist || "", Number(args.duration || 0)).slice(0, 3);
       const results = songs.map(s => {
         let synced = null;
-        const lrcResp = weapiPost("/weapi/song/lyric", { id: s.id, lv: -1, tv: -1 });
-        if (lrcResp.json && lrcResp.json.lrc && lrcResp.json.lrc.lyric) {
-          synced = lrcResp.json.lrc.lyric;
-          if (lrcResp.json.tlyric && lrcResp.json.tlyric.lyric) {
-            // Append bilingual translation lines (LyricsEngine merges matching timestamps automatically!)
-            synced += "\n" + lrcResp.json.tlyric.lyric;
+        const lrcUrl = BASE + "/api/song/lyric?id=" + encodeURIComponent(s.id) + "&lv=1&tv=1";
+        const lrcRes = tapeamp.fetch(lrcUrl, {
+          method: "GET",
+          headers: { "Referer": "https://music.163.com/", "User-Agent": "Mozilla/5.0" }
+        });
+        let lrcJson = {};
+        try { lrcJson = JSON.parse(lrcRes.body || "{}"); } catch (e) {}
+        if (lrcJson && lrcJson.lrc && lrcJson.lrc.lyric) {
+          synced = lrcJson.lrc.lyric;
+          if (lrcJson.tlyric && lrcJson.tlyric.lyric) {
+            synced += "\n" + lrcJson.tlyric.lyric;
           }
         }
         return {
           title: s.title,
           artist: s.artist,
           album: s.album,
+          year: s.year || 0,
+          trackNumber: s.trackNumber || 0,
           duration: s.durationSeconds,
           coverURL: s.coverURL,
           syncedLyrics: synced,

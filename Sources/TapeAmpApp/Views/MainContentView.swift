@@ -575,7 +575,7 @@ public struct MainContentView: View {
             .cornerRadius(16)
             .frame(width: 196)
 
-            // Quiet Borderless Action Icons: Skin Switcher (⌘⇧T) + MusicTag + Mini Player + Right Drawer
+            // Quiet Borderless Action Icons: Skin Switcher (⌘⇧T) + Mini Player
             Button(action: {
                 store.showSkinPopover.toggle()
                 store.showFilterPopover = false
@@ -593,20 +593,6 @@ public struct MainContentView: View {
             .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
                 SkinSwitcherPopoverView(store: store, palette: palette)
             }
-
-            Button(action: {
-                let target = store.selectedTrackIDs.isEmpty ? Array(store.tracks.prefix(150)) : store.tracks.filter { store.selectedTrackIDs.contains($0.id) }
-                store.openBatchTagStudio(for: target)
-            }) {
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 13.5))
-                    .foregroundColor(palette.secondaryText)
-                    .frame(width: 28, height: 28)
-                    .background(Color.white.opacity(0.001))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("MusicTag 批量标签与在线刮削")
 
             Button(action: { store.onToggleMiniPlayer?() }) {
                 Image(systemName: "pip")
@@ -813,17 +799,8 @@ public struct MainContentView: View {
             .tint(.white)
             .controlSize(.small)
 
-            Button("打开 MusicTag 工作台") {
-                let pool: [TrackRecord]
-                if store.destination == .playHistory {
-                    pool = store.playHistory.map(\.track)
-                } else if store.destination == .allTracks && store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    pool = store.allFilteredTracks
-                } else {
-                    pool = store.tracks
-                }
-                let picked = pool.filter { store.selectedTrackIDs.contains($0.id) }
-                store.openBatchTagStudio(for: picked)
+            Button("批量标签与刮削") {
+                store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
             }
             .buttonStyle(.borderedProminent)
             .tint(palette.accent)

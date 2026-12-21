@@ -39,6 +39,7 @@ public final class PluginHost: @unchecked Sendable {
     private let lock = NSLock()
     private var plugins: [String: InstalledPlugin] = [:]
     private var activeContexts: [String: (vm: JSVirtualMachine, ctx: JSContext, lastUsed: Date)] = [:]
+    private var pluginQueues: [String: DispatchQueue] = [:]
     private let enabledStateKey = "com.tapeamp.plugins.enabledMap.v1"
 
     public init(
@@ -202,13 +203,23 @@ public final class PluginHost: @unchecked Sendable {
         }
     }
 
+    private func serialQueue(for pluginId: String) -> DispatchQueue {
+        lock.lock()
+        defer { lock.unlock() }
+        if let q = pluginQueues[pluginId] { return q }
+        let q = DispatchQueue(label: "com.tapeamp.plugin.\(pluginId)", qos: .userInitiated)
+        pluginQueues[pluginId] = q
+        return q
+    }
+
     public func callRawJSON(
         pluginId: String,
         method: String,
         payload: [String: Any] = [:]
     ) async throws -> String {
-        try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
+        let q = serialQueue(for: pluginId)
+        return try await withCheckedThrowingContinuation { cont in
+            q.async {
                 do {
                     let result = try self.executeSync(pluginId: pluginId, method: method, payload: payload)
                     cont.resume(returning: result)
@@ -355,6 +366,10 @@ public final class PluginHost: @unchecked Sendable {
         let sha256Hex: @convention(block) (String) -> String = { input in
             SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
         }
+        let base64Decode: @convention(block) (String) -> String = { input in
+            guard let data = Data(base64Encoded: input, options: [.ignoreUnknownCharacters]) else { return "" }
+            return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        }
 
         // 3. Keychain-backed plugin-scoped secure storage (e.g. NetEase MUSIC_U, Cloud Drive tokens)
         let secureGet: @convention(block) (String) -> String = { key in
@@ -378,6 +393,7 @@ public final class PluginHost: @unchecked Sendable {
         hostObj.setObject(unsafeBitCast(aesCbcEncryptBase64, to: AnyObject.self), forKeyedSubscript: "aes128CbcEncrypt" as NSString)
         hostObj.setObject(unsafeBitCast(md5Hex, to: AnyObject.self), forKeyedSubscript: "md5" as NSString)
         hostObj.setObject(unsafeBitCast(sha256Hex, to: AnyObject.self), forKeyedSubscript: "sha256" as NSString)
+        hostObj.setObject(unsafeBitCast(base64Decode, to: AnyObject.self), forKeyedSubscript: "base64Decode" as NSString)
         hostObj.setObject(unsafeBitCast(secureGet, to: AnyObject.self), forKeyedSubscript: "secureGet" as NSString)
         hostObj.setObject(unsafeBitCast(secureSet, to: AnyObject.self), forKeyedSubscript: "secureSet" as NSString)
         hostObj.setObject(unsafeBitCast(cacheGet, to: AnyObject.self), forKeyedSubscript: "cacheGet" as NSString)
@@ -492,6 +508,7 @@ public final class PluginHost: @unchecked Sendable {
 /// Bridges any JS `metadataProvider` plugin into MusicTag's BatchTagEngine.
 private final class JSPluginMetadataScraper: OnlineMetadataScraperProvider, @unchecked Sendable {
     let pluginId: String
+    var providerId: String { pluginId }
     let providerName: String
     let host: PluginHost
 
@@ -506,6 +523,8 @@ private final class JSPluginMetadataScraper: OnlineMetadataScraperProvider, @unc
         let artist: String
         let album: String?
         let year: Int?
+        let genre: String?
+        let trackNumber: Int?
         let coverURL: String?
         let syncedLyrics: String?
         let duration: Double?
@@ -526,6 +545,8 @@ private final class JSPluginMetadataScraper: OnlineMetadataScraperProvider, @unc
                 artist: c.artist,
                 album: c.album ?? "",
                 year: c.year ?? 0,
+                genre: c.genre ?? "",
+                trackNumber: c.trackNumber ?? 0,
                 duration: c.duration ?? 0,
                 coverURL: c.coverURL.flatMap(URL.init(string:)),
                 syncedLyrics: c.syncedLyrics,

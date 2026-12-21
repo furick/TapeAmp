@@ -462,9 +462,9 @@ Task {
         try assertTrue(memAfterScan < 150.0, "Memory after scan must stay < 150 MB (actual: \(memAfterScan) MB)")
     }
 
-    print("\n[4] TapeAmpPlugins — JavaScriptCore Sandbox, 0-MB Unload & 4 Official Plugins")
+    print("\n[4] TapeAmpPlugins — JavaScriptCore Sandbox, 0-MB Unload & 7 Official Plugins")
 
-    await runTest("Domain Whitelist Sandbox + All 4 Official Plugins + 0-Context Unload") {
+    await runTest("Domain Whitelist Sandbox + All 7 Official Plugins + 0-Context Unload") {
         try assertTrue(PluginHost.isURLAllowed(URL(string: "https://music.163.com/weapi/test")!, allowedDomains: ["music.163.com"]), "Allowed exact")
         try assertTrue(PluginHost.isURLAllowed(URL(string: "https://api.alipan.com/v2/file")!, allowedDomains: ["*.alipan.com"]), "Allowed wildcard")
         try assertTrue(!PluginHost.isURLAllowed(URL(string: "https://evil.com/x")!, allowedDomains: ["music.163.com"]), "Blocked evil")
@@ -485,9 +485,11 @@ Task {
         let host = PluginHost(database: try LibraryDatabase(path: dbPath), userPluginsDirectory: userDir, builtInPluginsDirectories: [repoPlugins], userDefaults: testDefaults)
 
         let ids = Set(host.listPlugins().map(\.id))
-        for expected in ["netease-comments", "cloud-alipan", "cloud-quark", "cloud-baidu"] {
+        for expected in ["netease-comments", "scraper-qqmusic", "scraper-netease", "scraper-kugou", "cloud-alipan", "cloud-quark", "cloud-baidu"] {
             try assertTrue(ids.contains(expected), "Missing official plugin \(expected)")
         }
+        let scrapers = host.makeMetadataScrapers()
+        try assertEqual(Set(scrapers.map(\.providerId)), Set(["scraper-qqmusic", "scraper-netease", "scraper-kugou"]), "Expected all 3 scraper plugins registered")
         try assertEqual(host.activeContextCount(), 0, "Idle context count must be 0")
 
         // Load & execute netease-comments logout + test cloud-alipan empty credential guard
@@ -626,6 +628,149 @@ func runV2Tests() async {
 
     await runTest("ParametricEQ All 8 Built-in Presets Stability & Zero-Clip Guarantee") {
         try testAllEightEQPresetsStability()
+    }
+
+    await runTest("Smart Path Hint Inference & BatchTagProposal Missing-Fields Repair") {
+        let h1 = NativeTagReaderWriter.inferHintsFromPath("/music/Radiohead/06 - Karma Police.m4a")
+        try assertEqual(h1.title, "Karma Police")
+        try assertEqual(h1.artist, "Radiohead")
+        try assertEqual(h1.trackNumber, 6)
+
+        let h2 = NativeTagReaderWriter.inferHintsFromPath("/music/张学友/张学友 - 01.吻别.flac")
+        try assertEqual(h2.title, "吻别")
+        try assertEqual(h2.artist, "张学友")
+        try assertEqual(h2.trackNumber, 1)
+
+        let h3 = NativeTagReaderWriter.inferHintsFromPath("/music/张学友/张学友-情网.flac")
+        try assertEqual(h3.title, "情网")
+        try assertEqual(h3.artist, "张学友")
+
+        let h4 = NativeTagReaderWriter.inferHintsFromPath("/music/张学友/05 寂寞的男人.wav")
+        try assertEqual(h4.title, "寂寞的男人")
+        try assertEqual(h4.artist, "张学友")
+        try assertEqual(h4.trackNumber, 5)
+
+        let h5 = NativeTagReaderWriter.inferHintsFromPath("/music/Maroon 5 (魔力红乐团)/Maroon-What_Lovers_Do.flac")
+        try assertEqual(h5.title, "What Lovers Do")
+        try assertEqual(h5.artist, "Maroon 5")
+
+        // Verify proposal repairs fallback title, numeric artist, missing album, missing artwork & lyrics even when missingFieldsOnly=true
+        let messyTrack = TrackRecord(
+            id: "t-messy",
+            filePath: "/music/Radiohead/06 - Karma Police.m4a",
+            folderPath: "/music/Radiohead",
+            title: "06 - Karma Police",
+            artist: "06",
+            album: "未知专辑",
+            hasArtwork: false
+        )
+        var prop = BatchTagProposal(track: messyTrack)
+        let cand = OnlineMetadataCandidate(
+            sourceName: "网易云音乐 + iTunes",
+            title: "Karma Police",
+            artist: "Radiohead",
+            album: "OK Computer",
+            year: 1997,
+            genre: "Alternative",
+            trackNumber: 6,
+            coverURL: URL(string: "https://example.com/okc.jpg"),
+            syncedLyrics: "[00:01.00]Karma police",
+            confidence: 0.96
+        )
+        prop.applyCandidate(cand, missingFieldsOnly: true)
+        try assertEqual(prop.proposedTitle, "Karma Police")
+        try assertEqual(prop.proposedArtist, "Radiohead")
+        try assertEqual(prop.proposedAlbum, "OK Computer")
+        try assertEqual(prop.proposedYear, 1997)
+        try assertEqual(prop.proposedGenre, "Alternative")
+        try assertTrue(prop.proposedCoverURL != nil, "Missing artwork must accept candidate coverURL")
+        try assertTrue(!prop.proposedLyrics.isEmpty, "Missing lyrics must accept synced lyrics")
+        try assertTrue(prop.hasChanges, "Repaired proposal must report hasChanges")
+    }
+
+    if let scrapeDir = ProcessInfo.processInfo.environment["TAPEAMP_SCRAPE_TEST_DIR"],
+       !scrapeDir.isEmpty,
+       FileManager.default.fileExists(atPath: scrapeDir) {
+        await runTest("End-to-End Live Scraping & Bit-Exact Atomic Write-Back on Stripped Files") {
+            let dbPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_scrape_\(UUID().uuidString).sqlite").path
+            let artDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_scrape_art_\(UUID().uuidString)")
+            let plugUserDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_scrape_plu_\(UUID().uuidString)")
+            let suiteName = "com.tapeamp.scrape.test.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer {
+                try? FileManager.default.removeItem(atPath: dbPath)
+                try? FileManager.default.removeItem(at: artDir)
+                try? FileManager.default.removeItem(at: plugUserDir)
+                testDefaults.removePersistentDomain(forName: suiteName)
+            }
+            let db = try LibraryDatabase(path: dbPath)
+            let artCache = ArtworkCache(diskDirectory: artDir)
+            let repoPlugins = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Plugins")
+            let pluginHost = PluginHost(
+                database: db,
+                userPluginsDirectory: plugUserDir,
+                builtInPluginsDirectories: [repoPlugins],
+                userDefaults: testDefaults
+            )
+            let scanner = StreamingFolderScanner(database: db)
+            let scanned = await scanner.scanLocalFolders([scrapeDir])
+            try assertTrue(scanned > 0, "Expected stripped audio files in TAPEAMP_SCRAPE_TEST_DIR")
+
+            let tracks = db.fetchAllTracks()
+            var beforeHashes: [String: SHA256Digest] = [:]
+            for t in tracks {
+                try assertTrue(!t.hasArtwork, "Stripped file \(t.filePath) must report hasArtwork == false")
+                beforeHashes[t.id] = decodeFirstFramesHash(path: t.filePath)
+            }
+
+            let engine = BatchTagEngine(database: db, artworkCache: artCache, userDefaults: testDefaults)
+            engine.registerPluginScrapers(pluginHost.makeMetadataScrapers())
+            let prefs = engine.currentSourcePreferences()
+            try assertEqual(prefs.map(\.id), ["scraper-qqmusic", "scraper-netease", "builtin-itunes", "scraper-kugou", "builtin-lrclib"], "Default MusicTag source priority order")
+
+            // Verify each individual domestic plugin source returns live results on Jay Chou / classic tracks
+            let jayProbe = TrackRecord(id: "probe-jay", filePath: "/music/周杰伦 - 晴天.flac", folderPath: "/music", title: "晴天", artist: "周杰伦", album: "未知专辑", duration: 269)
+            let qqHits = await engine.searchOnline(for: jayProbe, onlySourceIds: ["scraper-qqmusic"])
+            try assertTrue(qqHits.first?.album == "叶惠美" && qqHits.first?.coverURL != nil && qqHits.first?.bestLyrics != nil, "QQ Music plugin must match 周杰伦-晴天《叶惠美》with cover+lyrics")
+            let kgHits = await engine.searchOnline(for: jayProbe, onlySourceIds: ["scraper-kugou"])
+            try assertTrue(kgHits.first?.album == "叶惠美" && kgHits.first?.coverURL != nil && kgHits.first?.bestLyrics != nil, "KuGou plugin must match 周杰伦-晴天《叶惠美》with cover+lyrics")
+            print("     🎵 Single-source check: QQ Music -> \(qqHits.first!.artist)-\(qqHits.first!.title)《\(qqHits.first!.album)》(\(qqHits.first!.year)) | KuGou -> \(kgHits.first!.artist)-\(kgHits.first!.title)《\(kgHits.first!.album)》(\(kgHits.first!.year))")
+
+            let initialProps = tracks.map { BatchTagProposal(track: $0) }
+            let matchedProps = await engine.batchAutoMatch(proposals: initialProps, missingFieldsOnly: true)
+            for p in matchedProps {
+                print("     🔎 [\(URL(fileURLWithPath: p.track.filePath).lastPathComponent)] -> \(p.proposedArtist) - \(p.proposedTitle) | 《\(p.proposedAlbum)》(\(p.proposedYear)) | genre=\(p.proposedGenre) | cover=\(p.proposedCoverURL != nil) | lrc=\(!p.proposedLyrics.isEmpty) | \(p.statusNote)")
+                try assertTrue(!p.candidates.isEmpty, "No match for \(p.track.filePath)")
+                try assertTrue(p.hasChanges, "Expected changes for stripped \(p.track.filePath)")
+            }
+
+            let commitRes = await engine.commitProposals(
+                matchedProps,
+                writeToAudioFiles: true,
+                compressCoverMaxPx: 1000,
+                exportSidecarCover: true,
+                exportSidecarLyrics: true
+            )
+            try assertEqual(commitRes.failed.count, 0, "Commit failures: \(commitRes.failed)")
+            try assertEqual(commitRes.succeeded, tracks.count, "All stripped tracks must commit cleanly")
+
+            for updated in commitRes.updatedTracks {
+                let reread = NativeTagReaderWriter.readLocal(path: updated.filePath, includeArtwork: true)
+                try assertEqual(reread.title, updated.title, "Reread title mismatch for \(updated.filePath)")
+                try assertEqual(reread.artist, updated.artist, "Reread artist mismatch for \(updated.filePath)")
+                try assertEqual(reread.album, updated.album, "Reread album mismatch for \(updated.filePath)")
+                try assertTrue(reread.artworkData != nil && (reread.artworkData?.count ?? 0) > 1000, "Embedded artwork missing after write-back on \(updated.filePath)")
+                let audioURL = URL(fileURLWithPath: updated.filePath)
+                try assertTrue(FileManager.default.fileExists(atPath: audioURL.deletingLastPathComponent().appendingPathComponent("cover.jpg").path), "Sidecar cover.jpg missing")
+                try assertTrue(FileManager.default.fileExists(atPath: audioURL.deletingPathExtension().appendingPathExtension("lrc").path), "Sidecar .lrc missing")
+                let afterHash = decodeFirstFramesHash(path: updated.filePath)
+                try assertEqual(beforeHashes[updated.id], afterHash, "PCM audio changed after tag write on \(updated.filePath)!")
+            }
+        }
     }
 }
 

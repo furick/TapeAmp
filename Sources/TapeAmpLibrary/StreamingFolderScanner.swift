@@ -186,7 +186,7 @@ public final class StreamingFolderScanner: @unchecked Sendable {
             replayGainTrackDB: meta.replayGainTrackDB,
             replayGainAlbumDB: meta.replayGainAlbumDB,
             replayGainPeak: meta.replayGainPeak,
-            hasArtwork: true,
+            hasArtwork: meta.hasEmbeddedArtwork,
             artworkKey: artKey,
             encodingRepaired: meta.encodingRepaired
         )

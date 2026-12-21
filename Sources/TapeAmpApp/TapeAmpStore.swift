@@ -617,7 +617,7 @@ public final class TapeAmpStore: ObservableObject {
         }
     }
 
-    /// Hydrates full TrackRecords WITH embedded_lyrics off the main thread before opening MusicTag Studio.
+    /// Hydrates full TrackRecords WITH embedded_lyrics off the main thread before opening Batch Tag Studio.
     public func openBatchTagStudio(for selected: [TrackRecord]) {
         guard !selected.isEmpty else { return }
         let ids = selected.map(\.id)
@@ -629,6 +629,33 @@ public final class TapeAmpStore: ObservableObject {
                 self?.batchStudioTracks = finalTracks
             }
         }
+    }
+
+    /// Opens Batch Tag Studio directly from selected track IDs (works reliably across Albums, Artists, Folders & All Tracks).
+    public func openBatchTagStudio(trackIDs: [String]) {
+        guard !trackIDs.isEmpty else { return }
+        let db = self.database
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let hydrated = db.fetchTracksWithLyrics(ids: trackIDs)
+            guard !hydrated.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                self?.batchStudioTracks = hydrated
+            }
+        }
+    }
+
+    /// Refreshes library tables, detail pages, and active playback UI (artwork + lyrics + Now Playing) after tag edits.
+    public func didCommitTagEdits(_ updatedTracks: [TrackRecord]) {
+        refreshLibraryState()
+        guard let cur = currentTrack,
+              let fresh = updatedTracks.first(where: { $0.id == cur.id }) else {
+            return
+        }
+        currentTrack = fresh
+        cachedNowPlayingArtworkData = nil
+        loadArtworkForCurrentTrack(fresh)
+        loadLyrics(for: fresh)
+        syncNowPlaying()
     }
 
     // MARK: - Strict macOS Native Track Selection (Finder / Apple Music)

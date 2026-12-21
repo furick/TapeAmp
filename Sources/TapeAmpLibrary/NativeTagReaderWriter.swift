@@ -18,6 +18,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
     public var replayGainPeak: Double?
     public var artworkData: Data?
     public var artworkMimeType: String
+    public var hasEmbeddedArtwork: Bool
     public var encodingRepaired: Bool
 
     // Optional fast header-parsed audio specs (avoids opening FFmpeg during remote Range scans!)
@@ -43,6 +44,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
         replayGainPeak: Double? = nil,
         artworkData: Data? = nil,
         artworkMimeType: String = "image/jpeg",
+        hasEmbeddedArtwork: Bool = false,
         encodingRepaired: Bool = false,
         sampleRate: Int = 0,
         bitDepth: Int = 0,
@@ -65,6 +67,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
         self.replayGainPeak = replayGainPeak
         self.artworkData = artworkData
         self.artworkMimeType = artworkMimeType
+        self.hasEmbeddedArtwork = hasEmbeddedArtwork || (artworkData != nil)
         self.encodingRepaired = encodingRepaired
         self.sampleRate = sampleRate
         self.bitDepth = bitDepth
@@ -113,11 +116,33 @@ public enum NativeTagReaderWriter {
             if wavMeta.lyrics.isEmpty, let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
                 wavMeta.lyrics = sidecar
             }
+            if !wavMeta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
+                wavMeta.hasEmbeddedArtwork = true
+            }
             if includeArtwork && wavMeta.artworkData == nil {
                 wavMeta.artworkData = findSidecarArtwork(near: url)
             }
-            applyFilenameFallback(&wavMeta, filename: url.lastPathComponent, ext: ext)
+            applyFilenameFallback(&wavMeta, filename: url.lastPathComponent, ext: ext, filePath: path)
             return wavMeta
+        }
+
+        if ext == "m4a" || ext == "alac" || ext == "mp4" {
+            // O(1) top-level MP4 atom walker: locates `moov` cleanly whether before OR after giant `mdat`!
+            var mp4Meta = parseMP4ViaFileHandle(fh: fh, fileSize: fileSize, ext: ext, includeArtwork: includeArtwork)
+            if mp4Meta.sampleRate == 0 || mp4Meta.duration <= 0 {
+                probeViaFFmpeg(path: path, ext: ext, into: &mp4Meta)
+            }
+            if mp4Meta.lyrics.isEmpty, let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
+                mp4Meta.lyrics = sidecar
+            }
+            if !mp4Meta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
+                mp4Meta.hasEmbeddedArtwork = true
+            }
+            if includeArtwork && mp4Meta.artworkData == nil {
+                mp4Meta.artworkData = findSidecarArtwork(near: url)
+            }
+            applyFilenameFallback(&mp4Meta, filename: url.lastPathComponent, ext: ext, filePath: path)
+            return mp4Meta
         }
 
         let headLen = min(Int(fileSize), includeArtwork ? 2 * 1024 * 1024 : 256 * 1024)
@@ -141,20 +166,7 @@ public enum NativeTagReaderWriter {
 
         // Probe exact audio specs via FFmpeg only if native header parser didn't already get sampleRate/duration
         if meta.sampleRate == 0 || meta.duration <= 0 {
-            var info = PDStreamInfo()
-            if pd_probe_file(path, &info) == 0 {
-                if meta.sampleRate == 0 { meta.sampleRate = Int(info.sample_rate) }
-                if meta.bitDepth == 0 { meta.bitDepth = Int(info.bits_per_sample) }
-                if meta.channels == 0 { meta.channels = Int(info.channels) }
-                if meta.duration <= 0 { meta.duration = info.duration_seconds }
-                if meta.bitrate == 0 { meta.bitrate = info.bitrate }
-                if meta.formatName.isEmpty {
-                    let c = withUnsafePointer(to: info.codec_name) {
-                        $0.withMemoryRebound(to: CChar.self, capacity: 64) { String(cString: $0) }
-                    }
-                    meta.formatName = normalizeFormatName(ext: ext, codec: c)
-                }
-            }
+            probeViaFFmpeg(path: path, ext: ext, into: &meta)
         }
 
         // Check sidecar .lrc if embedded lyrics empty
@@ -162,12 +174,16 @@ public enum NativeTagReaderWriter {
             meta.lyrics = sidecar
         }
 
+        if !meta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
+            meta.hasEmbeddedArtwork = true
+        }
+
         // Check folder cover art if embedded artwork requested & missing
         if includeArtwork && meta.artworkData == nil {
             meta.artworkData = findSidecarArtwork(near: url)
         }
 
-        applyFilenameFallback(&meta, filename: url.lastPathComponent, ext: ext)
+        applyFilenameFallback(&meta, filename: url.lastPathComponent, ext: ext, filePath: path)
         return meta
     }
 
@@ -212,6 +228,10 @@ public enum NativeTagReaderWriter {
         if ext == "wav" {
             let wavMeta = parseWAVViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: true)
             return wavMeta.artworkData ?? findSidecarArtwork(near: url)
+        }
+        if ext == "m4a" || ext == "alac" || ext == "mp4" {
+            let mp4Meta = parseMP4ViaFileHandle(fh: fh, fileSize: fileSize, ext: ext, includeArtwork: true)
+            return mp4Meta.artworkData ?? findSidecarArtwork(near: url)
         }
 
         let headLen = min(Int(fileSize), 2 * 1024 * 1024)
@@ -315,9 +335,10 @@ public enum NativeTagReaderWriter {
             } else if blockType == 4 {
                 // VORBIS_COMMENT
                 parseVorbisComment(block, into: &meta)
-            } else if blockType == 6 && includeArtwork && meta.artworkData == nil {
+            } else if blockType == 6 {
                 // PICTURE
-                if let pic = parseFLACPicture(block) {
+                meta.hasEmbeddedArtwork = true
+                if includeArtwork && meta.artworkData == nil, let pic = parseFLACPicture(block) {
                     meta.artworkData = pic.data
                     meta.artworkMimeType = pic.mime
                 }
@@ -582,8 +603,9 @@ public enum NativeTagReaderWriter {
                 let (lyr, repaired) = decodeID3USLT(payload)
                 if repaired { meta.encodingRepaired = true }
                 if !lyr.isEmpty { meta.lyrics = lyr }
-            } else if frameId == "APIC" && includeArtwork && meta.artworkData == nil {
-                if let (img, mime) = decodeID3APIC(payload) {
+            } else if frameId == "APIC" {
+                meta.hasEmbeddedArtwork = true
+                if includeArtwork && meta.artworkData == nil, let (img, mime) = decodeID3APIC(payload) {
                     meta.artworkData = img
                     meta.artworkMimeType = mime
                 }
@@ -729,10 +751,13 @@ public enum NativeTagReaderWriter {
             pos += valSize
 
             let isBinary = ((flags >> 1) & 0x03) == 1
-            if isBinary && includeArtwork && key.contains("COVER") && meta.artworkData == nil {
-                // APE cover art format: [filename\0][image bytes]
-                if let fnNul = valData.firstIndex(of: 0), fnNul + 1 < valData.count {
-                    meta.artworkData = Data(valData[(fnNul + 1)...])
+            if isBinary && key.contains("COVER") {
+                meta.hasEmbeddedArtwork = true
+                if includeArtwork && meta.artworkData == nil {
+                    // APE cover art format: [filename\0][image bytes]
+                    if let fnNul = valData.firstIndex(of: 0), fnNul + 1 < valData.count {
+                        meta.artworkData = Data(valData[(fnNul + 1)...])
+                    }
                 }
             } else if !isBinary {
                 let (val, repaired) = EncodingFixer.decodeRawBytes(valData)
@@ -762,6 +787,7 @@ public enum NativeTagReaderWriter {
                 let payload = atomBody.subdata(in: valStart..<atomBody.count)
 
                 if atomType == Data("covr".utf8) {
+                    meta.hasEmbeddedArtwork = true
                     if includeArtwork && meta.artworkData == nil {
                         meta.artworkData = payload
                     }
@@ -824,6 +850,8 @@ public enum NativeTagReaderWriter {
             try writeMP3AtomicVerified(url: url, metadata: metadata)
         case "ape":
             try writeAPEAtomicVerified(url: url, metadata: metadata)
+        case "m4a", "alac", "mp4":
+            try writeMP4AtomicVerified(url: url, metadata: metadata)
         default:
             throw TagWriteError.unsupportedFormat(ext.uppercased())
         }
@@ -1091,6 +1119,255 @@ public enum NativeTagReaderWriter {
         try atomicReplace(originalURL: url, newData: output)
     }
 
+    private struct MP4TopAtom {
+        let type: String
+        let offset: UInt64
+        let headerSize: UInt64
+        let totalSize: UInt64
+    }
+
+    private static func walkMP4TopAtoms(fh: FileHandle, fileSize: Int64) -> [MP4TopAtom] {
+        var atoms: [MP4TopAtom] = []
+        var pos: UInt64 = 0
+        let total = UInt64(max(0, fileSize))
+        while pos + 8 <= total {
+            try? fh.seek(toOffset: pos)
+            guard let hdr = try? fh.read(upToCount: 8), hdr.count == 8 else { break }
+            let rawSz = UInt64(readU32BE(hdr, offset: 0))
+            let typ = String(data: hdr.subdata(in: 4..<8), encoding: .isoLatin1) ?? ""
+            var headerSz: UInt64 = 8
+            var sz: UInt64 = rawSz
+            if rawSz == 1 {
+                guard pos + 16 <= total, let ext = try? fh.read(upToCount: 8), ext.count == 8 else { break }
+                sz = readU64BE(ext, offset: 0)
+                headerSz = 16
+            } else if rawSz == 0 {
+                sz = total - pos
+            }
+            guard sz >= headerSz, pos + sz <= total else { break }
+            atoms.append(MP4TopAtom(type: typ, offset: pos, headerSize: headerSz, totalSize: sz))
+            pos += sz
+        }
+        return atoms
+    }
+
+    private static func parseMP4ViaFileHandle(fh: FileHandle, fileSize: Int64, ext: String, includeArtwork: Bool) -> AudioTagMetadata {
+        var meta = AudioTagMetadata(formatName: ext == "m4a" ? "ALAC" : normalizeFormatName(ext: ext, codec: ""))
+        let atoms = walkMP4TopAtoms(fh: fh, fileSize: fileSize)
+        if let moov = atoms.first(where: { $0.type == "moov" }), moov.totalSize <= 16 * 1024 * 1024 {
+            try? fh.seek(toOffset: moov.offset)
+            if let moovData = try? fh.read(upToCount: Int(moov.totalSize)) {
+                parseMP4(moovData, includeArtwork: includeArtwork, into: &meta)
+            }
+        }
+        return meta
+    }
+
+    private static func probeViaFFmpeg(path: String, ext: String, into meta: inout AudioTagMetadata) {
+        var info = PDStreamInfo()
+        if pd_probe_file(path, &info) == 0 {
+            if meta.sampleRate == 0 { meta.sampleRate = Int(info.sample_rate) }
+            if meta.bitDepth == 0 { meta.bitDepth = Int(info.bits_per_sample) }
+            if meta.channels == 0 { meta.channels = Int(info.channels) }
+            if meta.duration <= 0 { meta.duration = info.duration_seconds }
+            if meta.bitrate == 0 { meta.bitrate = info.bitrate }
+            let c = withUnsafePointer(to: info.codec_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: 64) { String(cString: $0) }
+            }
+            if !c.isEmpty {
+                meta.formatName = normalizeFormatName(ext: ext, codec: c)
+            }
+        }
+    }
+
+    private static func writeMP4AtomicVerified(url: URL, metadata: AudioTagMetadata) throws {
+        let inFH = try FileHandle(forReadingFrom: url)
+        defer { try? inFH.close() }
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        let atoms = walkMP4TopAtoms(fh: inFH, fileSize: fileSize)
+        guard let moovIdx = atoms.firstIndex(where: { $0.type == "moov" }),
+              let mdatIdx = atoms.firstIndex(where: { $0.type == "mdat" }) else {
+            throw TagWriteError.ioFailed("不是有效的 MP4/M4A 音频文件")
+        }
+        let oldMoov = atoms[moovIdx]
+        guard oldMoov.totalSize <= 32 * 1024 * 1024 else {
+            throw TagWriteError.ioFailed("MP4 moov 块过大")
+        }
+
+        try inFH.seek(toOffset: oldMoov.offset)
+        guard let moovBytes = try inFH.read(upToCount: Int(oldMoov.totalSize)), moovBytes.count == Int(oldMoov.totalSize) else {
+            throw TagWriteError.ioFailed("无法读取 MP4 moov 元数据")
+        }
+
+        // Preserve all non-udta children of moov (mvhd, trak, mvex, etc.)
+        var keptMoovBody = Data()
+        var pos = Int(oldMoov.headerSize)
+        while pos + 8 <= moovBytes.count {
+            let childSz = Int(readU32BE(moovBytes, offset: pos))
+            let childType = String(data: moovBytes.subdata(in: (pos + 4)..<(pos + 8)), encoding: .isoLatin1) ?? ""
+            guard childSz >= 8, pos + childSz <= moovBytes.count else { break }
+            if childType != "udta" {
+                keptMoovBody.append(moovBytes.subdata(in: pos..<(pos + childSz)))
+            }
+            pos += childSz
+        }
+
+        let newUdta = buildMP4UdtaAtom(metadata)
+        keptMoovBody.append(newUdta)
+
+        var newMoov = Data()
+        appendU32BE(&newMoov, UInt32(8 + keptMoovBody.count))
+        newMoov.append(Data("moov".utf8))
+        newMoov.append(keptMoovBody)
+
+        // If moov precedes mdat, shift every stco/co64 chunk offset inside newMoov by delta!
+        if moovIdx < mdatIdx {
+            let delta = Int64(newMoov.count) - Int64(oldMoov.totalSize)
+            if delta != 0 {
+                shiftMP4ChunkOffsets(in: &newMoov, start: 8, end: newMoov.count, delta: delta)
+            }
+        }
+
+        let tmpURL = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tapeamp.\(UUID().uuidString).tmp")
+        FileManager.default.createFile(atPath: tmpURL.path, contents: nil)
+        do {
+            let outFH = try FileHandle(forWritingTo: tmpURL)
+            var srcMdatHash: SHA256Digest?
+            var dstMdatOffset: UInt64 = 0
+            let expectedMdatLen = atoms[mdatIdx].totalSize
+
+            for (idx, atom) in atoms.enumerated() {
+                if idx == moovIdx {
+                    try outFH.write(contentsOf: newMoov)
+                } else if idx == mdatIdx {
+                    dstMdatOffset = try outFH.offset()
+                    srcMdatHash = try streamCopyAndHash(from: inFH, startOffset: atom.offset, length: atom.totalSize, to: outFH)
+                } else {
+                    _ = try streamCopyAndHash(from: inFH, startOffset: atom.offset, length: atom.totalSize, to: outFH)
+                }
+            }
+            try outFH.close()
+
+            let verifyFH = try FileHandle(forReadingFrom: tmpURL)
+            let dstMdatHash = try streamHashOnly(from: verifyFH, startOffset: dstMdatOffset, length: expectedMdatLen)
+            try verifyFH.close()
+
+            guard let srcMdatHash, srcMdatHash == dstMdatHash else {
+                try? FileManager.default.removeItem(at: tmpURL)
+                throw TagWriteError.audioIntegrityCheckFailed
+            }
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmpURL)
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw error
+        }
+    }
+
+    private static func shiftMP4ChunkOffsets(in data: inout Data, start: Int, end: Int, delta: Int64) {
+        let containers: Set<String> = ["trak", "mdia", "minf", "stbl"]
+        var pos = start
+        while pos + 8 <= end {
+            let sz = Int(readU32BE(data, offset: pos))
+            guard sz >= 8, pos + sz <= end else { break }
+            let typ = String(data: data.subdata(in: (pos + 4)..<(pos + 8)), encoding: .isoLatin1) ?? ""
+            if containers.contains(typ) {
+                shiftMP4ChunkOffsets(in: &data, start: pos + 8, end: pos + sz, delta: delta)
+            } else if typ == "stco" && sz >= 16 {
+                let count = Int(readU32BE(data, offset: pos + 12))
+                for i in 0..<count {
+                    let off = pos + 16 + i * 4
+                    guard off + 4 <= pos + sz else { break }
+                    let oldVal = Int64(readU32BE(data, offset: off))
+                    let newVal = UInt32(max(0, oldVal + delta))
+                    data[off] = UInt8((newVal >> 24) & 0xFF)
+                    data[off + 1] = UInt8((newVal >> 16) & 0xFF)
+                    data[off + 2] = UInt8((newVal >> 8) & 0xFF)
+                    data[off + 3] = UInt8(newVal & 0xFF)
+                }
+            } else if typ == "co64" && sz >= 16 {
+                let count = Int(readU32BE(data, offset: pos + 12))
+                for i in 0..<count {
+                    let off = pos + 16 + i * 8
+                    guard off + 8 <= pos + sz else { break }
+                    let oldVal = Int64(readU64BE(data, offset: off))
+                    let newVal = UInt64(max(0, oldVal + delta))
+                    for b in 0..<8 {
+                        data[off + b] = UInt8((newVal >> UInt64((7 - b) * 8)) & 0xFF)
+                    }
+                }
+            }
+            pos += sz
+        }
+    }
+
+    private static func buildMP4UdtaAtom(_ meta: AudioTagMetadata) -> Data {
+        func makeAtom(_ typeBytes: [UInt8], body: Data) -> Data {
+            var d = Data()
+            appendU32BE(&d, UInt32(8 + body.count))
+            d.append(contentsOf: typeBytes)
+            d.append(body)
+            return d
+        }
+        func makeDataBox(typeIndicator: UInt32, payload: Data) -> Data {
+            var body = Data()
+            appendU32BE(&body, typeIndicator)
+            appendU32BE(&body, 0) // locale
+            body.append(payload)
+            return makeAtom(Array("data".utf8), body: body)
+        }
+        func appendText(_ ilst: inout Data, _ typeBytes: [UInt8], _ text: String) {
+            guard !text.isEmpty else { return }
+            ilst.append(makeAtom(typeBytes, body: makeDataBox(typeIndicator: 1, payload: Data(text.utf8))))
+        }
+
+        var ilstBody = Data()
+        appendText(&ilstBody, [0xA9, 0x6E, 0x61, 0x6D], meta.title)        // ©nam
+        appendText(&ilstBody, [0xA9, 0x41, 0x52, 0x54], meta.artist)       // ©ART
+        appendText(&ilstBody, [0xA9, 0x61, 0x6C, 0x62], meta.album)        // ©alb
+        appendText(&ilstBody, [0x61, 0x41, 0x52, 0x54], meta.albumArtist)  // aART
+        appendText(&ilstBody, [0xA9, 0x67, 0x65, 0x6E], meta.genre)        // ©gen
+        if meta.year > 0 {
+            appendText(&ilstBody, [0xA9, 0x64, 0x61, 0x79], "\(meta.year)") // ©day
+        }
+        if meta.trackNumber > 0 {
+            let n = UInt16(min(meta.trackNumber, 65535))
+            let payload = Data([0, 0, UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF), 0, 0, 0, 0])
+            ilstBody.append(makeAtom(Array("trkn".utf8), body: makeDataBox(typeIndicator: 0, payload: payload)))
+        }
+        if meta.discNumber > 0 {
+            let d = UInt16(min(meta.discNumber, 65535))
+            let payload = Data([0, 0, UInt8((d >> 8) & 0xFF), UInt8(d & 0xFF), 0, 0])
+            ilstBody.append(makeAtom(Array("disk".utf8), body: makeDataBox(typeIndicator: 0, payload: payload)))
+        }
+        appendText(&ilstBody, [0xA9, 0x6C, 0x79, 0x72], meta.lyrics)       // ©lyr
+        appendText(&ilstBody, [0xA9, 0x74, 0x6F, 0x6F], "TapeAmp TagEngine 1.0") // ©too
+        if let art = meta.artworkData, !art.isEmpty {
+            let isPNG = art.count >= 4 && art[0] == 0x89 && art[1] == 0x50 && art[2] == 0x4E && art[3] == 0x47
+            ilstBody.append(makeAtom(Array("covr".utf8), body: makeDataBox(typeIndicator: isPNG ? 14 : 13, payload: art)))
+        }
+
+        let ilstAtom = makeAtom(Array("ilst".utf8), body: ilstBody)
+
+        // Standard Apple iTunes metadata handler atom (hdlr)
+        var hdlrBody = Data([0, 0, 0, 0, 0, 0, 0, 0])
+        hdlrBody.append(Data("mdir".utf8))
+        hdlrBody.append(Data("appl".utf8))
+        hdlrBody.append(Data(count: 9))
+        let hdlrAtom = makeAtom(Array("hdlr".utf8), body: hdlrBody)
+
+        var metaBody = Data([0, 0, 0, 0]) // FullBox version/flags
+        metaBody.append(hdlrAtom)
+        metaBody.append(ilstAtom)
+        let metaAtom = makeAtom(Array("meta".utf8), body: metaBody)
+        return makeAtom(Array("udta".utf8), body: metaAtom)
+    }
+
+    private static func readU64BE(_ data: Data, offset: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v = (v << 8) | UInt64(data[offset + i]) }
+        return v
+    }
+
     private static func atomicReplace(originalURL: URL, newData: Data) throws {
         let tmpURL = originalURL.deletingLastPathComponent()
             .appendingPathComponent(".\(originalURL.lastPathComponent).tapeamp.\(UUID().uuidString).tmp")
@@ -1281,16 +1558,178 @@ public enum NativeTagReaderWriter {
         return Double(cleaned)
     }
 
-    private static func applyFilenameFallback(_ meta: inout AudioTagMetadata, filename: String, ext: String) {
-        let base = (filename as NSString).deletingPathExtension
-        if meta.title.isEmpty {
-            let parts = base.components(separatedBy: " - ")
-            if parts.count >= 2 {
-                if meta.artist.isEmpty { meta.artist = parts[0].trimmingCharacters(in: .whitespaces) }
-                meta.title = parts[1...].joined(separator: " - ").trimmingCharacters(in: .whitespaces)
-            } else {
-                meta.title = base
+    /// Smartly extracts clean `(title, artist, trackNumber)` hints from a filename + parent folder path
+    /// when embedded tags are missing or contain raw fallback names.
+    /// Handles patterns like `"张学友 - 01.吻别.flac"`, `"张学友-情网.flac"`, `"06 - Karma Police.m4a"`,
+    /// `"05 寂寞的男人.wav"`, `"Maroon-What_Lovers_Do.flac"`, and `"07 下雨天(林憶蓮／BLUE JEANS).wav"`.
+    public static func inferHintsFromPath(_ filePath: String) -> (title: String, artist: String, trackNumber: Int) {
+        let url = URL(fileURLWithPath: filePath)
+        let rawBase = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        var working = rawBase
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "　", with: " ")
+
+        // Strip trailing format/release noise brackets like [FLAC], [24bit], (FLAC), [MQA]
+        working = stripNoiseBrackets(working)
+
+        var trackNo = 0
+        var artist = ""
+        var title = working
+
+        func extractLeadingTrackNumber(_ s: String) -> (Int, String) {
+            let trimmed = s.trimmingCharacters(in: .whitespaces)
+            // Match "01. Title", "01 - Title", "01 Title", "01、Title", "01.Title"
+            if let rx = try? NSRegularExpression(pattern: #"^(\d{1,3})\s*(?:[\.、\-–—]+|\s+)\s*(.+)$"#),
+               let m = rx.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)) {
+                let ns = trimmed as NSString
+                let numStr = ns.substring(with: m.range(at: 1))
+                let rest = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                if let n = Int(numStr), n > 0, n < 200, !rest.isEmpty {
+                    return (n, rest)
+                }
             }
+            return (0, trimmed)
+        }
+
+        // 1. Strip leading track number BEFORE splitting "artist - title" so "06 - Karma Police" NEVER makes artist="06"!
+        let (leadNum, afterLeadNum) = extractLeadingTrackNumber(working)
+        if leadNum > 0 {
+            trackNo = leadNum
+            working = afterLeadNum
+        }
+
+        // 2. Try splitting artist and title on " - " first, then tight "-" (only when neither side is pure digits)
+        let parentArtist = inferArtistFromParentFolders(of: url)
+        let spacedParts = working.components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if spacedParts.count >= 2 && !isPureDigits(spacedParts[0]) {
+            let left = spacedParts[0]
+            let rightJoined = spacedParts[1...].joined(separator: " - ")
+            // Detect reversed "Title - Artist" filenames when right side matches parent artist folder (e.g. "明天 - 林俊杰.flac" inside "林俊杰/")!
+            if !parentArtist.isEmpty && rightJoined.lowercased() == parentArtist.lowercased() && left.lowercased() != parentArtist.lowercased() {
+                artist = rightJoined
+                let (innerNum, cleanTitle) = extractLeadingTrackNumber(left)
+                if innerNum > 0 && trackNo == 0 { trackNo = innerNum }
+                title = cleanTitle
+            } else {
+                artist = left
+                let (innerNum, cleanTitle) = extractLeadingTrackNumber(rightJoined)
+                if innerNum > 0 && trackNo == 0 { trackNo = innerNum }
+                title = cleanTitle
+            }
+        } else if let dashIdx = working.firstIndex(of: "-") {
+            let left = String(working[..<dashIdx]).trimmingCharacters(in: .whitespaces)
+            let right = String(working[working.index(after: dashIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !left.isEmpty && !right.isEmpty && !isPureDigits(left) && left.count <= 32 {
+                if !parentArtist.isEmpty && right.lowercased() == parentArtist.lowercased() && left.lowercased() != parentArtist.lowercased() {
+                    artist = right
+                    let (innerNum, cleanTitle) = extractLeadingTrackNumber(left)
+                    if innerNum > 0 && trackNo == 0 { trackNo = innerNum }
+                    title = cleanTitle
+                } else {
+                    artist = left
+                    let (innerNum, cleanTitle) = extractLeadingTrackNumber(right)
+                    if innerNum > 0 && trackNo == 0 { trackNo = innerNum }
+                    title = cleanTitle
+                }
+            } else {
+                title = working
+            }
+        } else {
+            title = working
+        }
+
+        // 3. Clean parenthetical artist/feature credit if title looks like "下雨天(林憶蓮／BLUE JEANS)"
+        if let parenRange = title.range(of: #"\s*[\(（][^\)）]{2,40}[\)）]\s*$"#, options: .regularExpression) {
+            let stripped = String(title[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if !stripped.isEmpty {
+                title = stripped
+            }
+        }
+
+        // 4. If artist is still empty (or abbreviated like "Maroon" inside "Maroon 5 (魔力红乐团)/"), inspect parent folders!
+        if artist.isEmpty {
+            artist = parentArtist
+        } else if !parentArtist.isEmpty,
+                  parentArtist.lowercased().hasPrefix(artist.lowercased()),
+                  parentArtist.count > artist.count,
+                  !artist.contains(" ") {
+            // e.g. file "Maroon-What_Lovers_Do.flac" inside folder "Maroon 5 (魔力红乐团)/" -> prefer "Maroon 5"!
+            artist = parentArtist
+        }
+
+        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty { title = rawBase }
+        return (title, artist, trackNo)
+    }
+
+    private static func isPureDigits(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
+    }
+
+    private static func stripNoiseBrackets(_ s: String) -> String {
+        var out = s
+        let patterns = [
+            #"\s*[\[\(（](?:flac|wav|ape|alac|dsd|mqa|hi-?res|24bit[^\])）]*|44\.1k[^\])）]*|96k[^\])）]*|flac分轨|无损|母带)[\]\)）]"#
+        ]
+        for pat in patterns {
+            out = out.replacingOccurrences(of: pat, with: "", options: [.regularExpression, .caseInsensitive])
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func inferArtistFromParentFolders(of fileURL: URL) -> String {
+        let ignoredFolderNames: Set<String> = [
+            "music", "downloads", "desktop", "documents", "tmp", "temp",
+            "无损音乐", "音乐", "flac", "wav", "mp3", "alac", "hires", "hi-res", "albums", "tracks", "audio"
+        ]
+        var dir = fileURL.deletingLastPathComponent()
+        for _ in 0..<2 {
+            let rawName = dir.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawName.isEmpty || rawName == "/" { break }
+            let low = rawName.lowercased()
+            if ignoredFolderNames.contains(low) || low.hasPrefix("cd") && rawName.count <= 4 {
+                dir = dir.deletingLastPathComponent()
+                continue
+            }
+            // If folder looks like "Artist - Album [1997]" -> take left of " - "
+            var candidate = rawName
+            if let sep = candidate.range(of: " - ") {
+                let left = String(candidate[..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
+                if !left.isEmpty && !isPureDigits(left) {
+                    candidate = left
+                }
+            } else if candidate.contains("／") {
+                // e.g. "电台司令／Radiohead" -> take right or cleaner segment
+                let segs = candidate.components(separatedBy: "／").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                if let last = segs.last { candidate = last }
+            }
+            // Remove trailing Chinese/English alias parentheses e.g. "Maroon 5 (魔力红乐团)" -> "Maroon 5"
+            candidate = candidate.replacingOccurrences(of: #"\s*[\(（\[][^\)）\]]+[\)）\]]\s*$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Skip album-year folders like "1997 - OK Computer" or "2008 长大越孤单"
+            if candidate.range(of: #"^(19|20)\d{2}\b"#, options: .regularExpression) != nil {
+                dir = dir.deletingLastPathComponent()
+                continue
+            }
+            if !candidate.isEmpty && candidate.count <= 40 && !isPureDigits(candidate) {
+                return candidate
+            }
+            dir = dir.deletingLastPathComponent()
+        }
+        return ""
+    }
+
+    private static func applyFilenameFallback(_ meta: inout AudioTagMetadata, filename: String, ext: String, filePath: String? = nil) {
+        let hints = inferHintsFromPath(filePath ?? filename)
+        if meta.title.isEmpty {
+            meta.title = hints.title
+        }
+        if meta.artist.isEmpty && !hints.artist.isEmpty {
+            meta.artist = hints.artist
+        }
+        if meta.trackNumber == 0 && hints.trackNumber > 0 {
+            meta.trackNumber = hints.trackNumber
         }
         if meta.artist.isEmpty { meta.artist = "未知艺术家" }
         if meta.album.isEmpty { meta.album = "未知专辑" }
@@ -1312,6 +1751,12 @@ public enum NativeTagReaderWriter {
         if c.contains("mp3") { return "MP3" }
         if c.contains("aac") { return "AAC" }
         return ext.uppercased()
+    }
+
+    private static func hasSidecarArtwork(near audioURL: URL) -> Bool {
+        let dir = audioURL.deletingLastPathComponent()
+        let candidates = ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "Cover.jpg", "Folder.jpg"]
+        return candidates.contains { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
     }
 
     private static func findSidecarArtwork(near audioURL: URL) -> Data? {

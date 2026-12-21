@@ -36,6 +36,9 @@ struct TapeAmpPluginsTests {
 
         let ids = Set(host.listPlugins().map(\.id))
         #expect(ids.contains("netease-comments"))
+        #expect(ids.contains("scraper-qqmusic"))
+        #expect(ids.contains("scraper-netease"))
+        #expect(ids.contains("scraper-kugou"))
         #expect(ids.contains("cloud-alipan"))
         #expect(ids.contains("cloud-quark"))
         #expect(ids.contains("cloud-baidu"))

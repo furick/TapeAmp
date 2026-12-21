@@ -113,6 +113,23 @@ public final class ArtworkCache: @unchecked Sendable {
         paletteLock.unlock()
     }
 
+    public func hasKnownMissing(key: String) -> Bool {
+        isKnownMissing(key: key)
+    }
+
+    public func invalidate(key: String) {
+        guard !key.isEmpty else { return }
+        memCache.removeObject(forKey: memKey(key: key, bucket: .wall))
+        memCache.removeObject(forKey: memKey(key: key, bucket: .player))
+        try? FileManager.default.removeItem(at: diskURL(key: key, bucket: .wall))
+        try? FileManager.default.removeItem(at: diskURL(key: key, bucket: .player))
+        try? FileManager.default.removeItem(at: paletteDiskURL(key: key))
+        paletteLock.lock()
+        missingArtworkKeys.remove(key)
+        paletteCache.removeValue(forKey: key)
+        paletteLock.unlock()
+    }
+
     public func storeRawArtwork(_ rawData: Data, forKey key: String) {
         guard !rawData.isEmpty else { return }
         // Trim borders at native/high resolution once, extract dominant palette, then save strictly bounded 280px & 600px JPEGs

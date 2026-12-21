@@ -1,0 +1,11 @@
+{
+  "id": "scraper-netease",
+  "name": "网易云音乐",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "网易云音乐元数据刮削源（华语/日韩/欧美曲库、1000px 高清封面、发行年份、轨号与中英双语同步歌词）。",
+  "entry": "main.js",
+  "extensionPoints": ["metadataProvider"],
+  "allowedDomains": ["music.163.com"],
+  "defaultEnabled": true
+}

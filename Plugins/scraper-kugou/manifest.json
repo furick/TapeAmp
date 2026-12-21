@@ -1,0 +1,11 @@
+{
+  "id": "scraper-kugou",
+  "name": "酷狗音乐",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "酷狗音乐元数据刮削源（港台老歌与冷门专辑补漏、800px 高清封面、发行年份与同步歌词）。",
+  "entry": "main.js",
+  "extensionPoints": ["metadataProvider"],
+  "allowedDomains": ["songsearch.kugou.com", "krcs.kugou.com", "lyrics.kugou.com", "imge.kugou.com"],
+  "defaultEnabled": true
+}

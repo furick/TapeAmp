@@ -1,0 +1,11 @@
+{
+  "id": "scraper-qqmusic",
+  "name": "QQ 音乐",
+  "version": "1.0.0",
+  "author": "TapeAmp Official",
+  "description": "QQ 音乐元数据刮削源（华语与周杰伦等腾讯系版权曲库、800px 高清封面、发行年份、轨号与同步歌词）。",
+  "entry": "main.js",
+  "extensionPoints": ["metadataProvider"],
+  "allowedDomains": ["u.y.qq.com", "c.y.qq.com", "y.gtimg.cn"],
+  "defaultEnabled": true
+}
