@@ -2,14 +2,18 @@ import SwiftUI
 import AppKit
 import TapeAmpLibrary
 
-/// All 7 TapeAmp native skins aligned with the finalized v2 interactive prototype.
+/// All TapeAmp native player skins (Modern 4 + Independent HiFi / Retro Hardware Sandwich Skins).
 public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case liquidLight = "液态琉璃 · 浅"
     case liquidDark = "液态琉璃 · 深"
     case ambientGlow = "封面流光"
     case minimalPure = "极简曜石"
-    case hifiStudio = "HiFi 双 VU"
+    case hifiStudio = "HiFi 双 VU 功放"
     case cassetteDeck = "Walkman 磁带机"
+    case cdPlayer = "经典 CD 唱机"
+    case gbcAtomicPurple = "GBC 浅紫彩透"
+    case gbPocketGreen = "GB Pocket 绿薄机"
+    case gbDMG01 = "GB DMG-01 砖头灰"
     case winampClassic = "Winamp 复古"
 
     public var id: String { rawValue }
@@ -20,8 +24,12 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .liquidDark: return "沉浸夜色暗黑玻璃"
         case .ambientGlow: return "随专辑封面主色动态渐变"
         case .minimalPure: return "零干扰纯黑专注排版"
-        case .hifiStudio: return "拉丝金属与双 VU 电平表"
-        case .cassetteDeck: return "翻盖磁带卡座与磁带架"
+        case .hifiStudio: return "独立拉丝铝材前级与双模拟 VU 表"
+        case .cassetteDeck: return "3D 翻盖磁带卡座与磁带架"
+        case .cdPlayer: return "MUJI 拉绳 / Discman 掀盖 / CD100 台机"
+        case .gbcAtomicPurple: return "全彩 15-bit TFT · 浅紫彩透高清底图"
+        case .gbPocketGreen: return "黑白 FSTN · 复古草绿薄机高清底图"
+        case .gbDMG01: return "菠菜绿 4 阶点阵 · 1989 砖头灰高清底图"
         case .winampClassic: return "五模块桌面磁吸自由拼搭"
         }
     }
@@ -34,6 +42,8 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .minimalPure: return "square.grid.2x2"
         case .hifiStudio: return "dial.high"
         case .cassetteDeck: return "recordingtape"
+        case .cdPlayer: return "opticaldisc"
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return "gamecontroller"
         case .winampClassic: return "waveform.badge.magnifyingglass"
         }
     }
@@ -46,12 +56,29 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .minimalPure: return Color(hex: "#e2e8f0")
         case .hifiStudio: return Color(hex: "#38bdf8")
         case .cassetteDeck: return Color(hex: "#f97316")
+        case .cdPlayer: return Color(hex: "#e5e7eb")
+        case .gbcAtomicPurple: return Color(hex: "#c4b5fd")
+        case .gbPocketGreen: return Color(hex: "#2ec27e")
+        case .gbDMG01: return Color(hex: "#9bbc0f")
         case .winampClassic: return Color(hex: "#22c55e")
         }
     }
 
     public var usesLiveMeters: Bool {
-        self == .hifiStudio || self == .winampClassic || self == .cassetteDeck
+        switch self {
+        case .hifiStudio, .winampClassic, .cassetteDeck, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isHandheld: Bool {
+        self == .gbcAtomicPurple || self == .gbPocketGreen || self == .gbDMG01
+    }
+
+    public var isModernDeck: Bool {
+        self == .liquidLight || self == .liquidDark || self == .ambientGlow || self == .minimalPure
     }
 
     public var isLightTheme: Bool {
@@ -61,20 +88,111 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     public var isDarkPreferred: Bool {
         switch self {
         case .liquidLight: return false
-        case .liquidDark, .ambientGlow, .hifiStudio, .minimalPure, .winampClassic: return true
-        case .cassetteDeck: return false // Walkman adapts to day/night colorway dynamically
+        case .cassetteDeck: return false
+        default: return true
         }
     }
 
-    /// Supports backward-compatible restoration from v1 persisted raw strings.
+    public var defaultPlayerWindowSize: NSSize {
+        switch self {
+        case .liquidLight, .liquidDark, .ambientGlow, .minimalPure:
+            return NSSize(width: 820, height: 540)
+        case .hifiStudio:
+            return NSSize(width: 840, height: 575)
+        case .cassetteDeck:
+            return NSSize(width: 920, height: 640)
+        case .cdPlayer:
+            return NSSize(width: 880, height: 630)
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
+            return NSSize(width: 840, height: 650)
+        case .winampClassic:
+            return NSSize(width: 720, height: 560)
+        }
+    }
+
+    public var minPlayerWindowSize: NSSize {
+        switch self {
+        case .liquidLight, .liquidDark, .ambientGlow, .minimalPure:
+            return NSSize(width: 430, height: 480)
+        case .hifiStudio:
+            return NSSize(width: 680, height: 500)
+        case .cassetteDeck:
+            return NSSize(width: 520, height: 580)
+        case .cdPlayer:
+            return NSSize(width: 470, height: 540)
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
+            return NSSize(width: 400, height: 560)
+        case .winampClassic:
+            return NSSize(width: 412, height: 220)
+        }
+    }
+
+    /// Supports backward-compatible restoration from v1/v2 persisted raw strings.
     public static func fromPersisted(_ raw: String) -> SkinKind {
         if let exact = SkinKind(rawValue: raw) { return exact }
         switch raw {
         case "液态琉璃": return .liquidDark
-        case "复古发烧功放": return .hifiStudio
+        case "复古发烧功放", "HiFi 双 VU": return .hifiStudio
         case "Winamp 经典": return .winampClassic
         case "磁带随身听": return .cassetteDeck
         default: return .liquidDark
+        }
+    }
+}
+
+/// 3 Classic Industrial-Design CD Player Models (each powered by its own orthographic studio PNG plate).
+public enum CDPlayerStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case muji = "MUJI 壁挂拉绳"
+    case discman = "Discman 便携掀盖"
+    case cd100 = "CD100 1982 台机"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .muji: return "☀ MUJI 拉绳"
+        case .discman: return "☾ Discman 掀盖"
+        case .cd100: return "☀ CD100 台机"
+        }
+    }
+
+    public var plateAssetName: String {
+        switch self {
+        case .muji: return "skin_cd_muji_shell"
+        case .discman: return "skin_cd_discman_shell"
+        case .cd100: return "skin_cd_100_shell"
+        }
+    }
+
+    public var isDarkDesk: Bool {
+        self == .discman
+    }
+}
+
+/// Clean macOS native appearance mode for the independent Library Manager Window (unaffected by player skins!).
+public enum LibraryAppearanceMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system = "跟随系统"
+    case light = "浅色"
+    case dark = "深色"
+
+    public var id: String { rawValue }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+/// Clean macOS native palette exclusively for the decoupled Library Manager window.
+public enum LibraryPalette {
+    public static func resolve(for colorScheme: ColorScheme) -> SkinPalette {
+        if colorScheme == .light {
+            return SkinPalette.resolve(skin: .liquidLight, ambientPrimary: Color(hex: "#e11d48"), ambientAccent: Color(hex: "#0284c7"))
+        } else {
+            return SkinPalette.resolve(skin: .liquidDark, ambientPrimary: Color(hex: "#f43f5e"), ambientAccent: Color(hex: "#38bdf8"))
         }
     }
 }
@@ -308,6 +426,62 @@ public struct SkinPalette {
                 dockBackground: Color(red: 0.085, green: 0.092, blue: 0.11),
                 accent: ambientAccent,
                 secondaryAccent: Color(hex: "#f97316"),
+                primaryText: Color(hex: "#f8fafc"),
+                secondaryText: Color(hex: "#94a3b8"),
+                border: Color.white.opacity(0.11),
+                useVibrancy: false,
+                isLight: false
+            )
+        case .gbcAtomicPurple:
+            return SkinPalette(
+                windowBackground: Color(red: 0.085, green: 0.078, blue: 0.122),
+                sidebarBackground: Color(red: 0.068, green: 0.062, blue: 0.100),
+                cardSurface: Color.white.opacity(0.065),
+                dockBackground: Color(red: 0.075, green: 0.068, blue: 0.112),
+                accent: Color(hex: "#c4b5fd"),
+                secondaryAccent: Color(hex: "#38bdf8"),
+                primaryText: Color(hex: "#f8fafc"),
+                secondaryText: Color(hex: "#a5b4fc").opacity(0.75),
+                border: Color.white.opacity(0.11),
+                useVibrancy: false,
+                isLight: false
+            )
+        case .gbPocketGreen:
+            return SkinPalette(
+                windowBackground: Color(red: 0.060, green: 0.102, blue: 0.082),
+                sidebarBackground: Color(red: 0.048, green: 0.082, blue: 0.066),
+                cardSurface: Color.white.opacity(0.065),
+                dockBackground: Color(red: 0.054, green: 0.090, blue: 0.072),
+                accent: Color(hex: "#2ec27e"),
+                secondaryAccent: Color(hex: "#d4d7c8"),
+                primaryText: Color(hex: "#f8fafc"),
+                secondaryText: Color(hex: "#86efac").opacity(0.75),
+                border: Color.white.opacity(0.11),
+                useVibrancy: false,
+                isLight: false
+            )
+        case .gbDMG01:
+            return SkinPalette(
+                windowBackground: Color(red: 0.092, green: 0.096, blue: 0.108),
+                sidebarBackground: Color(red: 0.072, green: 0.075, blue: 0.086),
+                cardSurface: Color.white.opacity(0.065),
+                dockBackground: Color(red: 0.082, green: 0.085, blue: 0.096),
+                accent: Color(hex: "#9bbc0f"),
+                secondaryAccent: Color(hex: "#c92263"),
+                primaryText: Color(hex: "#f8fafc"),
+                secondaryText: Color(hex: "#cbd5e1").opacity(0.72),
+                border: Color.white.opacity(0.11),
+                useVibrancy: false,
+                isLight: false
+            )
+        case .cdPlayer:
+            return SkinPalette(
+                windowBackground: Color(red: 0.088, green: 0.096, blue: 0.116),
+                sidebarBackground: Color(red: 0.068, green: 0.074, blue: 0.092),
+                cardSurface: Color.white.opacity(0.065),
+                dockBackground: Color(red: 0.078, green: 0.085, blue: 0.104),
+                accent: Color(hex: "#f43f5e"),
+                secondaryAccent: Color(hex: "#38bdf8"),
                 primaryText: Color(hex: "#f8fafc"),
                 secondaryText: Color(hex: "#94a3b8"),
                 border: Color.white.opacity(0.11),

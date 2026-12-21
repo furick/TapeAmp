@@ -754,6 +754,13 @@ public struct AudioSettingsAndSignalPathSheet: View {
         store.dspConfig.peqPreset.bands.allSatisfy { abs($0.gainDB) < 0.05 }
     }
 
+    private var channelBalanceLabel: String {
+        let b = store.channelBalance
+        if abs(b) < 0.01 { return "居中 · 直出" }
+        let pct = Int((abs(b) * 100).rounded())
+        return b < 0 ? "偏左 \(pct)%" : "偏右 \(pct)%"
+    }
+
     public var body: some View {
         let eqOn = store.isEQEnabled
 
@@ -882,19 +889,63 @@ public struct AudioSettingsAndSignalPathSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.18), lineWidth: 1))
                     .cornerRadius(12)
 
-                    // 2. Clean Single-Row Output Device Selector
-                    GroupBox("输出设备") {
-                        HStack {
-                            Picker("播放设备", selection: Binding(
-                                get: { store.selectedDeviceUID ?? "" },
-                                set: { store.selectOutputDevice($0) }
-                            )) {
-                                ForEach(store.outputDevices) { dev in
-                                    Text("\(dev.name)（\(dev.transport.rawValue)）").tag(dev.uid)
+                    // 2. Clean Single-Row Output Device & Stereo Channel Balance
+                    GroupBox("输出设备与声道平衡") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Picker("播放设备", selection: Binding(
+                                    get: { store.selectedDeviceUID ?? "" },
+                                    set: { store.selectOutputDevice($0) }
+                                )) {
+                                    ForEach(store.outputDevices) { dev in
+                                        Text("\(dev.name)（\(dev.transport.rawValue)）").tag(dev.uid)
+                                    }
                                 }
+                                Button("刷新") { store.refreshDevices() }
+                                    .controlSize(.small)
                             }
-                            Button("刷新") { store.refreshDevices() }
+
+                            Divider().opacity(0.45)
+
+                            HStack(spacing: 10) {
+                                Text("声道平衡")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 56, alignment: .leading)
+
+                                Text("左")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(.secondary)
+
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(store.channelBalance) },
+                                        set: { raw in
+                                            let snapped = abs(raw) < 0.04 ? 0.0 : raw
+                                            store.setChannelBalance(Float(snapped))
+                                        }
+                                    ),
+                                    in: -1.0...1.0
+                                )
+                                .onTapGesture(count: 2) {
+                                    store.setChannelBalance(0.0)
+                                }
+                                .help("调整左右声道平衡（双击归中恢复 Bit-Perfect 直出）")
+
+                                Text("右")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(.secondary)
+
+                                Text(channelBalanceLabel)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(abs(store.channelBalance) < 0.01 ? .secondary : Color.accentColor)
+                                    .frame(width: 72, alignment: .trailing)
+
+                                Button("居中") {
+                                    store.setChannelBalance(0.0)
+                                }
                                 .controlSize(.small)
+                                .disabled(abs(store.channelBalance) < 0.01)
+                            }
                         }
                         .padding(6)
                     }

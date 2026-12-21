@@ -88,6 +88,7 @@ public final class WinampDockState: ObservableObject {
     @Published public var isLyricsShaded: Bool = false
     @Published public var activeModule: WinampModuleKind = .main
     @Published public var autoEQHeadroom: Bool = true
+    @Published public var isAlwaysOnTop: Bool = false
     @Published public var showSkinPopover: Bool = false
     @Published public var playlistSearchFocusToken: Int = 0
 }
@@ -221,6 +222,19 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         dockState.showSkinPopover.toggle()
     }
 
+    public func toggleAlwaysOnTop() {
+        dockState.isAlwaysOnTop.toggle()
+        let targetLevel: NSWindow.Level = dockState.isAlwaysOnTop ? .floating : .normal
+        for (kind, win) in windows {
+            if kind == .main && store.isMiniPlayerVisible {
+                win.level = .floating
+            } else {
+                win.level = targetLevel
+            }
+        }
+        store.showTemporaryBanner(dockState.isAlwaysOnTop ? "Winamp 窗口已置顶" : "已取消 Winamp 窗口置顶")
+    }
+
     public func focusPlaylistSearch() {
         guard isClusterVisible else { return }
         if !dockState.isPlaylistVisible {
@@ -250,7 +264,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             if backup.pl && !dockState.isPlaylistVisible { toggleModule(.playlist) }
             if backup.cover && !dockState.isCoverVisible { toggleModule(.cover) }
             if backup.lyrics && !dockState.isLyricsVisible { toggleModule(.lyrics) }
-            windows[.main]?.level = .normal
+            windows[.main]?.level = dockState.isAlwaysOnTop ? .floating : .normal
             store.isMiniPlayerVisible = false
         } else {
             preShadeMiniBackup = (dockState.isEQVisible, dockState.isPlaylistVisible, dockState.isCoverVisible, dockState.isLyricsVisible, dockState.isMainShaded)
@@ -646,6 +660,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         win.isOpaque = true
         win.backgroundColor = NSColor(red: 0.14, green: 0.15, blue: 0.21, alpha: 1.0)
         win.hasShadow = true
+        win.level = dockState.isAlwaysOnTop ? .floating : .normal
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.onPerformClose = { [weak self] in
@@ -1417,7 +1432,6 @@ public struct WinampMainModuleView: View {
     unowned let dock: WinampDesktopDockController
 
     @State private var isOscilloscope: Bool = false
-    @State private var balanceValue: Double = 0.0
 
     public init(store: TapeAmpStore, dock: WinampDesktopDockController, dockState: WinampDockState) {
         self.store = store
@@ -1471,13 +1485,11 @@ public struct WinampMainModuleView: View {
                 dockState.showSkinPopover = false
             }
         }
-        .sheet(isPresented: $store.showSkinCenterSheet) {
-            SkinCenterSheet(store: store)
-        }
+        .modifier(TapeAmpGlobalModalsModifier(store: store))
     }
 
     private var mainWindowShadeBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button(action: { dockState.showSkinPopover.toggle() }) {
                 Image(systemName: "bolt.fill")
                     .font(.system(size: 8.5, weight: .black))
@@ -1493,27 +1505,65 @@ public struct WinampMainModuleView: View {
 
             WinampInsetWell {
                 WinampSevenSegmentClock(seconds: clock.currentTime, compact: true)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 3)
             }
-            .frame(width: 50, height: 18)
+            .frame(width: 46, height: 18)
 
-            HStack(spacing: 2) {
-                WinampBevelTransportButton(symbol: "backward.end.fill", width: 20, height: 17, iconSize: 8, help: "上一曲") { store.playPreviousTrack() }
-                WinampBevelTransportButton(symbol: "play.fill", width: 20, height: 17, iconSize: 8, help: "播放") { if store.playbackState != .playing { store.togglePlayPause() } }
-                WinampBevelTransportButton(symbol: "pause.fill", width: 20, height: 17, iconSize: 8, help: "暂停") { if store.playbackState == .playing { store.togglePlayPause() } }
-                WinampBevelTransportButton(symbol: "stop.fill", width: 20, height: 17, iconSize: 8, help: "停止") { store.audioEngine.stop() }
-                WinampBevelTransportButton(symbol: "forward.end.fill", width: 20, height: 17, iconSize: 8, help: "下一曲") { store.playNextTrack() }
+            HStack(spacing: 1.5) {
+                WinampBevelTransportButton(symbol: "backward.end.fill", width: 18, height: 17, iconSize: 7.5, help: "上一曲") { store.playPreviousTrack() }
+                WinampBevelTransportButton(symbol: "play.fill", width: 18, height: 17, iconSize: 7.5, help: "播放") { if store.playbackState != .playing { store.togglePlayPause() } }
+                WinampBevelTransportButton(symbol: "pause.fill", width: 18, height: 17, iconSize: 7.5, help: "暂停") { if store.playbackState == .playing { store.togglePlayPause() } }
+                WinampBevelTransportButton(symbol: "stop.fill", width: 18, height: 17, iconSize: 7.5, help: "停止") { store.audioEngine.stop() }
+                WinampBevelTransportButton(symbol: "forward.end.fill", width: 18, height: 17, iconSize: 7.5, help: "下一曲") { store.playNextTrack() }
             }
 
             WinampInsetWell {
                 Text(store.currentTrack.map { "\($0.artist) - \($0.title)" } ?? "TAPEAMP WINAMP")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(Winamp2Theme.lcdGreen)
                     .lineLimit(1)
-                    .padding(.horizontal, 5)
+                    .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(height: 18)
+
+            // Shade Heart + [词] + [ML] micro buttons
+            Button(action: {
+                if let t = store.currentTrack { store.toggleFavorite(for: t) }
+            }) {
+                let fav = store.currentTrack?.isFavorite ?? false
+                Image(systemName: fav ? "heart.fill" : "heart")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(fav ? Color(hex: "#FF3B5C") : Color(hex: "#1B1E2B"))
+                    .frame(width: 15, height: 15)
+                    .background(LinearGradient(colors: [Color(hex: "#CED4E2"), Color(hex: "#828A9E")], startPoint: .top, endPoint: .bottom))
+                    .overlay(Rectangle().stroke(Color.black.opacity(0.75), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .disabled(store.currentTrack == nil)
+            .help("红心收藏")
+
+            Button(action: { store.showDesktopLyrics.toggle() }) {
+                Text("词")
+                    .font(.system(size: 8.5, weight: .black))
+                    .foregroundColor(store.showDesktopLyrics ? Winamp2Theme.ledBright : Color(hex: "#1B1E2B"))
+                    .frame(width: 16, height: 15)
+                    .background(store.showDesktopLyrics ? Color(hex: "#14261D") : Color(hex: "#B5BCCB"))
+                    .overlay(Rectangle().stroke(Color.black.opacity(0.8), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("开关桌面悬浮歌词 [词]")
+
+            Button(action: { store.onToggleLibraryWindow?() }) {
+                Text("ML")
+                    .font(.system(size: 7.5, weight: .black, design: .monospaced))
+                    .foregroundColor(store.isLibraryWindowVisible ? Winamp2Theme.ledBright : Color(hex: "#1B1E2B"))
+                    .frame(width: 21, height: 15)
+                    .background(store.isLibraryWindowVisible ? Color(hex: "#14261D") : Color(hex: "#B5BCCB"))
+                    .overlay(Rectangle().stroke(Color.black.opacity(0.8), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("打开 / 隐藏独立曲库管理 (⌘L)")
 
             HStack(spacing: 2) {
                 Button(action: { dock.toggleShade(for: .main) }) {
@@ -1539,7 +1589,7 @@ public struct WinampMainModuleView: View {
                 .help("关闭至后台播放")
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 5)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .gesture(
@@ -1560,15 +1610,27 @@ public struct WinampMainModuleView: View {
                 // Left LCD Well (148 × 72)
                 WinampInsetWell {
                     HStack(spacing: 5) {
-                        // Authentic O A I D V Clutterbar
-                        VStack(spacing: 2) {
-                            ForEach(["O", "A", "I", "D", "V"], id: \.self) { ch in
-                                Text(ch)
-                                    .font(.system(size: 7, weight: .black, design: .monospaced))
-                                    .foregroundColor(ch == "D" ? Winamp2Theme.titleGold : Color(hex: "#58627A"))
+                        // Active Classic O-A-I-D-V Clutterbar Micro-Buttons
+                        VStack(spacing: 1) {
+                            clutterButton("O", active: store.isEQEnabled, help: "O · 打开均衡器、声道平衡与 DAC 设置 (⌘,)") {
+                                store.showAudioSettingsSheet = true
+                            }
+                            clutterButton("A", active: dockState.isAlwaysOnTop, help: "A · 切换 Winamp 窗口置顶") {
+                                dock.toggleAlwaysOnTop()
+                            }
+                            clutterButton("I", active: false, help: "I · 查看/编辑当前歌曲标签与在线刮削") {
+                                if let cur = store.currentTrack {
+                                    store.openBatchTagStudio(for: [cur])
+                                }
+                            }
+                            clutterButton("D", active: store.showDesktopLyrics, help: "D · 开关桌面悬浮歌词 [词]") {
+                                store.showDesktopLyrics.toggle()
+                            }
+                            clutterButton("V", active: store.isLibraryWindowVisible, help: "V · 打开 / 隐藏独立曲库管理 (⌘L)") {
+                                store.onToggleLibraryWindow?()
                             }
                         }
-                        .padding(.leading, 4)
+                        .padding(.leading, 3)
 
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(spacing: 6) {
@@ -1607,24 +1669,43 @@ public struct WinampMainModuleView: View {
                     }
                     .frame(height: 20)
 
-                    // kbps · kHz · MONO / STEREO row
-                    HStack(spacing: 5) {
-                        lcdMiniReadout(kbpsText, width: 36)
-                        Text("kbps").font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
-                        lcdMiniReadout(khzText, width: 26)
-                        Text("kHz").font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
+                    // kbps · kHz · STEREO · Heart micro-button row
+                    HStack(spacing: 4) {
+                        lcdMiniReadout(kbpsText, width: 34)
+                        Text("kbps").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
+                        lcdMiniReadout(khzText, width: 24)
+                        Text("kHz").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
                         Spacer(minLength: 2)
-                        Text("MONO")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .foregroundColor(Color(hex: "#254430"))
                         Text("STEREO")
                             .font(.system(size: 8, weight: .black, design: .monospaced))
                             .foregroundColor(Winamp2Theme.lcdGreen)
+                        Button(action: {
+                            if let track = store.currentTrack {
+                                store.toggleFavorite(for: track)
+                            }
+                        }) {
+                            let isFav = store.currentTrack?.isFavorite ?? false
+                            Image(systemName: isFav ? "heart.fill" : "heart")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(isFav ? Color(hex: "#FF3B5C") : Color(hex: "#181C26"))
+                                .frame(width: 17, height: 15)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .overlay(Rectangle().stroke(Color.black.opacity(0.82), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.currentTrack == nil)
+                        .help(store.currentTrack?.isFavorite == true ? "取消红心收藏" : "红心收藏当前歌曲")
                     }
                     .frame(height: 17)
 
-                    // Volume Heat Slider + Balance Slider + [EQ] & [PL] LED Keycaps
-                    HStack(spacing: 6) {
+                    // Volume Heat Slider + Real Bidirectional Balance Slider + [EQ] [PL] [ML] LED Keycaps
+                    HStack(spacing: 4) {
                         WinampHorizontalHeatSlider(
                             value: Binding(
                                 get: { Double(store.volume) },
@@ -1632,29 +1713,40 @@ public struct WinampMainModuleView: View {
                             ),
                             range: 0...1
                         )
-                        .frame(width: 98)
+                        .frame(width: 72)
                         .help("系统音量 \(Int((store.volume * 100).rounded()))%")
 
                         WinampHorizontalHeatSlider(
-                            value: $balanceValue,
+                            value: Binding(
+                                get: { Double(store.channelBalance) },
+                                set: { raw in
+                                    let snapped = abs(raw) < 0.04 ? 0.0 : raw
+                                    store.setChannelBalance(Float(snapped))
+                                }
+                            ),
                             range: -1...1,
                             centeredBalance: true
                         )
-                        .frame(width: 48)
-                        .onTapGesture(count: 2) { balanceValue = 0 }
-                        .help("声道平衡（双击归中）")
+                        .frame(width: 44)
+                        .onTapGesture(count: 2) { store.setChannelBalance(0.0) }
+                        .help(winampBalanceTooltip)
 
-                        Spacer(minLength: 2)
+                        Spacer(minLength: 1)
 
-                        WinampLEDKeycap(title: "EQ", isOn: dockState.isEQVisible, width: 34, height: 18) {
+                        WinampLEDKeycap(title: "EQ", isOn: dockState.isEQVisible, width: 32, height: 18) {
                             dock.toggleModule(.equalizer)
                         }
                         .help("显示 / 隐藏均衡器窗口")
 
-                        WinampLEDKeycap(title: "PL", isOn: dockState.isPlaylistVisible, width: 34, height: 18) {
+                        WinampLEDKeycap(title: "PL", isOn: dockState.isPlaylistVisible, width: 32, height: 18) {
                             dock.toggleModule(.playlist)
                         }
                         .help("显示 / 隐藏播放列表窗口")
+
+                        WinampLEDKeycap(title: "ML", isOn: store.isLibraryWindowVisible, width: 32, height: 18) {
+                            store.onToggleLibraryWindow?()
+                        }
+                        .help("打开 / 隐藏独立曲库管理 (⌘L)")
                     }
                 }
             }
@@ -1686,14 +1778,15 @@ public struct WinampMainModuleView: View {
                 }
                 .help("随机播放")
 
-                WinampLEDKeycap(title: "REP", isOn: store.repeatMode != .off, width: 42, height: 20) {
-                    switch store.repeatMode {
-                    case .off: store.repeatMode = .all
-                    case .all: store.repeatMode = .one
-                    case .one: store.repeatMode = .off
-                    }
+                WinampLEDKeycap(
+                    title: store.repeatMode == .one ? "REP1" : "REP",
+                    isOn: store.repeatMode != .off,
+                    width: 44,
+                    height: 20
+                ) {
+                    store.cycleRepeatMode()
                 }
-                .help("循环模式")
+                .help("循环模式：\(store.repeatMode.rawValue)")
 
                 WinampLEDKeycap(title: "ART", isOn: dockState.isCoverVisible, width: 39, height: 20) {
                     dock.toggleModule(.cover)
@@ -1735,6 +1828,26 @@ public struct WinampMainModuleView: View {
                 .font(.system(size: 8.5))
                 .foregroundColor(Color(hex: "#EF4444"))
         }
+    }
+
+    private func clutterButton(_ letter: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(letter)
+                .font(.system(size: 7.2, weight: .black, design: .monospaced))
+                .foregroundColor(active ? Winamp2Theme.titleGold : Color(hex: "#67728C"))
+                .frame(width: 11, height: 11)
+                .background(active ? Winamp2Theme.titleGold.opacity(0.14) : Color.clear)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private var winampBalanceTooltip: String {
+        let b = store.channelBalance
+        if abs(b) < 0.01 { return "声道平衡：居中（Bit-Perfect 直出，双击归中）" }
+        let pct = Int((abs(b) * 100).rounded())
+        return b < 0 ? "声道平衡：偏左 \(pct)%（双击归中恢复直出）" : "声道平衡：偏右 \(pct)%（双击归中恢复直出）"
     }
 
     private func lcdMiniReadout(_ text: String, width: CGFloat) -> some View {
@@ -2171,6 +2284,13 @@ public struct WinampPlaylistModuleView: View {
                                             Button(t.isFavorite ? "取消红心收藏" : "红心收藏") {
                                                 store.toggleFavorite(for: t)
                                             }
+                                            Divider()
+                                            Button("加入歌单...") {
+                                                store.addToPlaylistTrackIDs = [t.id]
+                                            }
+                                            Button("批量标签与刮削...") {
+                                                store.openBatchTagStudio(for: [t])
+                                            }
                                             if t.originType == .local {
                                                 Divider()
                                                 Button("在访达中显示原始文件") {
@@ -2582,6 +2702,11 @@ public struct WinampLyricsModuleView: View {
     @ObservedObject var clock: PlaybackClockStore
     @ObservedObject var dockState: WinampDockState
     unowned let dock: WinampDesktopDockController
+
+    private enum ModuleTab: Int { case lyrics = 0, comments = 1 }
+
+    @State private var activeTab: ModuleTab = .lyrics
+    @State private var showLatestComments: Bool = false
     @State private var isResizing: Bool = false
 
     public init(store: TapeAmpStore, dock: WinampDesktopDockController, dockState: WinampDockState) {
@@ -2591,6 +2716,10 @@ public struct WinampLyricsModuleView: View {
         self.dockState = dockState
     }
 
+    private var commentsPluginID: String? {
+        store.primaryCommentsPlugin?.id
+    }
+
     public var body: some View {
         WinampChassisFrame {
             if dockState.isLyricsShaded {
@@ -2598,7 +2727,7 @@ public struct WinampLyricsModuleView: View {
             } else {
                 VStack(spacing: 0) {
                     WinampScanlineTitleBar(
-                        title: "WINAMP LYRICS",
+                        title: activeTab == .comments && commentsPluginID != nil ? "WINAMP COMMENTS" : "WINAMP LYRICS",
                         isActive: dockState.activeModule == .lyrics,
                         isShaded: false,
                         showMinimize: false,
@@ -2612,76 +2741,122 @@ public struct WinampLyricsModuleView: View {
                         onClose: { dock.closeModule(.lyrics) }
                     )
 
-                    // Pure Black CRT Synced Lyrics Well
-                    WinampInsetWell {
-                        if store.parsedLyrics.lines.isEmpty {
-                            VStack(spacing: 10) {
-                                Text(store.currentTrack == nil ? "WAITING FOR AUDIO" : "NO LYRICS")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.6))
-                                if store.currentTrack != nil {
-                                    Button(action: {
-                                        Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
-                                    }) {
-                                        Text("ONLINE MATCH")
-                                            .font(.system(size: 9, weight: .black, design: .monospaced))
-                                            .foregroundColor(Color(hex: "#161922"))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
-                                            .overlay(Rectangle().stroke(Color.black, lineWidth: 0.9))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                    // Optional [歌词 | 热评] segmented switch (auto-hidden when comments plugin disabled)
+                    if let pid = commentsPluginID {
+                        HStack(spacing: 4) {
+                            winampCRTModeButton("歌词", active: activeTab == .lyrics) {
+                                activeTab = .lyrics
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            ScrollViewReader { proxy in
-                                ScrollView(showsIndicators: false) {
-                                    LazyVStack(spacing: 9) {
-                                        Spacer().frame(height: 26)
-                                        ForEach(Array(store.parsedLyrics.lines.enumerated()), id: \.element.id) { idx, line in
-                                            let isActive = idx == clock.activeLyricIndex
-                                            VStack(spacing: 2) {
-                                                Text(line.text)
-                                                    .font(.system(size: isActive ? 13 : 11, weight: isActive ? .bold : .regular, design: .monospaced))
-                                                    .foregroundColor(isActive ? .white : Winamp2Theme.lcdGreen.opacity(0.58))
-                                                    .shadow(color: isActive ? Winamp2Theme.lcdGreen.opacity(0.75) : .clear, radius: 4)
-                                                    .multilineTextAlignment(.center)
-                                                if let trans = line.translation, !trans.isEmpty {
-                                                    Text(trans)
-                                                        .font(.system(size: 10, design: .monospaced))
-                                                        .foregroundColor(isActive ? Winamp2Theme.titleGold : Winamp2Theme.titleGold.opacity(0.45))
-                                                        .multilineTextAlignment(.center)
-                                                }
-                                            }
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 3)
-                                            .background(isActive ? Winamp2Theme.plSelectBlue.opacity(0.55) : Color.clear)
-                                            .id(idx)
-                                            .contentShape(Rectangle())
-                                            .onTapGesture {
-                                                if line.timestamp >= 0 {
-                                                    store.seek(to: line.timestamp)
-                                                }
-                                            }
+                            winampCRTModeButton("热评", active: activeTab == .comments) {
+                                activeTab = .comments
+                                store.loadCommentsForCurrentTrack(pluginId: pid)
+                            }
+                            Spacer()
+                            if activeTab == .comments {
+                                Button(showLatestComments ? "最新" : "热评") {
+                                    showLatestComments.toggle()
+                                }
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(Winamp2Theme.titleGold)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.65))
+                                .overlay(Rectangle().stroke(Winamp2Theme.insetLight.opacity(0.7), lineWidth: 0.8))
+                                .buttonStyle(.plain)
+                                .help("切换热门评论 / 最新评论")
+
+                                Button(action: { store.loadCommentsForCurrentTrack(pluginId: pid) }) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundColor(Winamp2Theme.lcdGreen)
+                                        .frame(width: 18, height: 16)
+                                        .background(Color.black.opacity(0.65))
+                                        .overlay(Rectangle().stroke(Winamp2Theme.insetLight.opacity(0.7), lineWidth: 0.8))
+                                }
+                                .buttonStyle(.plain)
+                                .help("刷新热评")
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
+                    }
+
+                    if activeTab == .comments, let pid = commentsPluginID {
+                        winampCRTCommentsWell(pluginId: pid)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 6)
+                    } else {
+                        // Pure Black CRT Synced Lyrics Well
+                        WinampInsetWell {
+                            if store.parsedLyrics.lines.isEmpty {
+                                VStack(spacing: 10) {
+                                    Text(store.currentTrack == nil ? "WAITING FOR AUDIO" : "NO LYRICS")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.6))
+                                    if store.currentTrack != nil {
+                                        Button(action: {
+                                            Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
+                                        }) {
+                                            Text("ONLINE MATCH")
+                                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                                .foregroundColor(Color(hex: "#161922"))
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
+                                                .overlay(Rectangle().stroke(Color.black, lineWidth: 0.9))
                                         }
-                                        Spacer().frame(height: 72)
+                                        .buttonStyle(.plain)
                                     }
                                 }
-                                .onChange(of: clock.activeLyricIndex) { _, newIdx in
-                                    if let i = newIdx {
-                                        withAnimation(.easeInOut(duration: 0.28)) {
-                                            proxy.scrollTo(i, anchor: .center)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                ScrollViewReader { proxy in
+                                    ScrollView(showsIndicators: false) {
+                                        LazyVStack(spacing: 9) {
+                                            Spacer().frame(height: 26)
+                                            ForEach(Array(store.parsedLyrics.lines.enumerated()), id: \.element.id) { idx, line in
+                                                let isActive = idx == clock.activeLyricIndex
+                                                VStack(spacing: 2) {
+                                                    Text(line.text)
+                                                        .font(.system(size: isActive ? 13 : 11, weight: isActive ? .bold : .regular, design: .monospaced))
+                                                        .foregroundColor(isActive ? .white : Winamp2Theme.lcdGreen.opacity(0.58))
+                                                        .shadow(color: isActive ? Winamp2Theme.lcdGreen.opacity(0.75) : .clear, radius: 4)
+                                                        .multilineTextAlignment(.center)
+                                                    if let trans = line.translation, !trans.isEmpty {
+                                                        Text(trans)
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                            .foregroundColor(isActive ? Winamp2Theme.titleGold : Winamp2Theme.titleGold.opacity(0.45))
+                                                            .multilineTextAlignment(.center)
+                                                    }
+                                                }
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 3)
+                                                .background(isActive ? Winamp2Theme.plSelectBlue.opacity(0.55) : Color.clear)
+                                                .id(idx)
+                                                .contentShape(Rectangle())
+                                                .onTapGesture {
+                                                    if line.timestamp >= 0 {
+                                                        store.seek(to: line.timestamp)
+                                                    }
+                                                }
+                                            }
+                                            Spacer().frame(height: 72)
+                                        }
+                                    }
+                                    .onChange(of: clock.activeLyricIndex) { _, newIdx in
+                                        if let i = newIdx {
+                                            withAnimation(.easeInOut(duration: 0.28)) {
+                                                proxy.scrollTo(i, anchor: .center)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 7)
 
                     // Bottom Control Bar: Script Cycle | -0.5 | +0.5 | MATCH | [词] Desktop | Corner Resize
                     HStack(spacing: 4) {
@@ -2719,6 +2894,122 @@ public struct WinampLyricsModuleView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: store.primaryCommentsPlugin?.id) { _, newID in
+            if newID == nil && activeTab == .comments {
+                activeTab = .lyrics
+            }
+        }
+        .onChange(of: store.currentTrack?.id) { _, _ in
+            if activeTab == .comments, let pid = commentsPluginID {
+                store.loadCommentsForCurrentTrack(pluginId: pid)
+            }
+        }
+    }
+
+    private func winampCRTModeButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9, weight: .black, design: .monospaced))
+                .foregroundColor(active ? Winamp2Theme.lcdGreen : Color(hex: "#9DA5BD"))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(active ? Color.black : Color(hex: "#1C1F2D"))
+                .overlay(Rectangle().stroke(active ? Winamp2Theme.lcdGreen.opacity(0.75) : Winamp2Theme.insetLight.opacity(0.6), lineWidth: 0.9))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func winampCRTCommentsWell(pluginId: String) -> some View {
+        WinampInsetWell {
+            if store.isLoadingComments {
+                VStack(spacing: 6) {
+                    Text("LOADING COMMENTS...")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.lcdGreen)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let err = store.commentError {
+                VStack(spacing: 8) {
+                    Text(err)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.titleGold)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                    Button("RETRY") {
+                        store.loadCommentsForCurrentTrack(pluginId: pluginId)
+                    }
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(Color(hex: "#161922"))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let items = showLatestComments ? store.commentFeed.latestComments : store.commentFeed.hotComments
+                if items.isEmpty {
+                    Text(store.commentFeed.notice ?? "NO COMMENTS · PLAY A TRACK")
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.6))
+                        .multilineTextAlignment(.center)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView(showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            if let matched = store.commentFeed.matchedSongTitle {
+                                Text("> \(matched) [\(store.commentFeed.totalCount)]")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Winamp2Theme.titleGold)
+                                    .lineLimit(1)
+                            }
+                            ForEach(items) { item in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text("@\(item.authorName)")
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.titleGold)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("▲\(item.likedCount)")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.75))
+                                    }
+                                    Text(item.content)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.lcdGreen)
+                                        .textSelection(.enabled)
+                                    if let repAuthor = item.repliedAuthor, let repBody = item.repliedContent, !repBody.isEmpty {
+                                        Text("  ↳ @\(repAuthor): \(repBody)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.65))
+                                    }
+                                    HStack {
+                                        Text(item.timeDisplay)
+                                            .font(.system(size: 8.5, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.45))
+                                        Spacer()
+                                        Button("COPY") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(item.content, forType: .string)
+                                            store.showTemporaryBanner("已复制评论金句")
+                                        }
+                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.titleGold.opacity(0.85))
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(7)
+                                .background(Color(hex: "#0A140D"))
+                                .overlay(Rectangle().stroke(Winamp2Theme.lcdGreen.opacity(0.22), lineWidth: 0.8))
+                            }
+                        }
+                        .padding(8)
+                    }
+                }
+            }
+        }
     }
 
     private func lrcMiniKey(_ title: String, help: String, action: @escaping () -> Void) -> some View {

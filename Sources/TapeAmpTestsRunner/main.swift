@@ -630,6 +630,14 @@ func runV2Tests() async {
         try testAllEightEQPresetsStability()
     }
 
+    await runTest("DSPPipeline Channel Balance Bit-Exact Bypass (0.0) & Safe Single-Side Attenuation (-0.5 / +0.5)") {
+        try testDSPChannelBalance()
+    }
+
+    await runTest("Shuffle + Gapless Track ID Determinism") {
+        try testShuffleGaplessDeterminism()
+    }
+
     await runTest("Smart Path Hint Inference & BatchTagProposal Missing-Fields Repair") {
         let h1 = NativeTagReaderWriter.inferHintsFromPath("/music/Radiohead/06 - Karma Police.m4a")
         try assertEqual(h1.title, "Karma Police")
@@ -906,6 +914,186 @@ func testDSPMidStreamToggle() throws {
     try assertEqual(b3.format, .s16, "Returning to Pure Direct must emit .s16")
     try assertTrue(b3.wasBitExactBypass, "Returning to Pure Direct must re-enter bypass")
     try assertEqual(SHA256.hash(data: b3.data), inputHash, "Returning to Pure Direct must restore 100% bit-exact PCM")
+}
+
+func testDSPChannelBalance() throws {
+    // 1. Verify backward-compatible Codable decoding when channelBalance key is absent, plus clamping
+    let legacyJSON = """
+    {"isPureDirectBypass":true,"peqEnabled":false,"replayGainMode":"关闭","replayGainPreampDB":0,"upsampleMode":"仅在硬件不支持时重采样","soxrMinimumPhase":false}
+    """.data(using: .utf8)!
+    let decodedLegacy = try JSONDecoder().decode(DSPConfiguration.self, from: legacyJSON)
+    try assertEqual(decodedLegacy.channelBalance, 0.0, "Legacy DSPConfiguration JSON must default channelBalance to 0.0")
+    try assertEqual(DSPConfiguration(channelBalance: -3.5).channelBalance, -1.0, "channelBalance lower clamp")
+    try assertEqual(DSPConfiguration(channelBalance: 2.25).channelBalance, 1.0, "channelBalance upper clamp")
+
+    // 2. Centered balance (0.0) -> 100% Bit-Exact Pass-Through verified by SHA-256
+    let frameCount = 1024
+    var pcm24 = [Int32](repeating: 0, count: frameCount * 2)
+    for i in 0..<pcm24.count {
+        pcm24[i] = Int32((i * 2713 - 3_000_000) & 0x00FF_FFFF) << 8
+    }
+    let s32Data = pcm24.withUnsafeBufferPointer { Data(buffer: $0) }
+    let s32Hash = SHA256.hash(data: s32Data)
+
+    let pipeline = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: true, channelBalance: 0.0))
+    try assertTrue(
+        pipeline.isBitExactPassThrough(sourceFormat: .s32, sourceRate: 96000, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0),
+        "Centered balance (0.0) must qualify for bit-exact pass-through"
+    )
+    let centerOut = pipeline.process(
+        inputData: s32Data, inputFormat: .s32, frameCount: frameCount, channels: 2,
+        sourceRate: 96000, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(centerOut.wasBitExactBypass, "Balance 0.0 must take True Bypass fast path")
+    try assertEqual(centerOut.format, .s32, "Balance 0.0 must preserve .s32 format")
+    try assertEqual(SHA256.hash(data: centerOut.data), s32Hash, "Balance 0.0 must preserve SHA-256 bit-identity")
+
+    // Build full-scale interleaved stereo Float32 test frames (including +/-1.0 peaks to prove zero boost/clipping!)
+    var stereoF32 = [Float](repeating: 0, count: frameCount * 2)
+    for f in 0..<frameCount {
+        let l: Float = (f == 0) ? 1.0 : ((f == 1) ? -1.0 : Float(sin(2.0 * .pi * 440.0 * Double(f) / 48000.0) * 0.95))
+        let r: Float = (f == 0) ? 1.0 : ((f == 1) ? -1.0 : Float(cos(2.0 * .pi * 660.0 * Double(f) / 48000.0) * 0.95))
+        stereoF32[f * 2] = l
+        stereoF32[f * 2 + 1] = r
+    }
+    let f32Data = stereoF32.withUnsafeBufferPointer { Data(buffer: $0) }
+
+    // 3. Left-biased balance (-0.5): Left stays 1.0x, Right attenuated to 0.5x, zero clipping
+    pipeline.updateConfig(DSPConfiguration(isPureDirectBypass: true, channelBalance: -0.5))
+    try assertTrue(
+        !pipeline.isBitExactPassThrough(sourceFormat: .f32, sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0),
+        "Non-zero balance (-0.5) must disable bit-exact pass-through"
+    )
+    let leftOut = pipeline.process(
+        inputData: f32Data, inputFormat: .f32, frameCount: frameCount, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(!leftOut.wasBitExactBypass, "Balance -0.5 must process samples")
+    try assertEqual(leftOut.format, .f32, "Balance -0.5 must emit .f32")
+    let leftSamples: [Float] = leftOut.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    try assertEqual(leftSamples.count, stereoF32.count)
+    for f in 0..<frameCount {
+        let outL = leftSamples[f * 2]
+        let outR = leftSamples[f * 2 + 1]
+        let expL = stereoF32[f * 2]
+        let expR = stereoF32[f * 2 + 1] * 0.5
+        try assertTrue(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0, "Zero clipping at balance -0.5")
+        try assertTrue(abs(outL - expL) < 1e-5, "Balance -0.5 Left channel must remain unattenuated (1.0x)")
+        try assertTrue(abs(outR - expR) < 1e-5, "Balance -0.5 Right channel must attenuate by 0.5x")
+    }
+
+    // 4. Right-biased balance (+0.5): Left attenuated to 0.5x, Right stays 1.0x, zero clipping
+    pipeline.updateConfig(DSPConfiguration(isPureDirectBypass: true, channelBalance: 0.5))
+    try assertTrue(
+        !pipeline.isBitExactPassThrough(sourceFormat: .f32, sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0),
+        "Non-zero balance (+0.5) must disable bit-exact pass-through"
+    )
+    let rightOut = pipeline.process(
+        inputData: f32Data, inputFormat: .f32, frameCount: frameCount, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(!rightOut.wasBitExactBypass, "Balance +0.5 must process samples")
+    let rightSamples: [Float] = rightOut.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    for f in 0..<frameCount {
+        let outL = rightSamples[f * 2]
+        let outR = rightSamples[f * 2 + 1]
+        let expL = stereoF32[f * 2] * 0.5
+        let expR = stereoF32[f * 2 + 1]
+        try assertTrue(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0, "Zero clipping at balance +0.5")
+        try assertTrue(abs(outL - expL) < 1e-5, "Balance +0.5 Left channel must attenuate by 0.5x")
+        try assertTrue(abs(outR - expR) < 1e-5, "Balance +0.5 Right channel must remain unattenuated (1.0x)")
+    }
+
+    // 5. Return to 0.0 -> restores 100% bit-exact pass-through immediately
+    pipeline.updateConfig(DSPConfiguration(isPureDirectBypass: true, channelBalance: 0.0))
+    let restoredOut = pipeline.process(
+        inputData: s32Data, inputFormat: .s32, frameCount: frameCount, channels: 2,
+        sourceRate: 96000, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(restoredOut.wasBitExactBypass, "Returning balance to 0.0 must restore True Bypass")
+    try assertEqual(SHA256.hash(data: restoredOut.data), s32Hash, "Returning balance to 0.0 must restore SHA-256 bit-identity")
+}
+
+func testShuffleGaplessDeterminism() throws {
+    let queueIDs = (1...24).map { "track-\($0)" }
+    var handoff = GaplessQueueHandoff()
+    let engine = TapeAmpAudioEngine()
+    final class CallbackBox: @unchecked Sendable {
+        var tuple: (finished: String, continued: Bool, next: String?)?
+    }
+    let callbackBox = CallbackBox()
+    engine.onTrackFinished = { finishedId, gaplessContinued, nextTrackId in
+        callbackBox.tuple = (finishedId, gaplessContinued, nextTrackId)
+    }
+
+    var currentIndex = 0
+    for step in 0..<60 {
+        let currentID = queueIDs[currentIndex]
+        let plannedID = handoff.planNextTrackID(
+            queueIDs: queueIDs,
+            currentIndex: currentIndex,
+            currentTrackID: currentID,
+            repeatPolicy: .all,
+            isShuffled: true
+        )
+        guard let plannedID else {
+            throw TestFailure(message: "Shuffle + repeat .all must always plan a next track ID (step \(step))")
+        }
+        try assertEqual(handoff.plannedNextTrackID, plannedID, "plannedNextTrackID must lock planned track")
+        try assertTrue(plannedID != currentID, "Multi-track shuffle must avoid immediate self-repeat")
+
+        // Pre-queue the exact planned track into TapeAmpAudioEngine
+        engine.setNextGaplessTrack(PlayableTrackDescriptor(id: plannedID, title: plannedID, artist: "A", album: "B"))
+        let engineQueuedID = engine.queuedGaplessTrackID
+        try assertEqual(engineQueuedID, plannedID, "Engine queued gapless track ID must match plannedNextTrackID")
+
+        // Simulate TapeAmpAudioEngine firing onTrackFinished(finishedTrackId, true, nextTrack.id)
+        engine.onTrackFinished?(currentID, true, engineQueuedID)
+        try assertEqual(callbackBox.tuple?.finished, currentID)
+        try assertEqual(callbackBox.tuple?.continued, true)
+        try assertEqual(callbackBox.tuple?.next, plannedID)
+
+        // Resolve advanced queue index — must ALWAYS land on the exact playingTrackId (zero second random roll!)
+        guard let advancedIndex = handoff.resolveAdvancedIndex(
+            queueIDs: queueIDs,
+            currentIndex: currentIndex,
+            repeatPolicy: .all,
+            playingTrackId: callbackBox.tuple?.next
+        ) else {
+            throw TestFailure(message: "resolveAdvancedIndex returned nil")
+        }
+        try assertEqual(queueIDs[advancedIndex], plannedID, "Advanced queue track must match planned & started gapless track ID at step \(step)")
+        try assertEqual(handoff.plannedNextTrackID, nil, "plannedNextTrackID must clear after gapless handoff")
+        currentIndex = advancedIndex
+    }
+
+    // Verify boundary race safety: if engine already started track-19 while plannedNextTrackID was overwritten to track-5,
+    // playingTrackId (from engine's actual nextTrack.id) takes precedence!
+    handoff.plannedNextTrackID = "track-5"
+    let raceResolved = handoff.resolveAdvancedIndex(
+        queueIDs: queueIDs,
+        currentIndex: 0,
+        repeatPolicy: .all,
+        playingTrackId: "track-19"
+    )
+    try assertEqual(raceResolved, queueIDs.firstIndex(of: "track-19"), "Actual engine playingTrackId must win on boundary race")
+
+    // Verify repeat .one determinism even when shuffle is ON
+    let repeatOnePlanned = handoff.planNextTrackID(
+        queueIDs: queueIDs,
+        currentIndex: 7,
+        currentTrackID: queueIDs[7],
+        repeatPolicy: .one,
+        isShuffled: true
+    )
+    try assertEqual(repeatOnePlanned, queueIDs[7], "repeat .one must plan current track ID even with shuffle ON")
+    let repeatOneResolved = handoff.resolveAdvancedIndex(
+        queueIDs: queueIDs,
+        currentIndex: 7,
+        repeatPolicy: .one,
+        playingTrackId: repeatOnePlanned
+    )
+    try assertEqual(repeatOneResolved, 7, "repeat .one must stay at exact currentIndex")
 }
 
 sem.wait()

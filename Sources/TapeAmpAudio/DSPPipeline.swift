@@ -9,6 +9,19 @@ public struct DSPConfiguration: Codable, Sendable, Equatable {
     public var replayGainPreampDB: Double
     public var upsampleMode: SoxrUpsampleMode
     public var soxrMinimumPhase: Bool
+    public var channelBalance: Float {
+        didSet {
+            let clamped = Self.clampBalance(channelBalance)
+            if channelBalance != clamped {
+                channelBalance = clamped
+            }
+        }
+    }
+
+    public static func clampBalance(_ value: Float) -> Float {
+        guard value.isFinite else { return 0.0 }
+        return max(-1.0, min(1.0, value))
+    }
 
     public init(
         isPureDirectBypass: Bool = true,
@@ -17,7 +30,8 @@ public struct DSPConfiguration: Codable, Sendable, Equatable {
         replayGainMode: ReplayGainMode = .off,
         replayGainPreampDB: Double = 0.0,
         upsampleMode: SoxrUpsampleMode = .autoOnly,
-        soxrMinimumPhase: Bool = false
+        soxrMinimumPhase: Bool = false,
+        channelBalance: Float = 0.0
     ) {
         self.isPureDirectBypass = isPureDirectBypass
         self.peqEnabled = peqEnabled
@@ -26,6 +40,31 @@ public struct DSPConfiguration: Codable, Sendable, Equatable {
         self.replayGainPreampDB = replayGainPreampDB
         self.upsampleMode = upsampleMode
         self.soxrMinimumPhase = soxrMinimumPhase
+        self.channelBalance = Self.clampBalance(channelBalance)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isPureDirectBypass
+        case peqEnabled
+        case peqPreset
+        case replayGainMode
+        case replayGainPreampDB
+        case upsampleMode
+        case soxrMinimumPhase
+        case channelBalance
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.isPureDirectBypass = try c.decodeIfPresent(Bool.self, forKey: .isPureDirectBypass) ?? true
+        self.peqEnabled = try c.decodeIfPresent(Bool.self, forKey: .peqEnabled) ?? false
+        self.peqPreset = try c.decodeIfPresent(PEQPreset.self, forKey: .peqPreset) ?? .flat
+        self.replayGainMode = try c.decodeIfPresent(ReplayGainMode.self, forKey: .replayGainMode) ?? .off
+        self.replayGainPreampDB = try c.decodeIfPresent(Double.self, forKey: .replayGainPreampDB) ?? 0.0
+        self.upsampleMode = try c.decodeIfPresent(SoxrUpsampleMode.self, forKey: .upsampleMode) ?? .autoOnly
+        self.soxrMinimumPhase = try c.decodeIfPresent(Bool.self, forKey: .soxrMinimumPhase) ?? false
+        let rawBalance = try c.decodeIfPresent(Float.self, forKey: .channelBalance) ?? 0.0
+        self.channelBalance = Self.clampBalance(rawBalance)
     }
 }
 
@@ -61,7 +100,9 @@ public final class DSPPipeline: @unchecked Sendable {
     public func updateConfig(_ newConfig: DSPConfiguration) {
         lock.lock()
         let bypassedChanged = (_config.isPureDirectBypass != newConfig.isPureDirectBypass)
-        _config = newConfig
+        var sanitized = newConfig
+        sanitized.channelBalance = DSPConfiguration.clampBalance(newConfig.channelBalance)
+        _config = sanitized
         if bypassedChanged {
             peq.resetState()
         }
@@ -146,10 +187,12 @@ public final class DSPPipeline: @unchecked Sendable {
         replayGainLinear: Float
     ) -> Bool {
         if sourceFormat == .dop24 { return true }
-        guard config.isPureDirectBypass else { return false }
+        let snapConfig = self.config
+        guard snapConfig.isPureDirectBypass else { return false }
         guard sourceRate == outputRate else { return false }
         guard abs(softwareVolume - 1.0) < 0.0001 else { return false }
         guard abs(replayGainLinear - 1.0) < 0.0001 else { return false }
+        guard abs(snapConfig.channelBalance) < 0.0001 else { return false }
         return true
     }
 
@@ -194,10 +237,16 @@ public final class DSPPipeline: @unchecked Sendable {
         }
 
         let snapConfig = self.config
+        let balance = DSPConfiguration.clampBalance(snapConfig.channelBalance)
+        let balanceCentered = abs(balance) < 0.0001
 
         // 1. BIT-PERFECT TRUE BYPASS FAST PATH (ZERO FLOATING-POINT MATH)
         if snapConfig.isPureDirectBypass
-            && (inputFormat == .dop24 || (sourceRate == outputRate && abs(softwareVolume - 1.0) < 0.0001 && abs(replayGainLinear - 1.0) < 0.0001)) {
+            && (inputFormat == .dop24
+                || (sourceRate == outputRate
+                    && abs(softwareVolume - 1.0) < 0.0001
+                    && abs(replayGainLinear - 1.0) < 0.0001
+                    && balanceCentered)) {
             return ProcessedBlock(
                 data: inputData,
                 format: inputFormat,
@@ -290,22 +339,67 @@ public final class DSPPipeline: @unchecked Sendable {
             }
         }
 
-        // 5. Apply Software Volume (if needed) and emit F32 bytes
+        // 5. Apply Single-Side Stereo Channel Balance Attenuation (never boosts > 1.0, zero clipping) + Software Volume and emit F32 bytes
         let outTotalSamples = outFrameCount * channels
-        let vol = max(0.0, min(1.0, softwareVolume))
+        let vol = Double(max(0.0, min(1.0, softwareVolume)))
+        let applyBalance = (!balanceCentered && channels >= 2)
+        // balance < 0: attenuate Right by (1 + balance), keep Left at 1.0
+        // balance > 0: attenuate Left by (1 - balance), keep Right at 1.0
+        let leftGain: Double = (applyBalance && balance > 0) ? max(0.0, 1.0 - Double(balance)) : 1.0
+        let rightGain: Double = (applyBalance && balance < 0) ? max(0.0, 1.0 + Double(balance)) : 1.0
+        let effLeft = leftGain * vol
+        let effRight = rightGain * vol
         var outData = Data(count: outTotalSamples * MemoryLayout<Float>.size)
 
         outData.withUnsafeMutableBytes { rawOut in
             let dst = rawOut.bindMemory(to: Float.self)
-            if activeFloatBufferIsOut {
+            if applyBalance && channels == 2 {
+                if activeFloatBufferIsOut {
+                    for f in 0..<outFrameCount {
+                        let base = f * 2
+                        let l = Double(scratchFloatOut[base]) * effLeft
+                        let r = Double(scratchFloatOut[base + 1]) * effRight
+                        dst[base] = Float(max(-1.0, min(1.0, l)))
+                        dst[base + 1] = Float(max(-1.0, min(1.0, r)))
+                    }
+                } else {
+                    for f in 0..<outFrameCount {
+                        let base = f * 2
+                        let l = Double(scratchFloatIn[base]) * effLeft
+                        let r = Double(scratchFloatIn[base + 1]) * effRight
+                        dst[base] = Float(max(-1.0, min(1.0, l)))
+                        dst[base + 1] = Float(max(-1.0, min(1.0, r)))
+                    }
+                }
+            } else if applyBalance {
+                if activeFloatBufferIsOut {
+                    for f in 0..<outFrameCount {
+                        let base = f * channels
+                        dst[base] = Float(max(-1.0, min(1.0, Double(scratchFloatOut[base]) * effLeft)))
+                        dst[base + 1] = Float(max(-1.0, min(1.0, Double(scratchFloatOut[base + 1]) * effRight)))
+                        for c in 2..<channels {
+                            dst[base + c] = Float(max(-1.0, min(1.0, Double(scratchFloatOut[base + c]) * vol)))
+                        }
+                    }
+                } else {
+                    for f in 0..<outFrameCount {
+                        let base = f * channels
+                        dst[base] = Float(max(-1.0, min(1.0, Double(scratchFloatIn[base]) * effLeft)))
+                        dst[base + 1] = Float(max(-1.0, min(1.0, Double(scratchFloatIn[base + 1]) * effRight)))
+                        for c in 2..<channels {
+                            dst[base + c] = Float(max(-1.0, min(1.0, Double(scratchFloatIn[base + c]) * vol)))
+                        }
+                    }
+                }
+            } else if activeFloatBufferIsOut {
                 for i in 0..<outTotalSamples {
-                    let v = scratchFloatOut[i] * vol
-                    dst[i] = max(-1.0, min(1.0, v))
+                    let v = Double(scratchFloatOut[i]) * vol
+                    dst[i] = Float(max(-1.0, min(1.0, v)))
                 }
             } else {
                 for i in 0..<outTotalSamples {
-                    let v = scratchFloatIn[i] * vol
-                    dst[i] = max(-1.0, min(1.0, v))
+                    let v = Double(scratchFloatIn[i]) * vol
+                    dst[i] = Float(max(-1.0, min(1.0, v)))
                 }
             }
         }

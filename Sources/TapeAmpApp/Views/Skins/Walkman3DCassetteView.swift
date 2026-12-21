@@ -1139,13 +1139,27 @@ public final class WalkmanBay3DNSView: NSView {
 public struct WalkmanFullWindowView: View {
     @ObservedObject var store: TapeAmpStore
     @State private var rightTab: WalkmanRightTab = .rack
+    @State private var showCollectorPane: Bool = true
     @State private var loadedAlbumTracks: [TrackRecord] = []
+    @FocusState private var isRackSearchFocused: Bool
 
-    enum WalkmanRightTab { case rack, lyrics, comments }
+    enum WalkmanRightTab { case rack, queue, lyrics, comments }
+
+    private var commentsPluginID: String? {
+        store.primaryCommentsPlugin?.id
+    }
 
     private var isDay: Bool { store.walkmanColorway.isDay }
     private var accentColor: Color {
         Color(red: store.currentDominantPalette.accentR, green: store.currentDominantPalette.accentG, blue: store.currentDominantPalette.accentB)
+    }
+
+    private var deskSkinPalette: SkinPalette {
+        SkinPalette.resolve(
+            skin: isDay ? .liquidLight : .liquidDark,
+            ambientPrimary: store.ambientPrimaryColor,
+            ambientAccent: accentColor
+        )
     }
 
     private var filteredRackAlbums: [AlbumSummary] {
@@ -1160,34 +1174,77 @@ public struct WalkmanFullWindowView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
+        let mutedDeskText = isDay ? Color(hex: "#334155") : Color.white.opacity(0.78)
+        return HStack(spacing: 0) {
             // LEFT: Hardware Walkman Desk Stage
-            VStack(spacing: 14) {
-                // Top Colorway Selector (Day / Night)
-                HStack(spacing: 6) {
-                    Spacer()
-                    HStack(spacing: 4) {
+            VStack(spacing: 12) {
+                // Top Desk Bar: Traffic-Light Clearance + 曲库 ⌘L + Colorways + ◫ Rack Toggle + Skin Switcher
+                HStack(spacing: 8) {
+                    Spacer().frame(width: 68) // macOS traffic lights clearance
+
+                    LibraryWindowToggleButton(
+                        store: store,
+                        accent: Color(hex: "#2563eb"),
+                        secondaryText: mutedDeskText
+                    )
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 3) {
                         ForEach(WalkmanColorway.allCases) { cw in
                             let active = store.walkmanColorway == cw
                             Button(cw.badgeLabel) {
                                 store.walkmanColorway = cw
                             }
-                            .font(.system(size: 11, weight: active ? .bold : .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .font(.system(size: 10.5, weight: active ? .bold : .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
                             .background(active ? Color(hex: "#2563eb") : Color.clear)
                             .foregroundColor(active ? .white : (isDay ? Color(hex: "#334155") : Color.white.opacity(0.72)))
-                            .cornerRadius(14)
+                            .cornerRadius(13)
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(4)
+                    .padding(3)
                     .background(isDay ? Color.white.opacity(0.88) : Color.white.opacity(0.09))
-                    .cornerRadius(18)
-                    .shadow(color: .black.opacity(isDay ? 0.08 : 0.25), radius: 6, y: 2)
-                    Spacer()
+                    .cornerRadius(16)
+                    .shadow(color: .black.opacity(isDay ? 0.08 : 0.25), radius: 5, y: 2)
+
+                    Spacer(minLength: 4)
+
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showCollectorPane.toggle()
+                        }
+                    }) {
+                        Image(systemName: "sidebar.right")
+                            .font(.system(size: 13))
+                            .foregroundColor(showCollectorPane ? Color(hex: "#2563eb") : mutedDeskText)
+                            .frame(width: 28, height: 26)
+                            .background(isDay ? Color.white.opacity(0.8) : Color.white.opacity(0.09))
+                            .cornerRadius(7)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(showCollectorPane ? "收起右侧磁带架与队列面板" : "展开右侧磁带架与队列面板")
+
+                    Button(action: { store.showSkinPopover.toggle() }) {
+                        Image(systemName: "paintpalette")
+                            .font(.system(size: 13))
+                            .foregroundColor(store.showSkinPopover ? Color(hex: "#2563eb") : mutedDeskText)
+                            .frame(width: 28, height: 26)
+                            .background(isDay ? Color.white.opacity(0.8) : Color.white.opacity(0.09))
+                            .cornerRadius(7)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换皮肤外观 (⌘⇧T)")
+                    .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
+                        SkinSwitcherPopoverView(store: store, palette: deskSkinPalette)
+                    }
                 }
-                .padding(.top, 20)
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
 
                 Spacer(minLength: 4)
 
@@ -1203,21 +1260,65 @@ public struct WalkmanFullWindowView: View {
 
                 Spacer(minLength: 4)
 
-                // Quiet Bottom Desk Footer
-                HStack {
+                // Hardware Desk Footer: Shuffle / Repeat 3-State / [词] Desktop Lyrics + Mini Walkman + Modern Switch
+                HStack(spacing: 10) {
+                    Button(action: { store.isShuffled.toggle() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "shuffle")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("随机")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundColor(store.isShuffled ? Color(hex: "#2563eb") : mutedDeskText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(store.isShuffled ? Color(hex: "#2563eb").opacity(0.14) : (isDay ? Color.white.opacity(0.65) : Color.white.opacity(0.07)))
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.isShuffled ? "关闭随机播放" : "开启随机播放")
+
+                    Button(action: { store.cycleRepeatMode() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: store.repeatMode.icon)
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(store.repeatMode.rawValue)
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundColor(store.repeatMode == .off ? mutedDeskText : Color(hex: "#2563eb"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(store.repeatMode == .off ? (isDay ? Color.white.opacity(0.65) : Color.white.opacity(0.07)) : Color(hex: "#2563eb").opacity(0.14))
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换循环模式（顺序 / 列表循环 / 单曲循环）")
+
+                    DesktopLyricsBadgeButton(
+                        store: store,
+                        accent: Color(hex: "#2563eb"),
+                        secondaryText: mutedDeskText
+                    )
+
                     Spacer()
-                    Button("迷你磁带机") { store.onToggleMiniPlayer?() }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundColor(isDay ? Color(hex: "#334155") : Color.white.opacity(0.8))
-                    Text("·").foregroundColor(.secondary)
-                    Button("切回现代皮肤") { store.activeSkin = isDay ? .liquidLight : .liquidDark }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundColor(isDay ? Color(hex: "#334155") : Color.white.opacity(0.8))
+
+                    Button(action: { store.onToggleMiniPlayer?() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pip").font(.system(size: 10.5))
+                            Text("迷你磁带机")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(mutedDeskText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(isDay ? Color.white.opacity(0.65) : Color.white.opacity(0.07))
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换掌上迷你磁带机 (⌘⇧M)")
                 }
-                .padding(.horizontal, 26)
-                .padding(.bottom, 14)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
@@ -1231,13 +1332,39 @@ public struct WalkmanFullWindowView: View {
                 .ignoresSafeArea()
             )
 
-            Rectangle()
-                .fill(isDay ? Color.black.opacity(0.08) : Color.white.opacity(0.09))
-                .frame(width: 1)
+            if showCollectorPane {
+                Rectangle()
+                    .fill(isDay ? Color.black.opacity(0.08) : Color.white.opacity(0.09))
+                    .frame(width: 1)
 
-            // RIGHT: 3-View Collector's Cassette Rack + Lyrics + NetEase Comments
-            walkmanRightCollectorPane
-                .frame(width: 420)
+                // RIGHT: 3-View Collector's Cassette Rack + Queue + Lyrics + Comments
+                walkmanRightCollectorPane
+                    .frame(width: 400)
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .background(
+            Button("") {
+                showCollectorPane = true
+                rightTab = .rack
+                isRackSearchFocused = true
+            }
+            .keyboardShortcut("f", modifiers: [.command])
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
+        .onChange(of: store.searchFocusToken) { _, _ in
+            if NSApp.keyWindow?.title != "TapeAmp 曲库" {
+                showCollectorPane = true
+                rightTab = .rack
+                isRackSearchFocused = true
+            }
+        }
+        .onChange(of: store.primaryCommentsPlugin?.id) { _, newID in
+            if newID == nil && rightTab == .comments {
+                rightTab = .rack
+            }
         }
         .task(id: store.currentTrack?.album) {
             guard let cur = store.currentTrack else {
@@ -1434,16 +1561,40 @@ public struct WalkmanFullWindowView: View {
                         .foregroundColor(topTextColor.opacity(0.75))
                         .cornerRadius(4)
                     Spacer()
-                    Button("换带演示") {
-                        store.walkmanSwapTrigger = UUID()
+                    HStack(spacing: 6) {
+                        Button(action: {
+                            if let track = store.currentTrack {
+                                store.toggleFavorite(for: track)
+                            }
+                        }) {
+                            let isFav = store.currentTrack?.isFavorite ?? false
+                            Image(systemName: isFav ? "heart.fill" : "heart")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(isFav ? Color(hex: "#f43f5e") : topTextColor.opacity(0.72))
+                                .frame(width: 24, height: 22)
+                                .background(Color.black.opacity(cw.isDay ? 0.08 : 0.34))
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.currentTrack == nil)
+                        .help(store.currentTrack?.isFavorite == true ? "取消红心收藏" : "红心收藏当前歌曲")
+
+                        Button(action: { store.showAudioSettingsSheet = true }) {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(store.isEQEnabled ? "EQ·\(store.activeEQShortLabel)" : "EQ/DAC")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(store.isEQEnabled ? Color(hex: "#2563eb").opacity(0.24) : Color.black.opacity(cw.isDay ? 0.09 : 0.34))
+                            .foregroundColor(store.isEQEnabled ? (cw.isDay ? Color(hex: "#1d4ed8") : Color(hex: "#93c5fd")) : topTextColor.opacity(0.88))
+                            .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开均衡器 (EQ)、声道平衡与 DAC 设置 (⌘,)")
                     }
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.black.opacity(cw.isDay ? 0.09 : 0.34))
-                    .foregroundColor(topTextColor.opacity(0.88))
-                    .cornerRadius(5)
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 26)
                 .padding(.top, 9)
@@ -1575,41 +1726,32 @@ public struct WalkmanFullWindowView: View {
         let skinPal = SkinPalette.resolve(skin: isDay ? .liquidLight : .liquidDark, ambientPrimary: store.ambientPrimaryColor, ambientAccent: accentColor)
 
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 walkmanTabBtn("磁带架", active: rightTab == .rack, textMuted: textMuted) { rightTab = .rack }
+                walkmanTabBtn("队列", active: rightTab == .queue, textMuted: textMuted) { rightTab = .queue }
                 walkmanTabBtn("歌词", active: rightTab == .lyrics, textMuted: textMuted) { rightTab = .lyrics }
-                walkmanTabBtn("热评", active: rightTab == .comments, textMuted: textMuted) {
-                    rightTab = .comments
-                    store.loadCommentsForCurrentTrack()
+                if let pid = commentsPluginID {
+                    walkmanTabBtn("热评", active: rightTab == .comments, textMuted: textMuted) {
+                        rightTab = .comments
+                        store.loadCommentsForCurrentTrack(pluginId: pid)
+                    }
                 }
                 Spacer()
                 Text("A面 · \(store.currentTrack?.album ?? "待机")")
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(textMuted)
                     .lineLimit(1)
-
-                Button(action: { store.showSkinPopover.toggle() }) {
-                    Image(systemName: "paintpalette")
-                        .font(.system(size: 13))
-                        .foregroundColor(store.showSkinPopover ? accentColor : textMuted)
-                        .frame(width: 26, height: 26)
-                        .background(store.showSkinPopover ? accentColor.opacity(0.18) : Color.clear)
-                        .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
-                .help("切换皮肤外观 (⌘⇧T)")
-                .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
-                    SkinSwitcherPopoverView(store: store, palette: skinPal)
-                }
             }
-            .padding(.horizontal, 16)
-            .frame(height: 52)
+            .padding(.horizontal, 14)
+            .frame(height: 50)
             .overlay(Rectangle().fill(isDay ? Color.black.opacity(0.07) : Color.white.opacity(0.08)).frame(height: 1), alignment: .bottom)
 
-            if rightTab == .lyrics {
+            if rightTab == .queue {
+                PlayQueueDrawerView(store: store, palette: skinPal)
+            } else if rightTab == .lyrics {
                 SyncedLyricsView(store: store, palette: skinPal, immersive: false)
-            } else if rightTab == .comments {
-                NetEaseCommentsPanelView(store: store, pluginId: "netease-comments", palette: skinPal)
+            } else if rightTab == .comments, let pid = commentsPluginID {
+                NetEaseCommentsPanelView(store: store, pluginId: pid, palette: skinPal)
             } else {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
@@ -1653,6 +1795,7 @@ public struct WalkmanFullWindowView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 11.5))
                                 .foregroundColor(textPrimary)
+                                .focused($isRackSearchFocused)
                             if !store.cassetteRackSearchQuery.isEmpty {
                                 Button(action: { store.cassetteRackSearchQuery = "" }) {
                                     Image(systemName: "xmark.circle.fill")
@@ -1660,6 +1803,10 @@ public struct WalkmanFullWindowView: View {
                                         .foregroundColor(textMuted)
                                 }
                                 .buttonStyle(.plain)
+                            } else {
+                                Text("⌘F")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(textMuted.opacity(0.6))
                             }
                         }
                         .padding(.horizontal, 10)
@@ -2006,18 +2153,32 @@ public struct PalmWalkmanMiniView: View {
 
     public var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("TAPEAMP · MINI WALKMAN")
                     .font(.system(size: 9, weight: .black, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.7))
-                Spacer()
+                    .foregroundColor(.white.opacity(0.72))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 Text(store.currentTrack?.specBadge ?? "LOSSLESS")
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                     .foregroundColor(accent)
+                    .lineLimit(1)
+                Button(action: { store.onToggleLibraryWindow?() }) {
+                    Image(systemName: store.isLibraryWindowVisible ? "books.vertical.fill" : "books.vertical")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(store.isLibraryWindowVisible ? accent : .white.opacity(0.75))
+                        .frame(width: 20, height: 20)
+                        .background(Color.white.opacity(0.12))
+                        .cornerRadius(5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("打开 / 隐藏独立曲库管理 (⌘L)")
+
                 Button(action: { store.onToggleMiniPlayer?() }) {
                     Image(systemName: "pip.exit")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.75))
+                        .foregroundColor(.white.opacity(0.78))
                         .frame(width: 20, height: 20)
                         .background(Color.white.opacity(0.12))
                         .cornerRadius(5)
@@ -2047,7 +2208,9 @@ public struct PalmWalkmanMiniView: View {
                         .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.68))
                         .lineLimit(1)
-                    PalmWalkmanProgressBar(clock: store.clock, accent: accent)
+                    PalmWalkmanProgressBar(clock: store.clock, accent: accent) { target in
+                        store.seek(to: target)
+                    }
                 }
             }
             .padding(9)
@@ -2064,19 +2227,39 @@ public struct PalmWalkmanMiniView: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.45), lineWidth: 1))
             .cornerRadius(10)
 
-            HStack(spacing: 18) {
+            HStack(spacing: 12) {
+                if let track = store.currentTrack {
+                    Button(action: { store.toggleFavorite(for: track) }) {
+                        Image(systemName: track.isFavorite ? "heart.fill" : "heart")
+                            .font(.system(size: 12))
+                            .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : .white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                    .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
+                }
+
                 Button(action: { store.playPreviousTrack() }) {
-                    Image(systemName: "backward.fill").font(.system(size: 13)).foregroundColor(.white)
+                    Image(systemName: "backward.fill").font(.system(size: 12.5)).foregroundColor(.white)
                 }.buttonStyle(.plain)
+
                 Button(action: { store.togglePlayPause() }) {
                     Image(systemName: store.playbackState == .playing ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 28)).foregroundColor(Color(hex: "#fb923c"))
+                        .font(.system(size: 27)).foregroundColor(Color(hex: "#fb923c"))
                 }.buttonStyle(.plain)
+
                 Button(action: { store.playNextTrack() }) {
-                    Image(systemName: "forward.fill").font(.system(size: 13)).foregroundColor(.white)
+                    Image(systemName: "forward.fill").font(.system(size: 12.5)).foregroundColor(.white)
                 }.buttonStyle(.plain)
-                Spacer()
-                HStack(spacing: 5) {
+
+                Spacer(minLength: 4)
+
+                DesktopLyricsBadgeButton(
+                    store: store,
+                    accent: Color(hex: "#fb923c"),
+                    secondaryText: .white.opacity(0.72)
+                )
+
+                HStack(spacing: 4) {
                     Button(action: { store.stepVolume(-0.08) }) {
                         Image(systemName: "minus").font(.system(size: 9, weight: .bold)).foregroundColor(.white)
                             .frame(width: 20, height: 20).background(Color.white.opacity(0.14)).cornerRadius(5)
@@ -2089,7 +2272,7 @@ public struct PalmWalkmanMiniView: View {
             }
             .padding(.horizontal, 4)
         }
-        .padding(14)
+        .padding(13)
         .background(
             LinearGradient(
                 colors: [Color(hex: "#1c2536"), Color(hex: "#0f1520")],
@@ -2198,9 +2381,15 @@ private struct WalkmanLiveBayAndLCDSection: View {
                     .frame(width: 1, height: 14)
 
                 HStack(spacing: 7) {
-                    Image(systemName: store.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(cw == .daySilver ? Color(hex: "#334155") : Color.white.opacity(0.85))
+                    Button(action: { store.toggleMute() }) {
+                        Image(systemName: store.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(cw == .daySilver ? Color(hex: "#334155") : Color.white.opacity(0.85))
+                            .frame(width: 16, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.volume <= 0.001 ? "恢复音量" : "点击静音")
                     WalkmanHardwareFader(
                         value: Binding(get: { Double(store.volume) }, set: { store.setVolume(Float($0)) }),
                         fillColor: Color(hex: "#f97316")
@@ -2234,10 +2423,30 @@ private struct WalkmanLiveBayAndLCDSection: View {
 private struct PalmWalkmanProgressBar: View {
     @ObservedObject var clock: PlaybackClockStore
     let accent: Color
+    let onSeek: (Double) -> Void
 
     var body: some View {
-        ProgressView(value: clock.duration > 0 ? clock.currentTime / clock.duration : 0)
-            .tint(accent)
-            .controlSize(.mini)
+        GeometryReader { geo in
+            let frac = clock.duration > 0 ? max(0, min(1, clock.currentTime / clock.duration)) : 0
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.20))
+                    .frame(height: 4)
+                Capsule()
+                    .fill(accent)
+                    .frame(width: geo.size.width * frac, height: 4)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        guard clock.duration > 0 else { return }
+                        let ratio = max(0, min(1, val.location.x / max(1, geo.size.width)))
+                        onSeek(ratio * clock.duration)
+                    }
+            )
+        }
+        .frame(height: 12)
     }
 }

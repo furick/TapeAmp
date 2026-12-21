@@ -73,8 +73,20 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var currentStreamFormat: AudioStreamFormat?
     @Published public var signalPath: SignalPathSnapshot = .idle
     @Published public var volume: Float = 0.85
-    @Published public var repeatMode: RepeatMode = .all
-    @Published public var isShuffled: Bool = false
+    @Published public var repeatMode: RepeatMode = .all {
+        didSet {
+            if currentTrack != nil && !playQueue.isEmpty {
+                prepareNextGaplessTrack()
+            }
+        }
+    }
+    @Published public var isShuffled: Bool = false {
+        didSet {
+            if currentTrack != nil && !playQueue.isEmpty {
+                prepareNextGaplessTrack()
+            }
+        }
+    }
     @Published public var playQueue: [TrackRecord] = []
     @Published public var queueIndex: Int = -1
     @Published public var statusBanner: String?
@@ -82,7 +94,27 @@ public final class TapeAmpStore: ObservableObject {
     // Audio Device & DSP Published State
     @Published public var outputDevices: [AudioOutputDevice] = []
     @Published public var selectedDeviceUID: String?
-    @Published public var dspConfig: DSPConfiguration = DSPConfiguration()
+    @Published public var dspConfig: DSPConfiguration = DSPConfiguration() {
+        didSet {
+            let clamped = DSPConfiguration.clampBalance(dspConfig.channelBalance)
+            if channelBalance != clamped {
+                channelBalance = clamped
+            }
+        }
+    }
+    @Published public var channelBalance: Float = 0.0 {
+        didSet {
+            let clamped = DSPConfiguration.clampBalance(channelBalance)
+            if channelBalance != clamped {
+                channelBalance = clamped
+                return
+            }
+            if dspConfig.channelBalance != clamped {
+                dspConfig.channelBalance = clamped
+                audioEngine.updateDSPConfig(dspConfig)
+            }
+        }
+    }
     @Published public var fullMemoryPreload: Bool = false
     @Published public var streamCacheLimitGB: Double = 2.0
 
@@ -138,10 +170,33 @@ public final class TapeAmpStore: ObservableObject {
             UserDefaults.standard.set(walkmanColorway.rawValue, forKey: "com.tapeamp.walkmanColorway")
         }
     }
+    @Published public var cdPlayerStyle: CDPlayerStyle = .discman {
+        didSet {
+            UserDefaults.standard.set(cdPlayerStyle.rawValue, forKey: "com.tapeamp.cdPlayerStyle")
+        }
+    }
+    @Published public var libraryAppearance: LibraryAppearanceMode = .system {
+        didSet {
+            UserDefaults.standard.set(libraryAppearance.rawValue, forKey: "com.tapeamp.libraryAppearance")
+        }
+    }
     @Published public var cassetteRackViewMode: CassetteRackViewMode = .cases
     @Published public var cassetteRackSearchQuery: String = ""
     @Published public var isWalkmanDoorOpen: Bool = false
-    @Published public var walkmanSwapTrigger: UUID = UUID()
+    @Published public var walkmanSwapTrigger: UUID = UUID() {
+        didSet {
+            if hardwareSwapTrigger != walkmanSwapTrigger {
+                hardwareSwapTrigger = walkmanSwapTrigger
+            }
+        }
+    }
+    @Published public var hardwareSwapTrigger: UUID = UUID() {
+        didSet {
+            if walkmanSwapTrigger != hardwareSwapTrigger {
+                walkmanSwapTrigger = hardwareSwapTrigger
+            }
+        }
+    }
     @Published public var walkmanReelZipToken: Int = 0
     @Published public var walkmanReelZipDirection: Int = 1 // +1 FF, -1 REW
 
@@ -177,9 +232,23 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var commentError: String?
 
     // Lifecycle, Energy Guard & Modals
-    @Published public var isMainWindowVisible: Bool = true {
-        didSet { updateMeterActivation() }
+    @Published public var isPlayerWindowVisible: Bool = true {
+        didSet {
+            if isMainWindowVisible != isPlayerWindowVisible {
+                isMainWindowVisible = isPlayerWindowVisible
+            }
+            updateMeterActivation()
+        }
     }
+    @Published public var isMainWindowVisible: Bool = true {
+        didSet {
+            if isPlayerWindowVisible != isMainWindowVisible {
+                isPlayerWindowVisible = isMainWindowVisible
+            }
+            updateMeterActivation()
+        }
+    }
+    @Published public var isLibraryWindowVisible: Bool = false
     @Published public var isWindowOccluded: Bool = false {
         didSet { updateMeterActivation() }
     }
@@ -201,6 +270,9 @@ public final class TapeAmpStore: ObservableObject {
     public var onToggleDesktopLyricsLock: ((Bool) -> Void)?
     public var onUpdateMenuBarLyric: ((String?) -> Void)?
     public var onToggleMiniPlayer: (() -> Void)?
+    public var onOpenLibraryWindow: (() -> Void)?
+    public var onToggleLibraryWindow: (() -> Void)?
+    public var onFocusPlayerWindow: (() -> Void)?
     public var onSkinChanged: ((SkinKind) -> Void)?
     public var onAppIconStyleChanged: ((AppIconStyle) -> Void)?
 
@@ -210,7 +282,10 @@ public final class TapeAmpStore: ObservableObject {
     private var cachedNowPlayingArtworkData: Data?
     private var lastLocalVolumeWrite: CFAbsoluteTime = 0
     private var lastLocalVolumeValue: Float = -1
+    private var preMuteVolume: Float = 0.85
     private var consecutiveUnreachableSkips: Int = 0
+    private var plannedNextTrackID: String?
+    private var gaplessHandoff = GaplessQueueHandoff()
     private var libraryRefreshGeneration: UInt64 = 0
     private var libraryDataVersion: UInt64 = 0
     private var trackReloadGeneration: UInt64 = 0
@@ -219,8 +294,7 @@ public final class TapeAmpStore: ObservableObject {
     /// True ONLY when UI animation loops (Walkman 3D CADisplayLink / VU / Spectrum) are allowed to tick.
     /// Strictly enforces Energy Hard Rule #1: 0 Hz when occluded, minimized, hidden, or paused!
     public var shouldAnimateVisuals: Bool {
-        let anyVisible = (isMainWindowVisible && !isWindowOccluded) || isMiniPlayerVisible
-        return anyVisible && playbackState == .playing
+        ((isPlayerWindowVisible && !isWindowOccluded) || isMiniPlayerVisible) && playbackState == .playing
     }
 
     public init(dbPath: String? = nil, artworkCache: ArtworkCache = .shared) throws {
@@ -252,6 +326,14 @@ public final class TapeAmpStore: ObservableObject {
            let wm = WalkmanColorway(rawValue: rawWM) {
             self.walkmanColorway = wm
         }
+        if let rawCD = UserDefaults.standard.string(forKey: "com.tapeamp.cdPlayerStyle"),
+           let cd = CDPlayerStyle(rawValue: rawCD) {
+            self.cdPlayerStyle = cd
+        }
+        if let rawLibApp = UserDefaults.standard.string(forKey: "com.tapeamp.libraryAppearance"),
+           let libApp = LibraryAppearanceMode(rawValue: rawLibApp) {
+            self.libraryAppearance = libApp
+        }
         if let rawIcon = UserDefaults.standard.string(forKey: "com.tapeamp.appIconStyle"),
            let icon = AppIconStyle(rawValue: rawIcon) {
             self.appIconStyle = icon
@@ -270,6 +352,9 @@ public final class TapeAmpStore: ObservableObject {
         wireCallbacks()
         refreshDevices()
         self.volume = audioEngine.syncVolumeFromHardware()
+        if self.volume > 0.01 {
+            self.preMuteVolume = self.volume
+        }
         refreshPlugins()
         refreshRemoteSources()
         self.watchedFolders = database.listWatchedFolders()
@@ -351,12 +436,12 @@ public final class TapeAmpStore: ObservableObject {
             }
         }
 
-        audioEngine.onTrackFinished = { [weak self] finishedId, gaplessContinued in
+        audioEngine.onTrackFinished = { [weak self] finishedId, gaplessContinued, nextTrackId in
             Task { @MainActor in
                 guard let self else { return }
                 self.database.recordPlay(trackId: finishedId)
                 if gaplessContinued {
-                    self.advanceQueueIndexAfterGapless()
+                    self.advanceQueueIndexAfterGapless(playingTrackId: nextTrackId)
                 } else {
                     self.playNextTrack(autoAdvance: true)
                 }
@@ -408,11 +493,40 @@ public final class TapeAmpStore: ObservableObject {
 
     // MARK: - Memory & Energy Lifecycle Guard (20–35 MB Background Target + 0 Hz Occlusion Stop!)
 
+    /// Graded Level 1 Release: called when ONLY the standalone Library window closes while the Player window remains open.
+    /// Releases heavy library arrays and thumbnail cache WITHOUT stopping player meters or clearing `currentArtworkImage`.
+    public func releaseLibraryViewMemory() {
+        isLibraryWindowVisible = false
+        libraryRefreshGeneration &+= 1
+        trackReloadGeneration &+= 1
+        artworkCache.purgeMemory()
+        tracks = []
+        allFilteredTracks = []
+        albums = []
+        artists = []
+        playHistory = []
+        folderTrees = []
+        lastLoadedTracksKey = ""
+        selectedTrackIDs.removeAll()
+        lastSelectedTrackID = nil
+    }
+
+    /// Hydrates the standalone Library window when opened or focused.
+    public func prepareLibraryWindowForDisplay() {
+        isLibraryWindowVisible = true
+        refreshLibraryState()
+        reloadTracksForCurrentDestination()
+    }
+
     public func enterBackgroundLowMemoryMode() {
-        isMainWindowVisible = false
+        isPlayerWindowVisible = false
+        isLibraryWindowVisible = false
+        libraryRefreshGeneration &+= 1
+        trackReloadGeneration &+= 1
         stopMeterTimer()
         audioEngine.meterEngine.isEnabled = false
         artworkCache.purgeMemory()
+        SkinPlateAssetLoader.shared.clearCache()
         streamCache.purgeMemoryCache()
         pluginHost.unloadIdleContexts(olderThan: 0)
         currentArtworkImage = nil
@@ -424,11 +538,13 @@ public final class TapeAmpStore: ObservableObject {
         artists = []
         playHistory = []
         folderTrees = []
+        selectedTrackIDs.removeAll()
+        lastSelectedTrackID = nil
         commentFeed = .empty
     }
 
     public func exitBackgroundLowMemoryMode() {
-        isMainWindowVisible = true
+        isPlayerWindowVisible = true
         isWindowOccluded = false
         refreshLibraryState()
         if let cur = currentTrack {
@@ -780,7 +896,16 @@ public final class TapeAmpStore: ObservableObject {
 
     // MARK: - Playback Queue & Walkman Tape Coordination
 
+    private func isHardwareSwapSkin(_ skin: SkinKind) -> Bool {
+        skin == .cassetteDeck
+            || skin == .cdPlayer
+            || skin == .gbcAtomicPurple
+            || skin == .gbPocketGreen
+            || skin == .gbDMG01
+    }
+
     public func playTrack(_ track: TrackRecord, inQueue queue: [TrackRecord]? = nil, triggerTapeSwap: Bool = false) {
+        let previousAlbum = currentTrack?.album
         if let q = queue, !q.isEmpty {
             playQueue = q
             queueIndex = q.firstIndex(where: { $0.id == track.id }) ?? 0
@@ -791,17 +916,20 @@ public final class TapeAmpStore: ObservableObject {
             queueIndex = 0
         }
 
-        if triggerTapeSwap {
-            walkmanSwapTrigger = UUID()
+        let albumChanged = (previousAlbum != nil && previousAlbum != track.album)
+        if triggerTapeSwap || (albumChanged && isHardwareSwapSkin(activeSkin)) {
+            let swapToken = UUID()
+            hardwareSwapTrigger = swapToken
         }
         startPlayingCurrentTrack(track)
     }
 
-    /// Plays an entire album (used by Walkman Rack & Album Wall); triggers 3D hinged-door tape swap when in Walkman mode!
+    /// Plays an entire album (used by Walkman / CD / Game Boy Rack & Album Wall); triggers hardware swap when active!
     public func playAlbum(_ album: AlbumSummary, triggerTapeSwap: Bool = true) {
         let albumTracks = database.fetchTracks(album: album.album, albumArtist: album.albumArtist)
         guard let first = albumTracks.first else { return }
-        playTrack(first, inQueue: albumTracks, triggerTapeSwap: triggerTapeSwap && activeSkin == .cassetteDeck)
+        let isSwapSkin = isHardwareSwapSkin(activeSkin)
+        playTrack(first, inQueue: albumTracks, triggerTapeSwap: triggerTapeSwap && isSwapSkin)
     }
 
     public func playRemoteEntry(_ entry: RemoteEntry, source: RemoteSourceConfig, siblings: [RemoteEntry]) {
@@ -907,48 +1035,72 @@ public final class TapeAmpStore: ObservableObject {
         }
     }
 
+    private var gaplessRepeatPolicy: GaplessQueueHandoff.RepeatPolicy {
+        switch repeatMode {
+        case .off: return .off
+        case .all: return .all
+        case .one: return .one
+        }
+    }
+
     private func prepareNextGaplessTrack() {
-        guard let next = computeNextTrack() else {
+        let nextID = gaplessHandoff.planNextTrackID(
+            queueIDs: playQueue.map(\.id),
+            currentIndex: queueIndex,
+            currentTrackID: currentTrack?.id,
+            repeatPolicy: gaplessRepeatPolicy,
+            isShuffled: isShuffled
+        )
+        plannedNextTrackID = nextID
+        let nextTrack: TrackRecord?
+        if let nextID {
+            nextTrack = playQueue.first(where: { $0.id == nextID }) ?? (currentTrack?.id == nextID ? currentTrack : nil)
+        } else {
+            nextTrack = nil
+        }
+        guard let next = nextTrack else {
+            plannedNextTrackID = nil
+            gaplessHandoff.plannedNextTrackID = nil
             audioEngine.setNextGaplessTrack(nil)
             return
         }
+        plannedNextTrackID = next.id
         audioEngine.setNextGaplessTrack(makePlayableDescriptor(for: next))
     }
 
-    private func computeNextTrack() -> TrackRecord? {
-        guard !playQueue.isEmpty else { return nil }
-        if repeatMode == .one, let cur = currentTrack { return cur }
-        if isShuffled {
-            return playQueue.randomElement()
+    private func advanceQueueIndexAfterGapless(playingTrackId: String? = nil) {
+        guard !playQueue.isEmpty else {
+            plannedNextTrackID = nil
+            gaplessHandoff.plannedNextTrackID = nil
+            return
         }
-        let nextIdx = queueIndex + 1
-        if nextIdx < playQueue.count {
-            return playQueue[nextIdx]
-        } else if repeatMode == .all {
-            return playQueue.first
-        }
-        return nil
-    }
+        let targetID = playingTrackId ?? plannedNextTrackID
+        gaplessHandoff.plannedNextTrackID = plannedNextTrackID
+        let resolvedIndex = gaplessHandoff.resolveAdvancedIndex(
+            queueIDs: playQueue.map(\.id),
+            currentIndex: queueIndex,
+            repeatPolicy: gaplessRepeatPolicy,
+            playingTrackId: targetID
+        )
+        plannedNextTrackID = nil
+        guard let nextIdx = resolvedIndex, nextIdx >= 0, nextIdx < playQueue.count else { return }
 
-    private func advanceQueueIndexAfterGapless() {
-        guard !playQueue.isEmpty else { return }
-        if repeatMode != .one {
-            if isShuffled {
-                queueIndex = Int.random(in: 0..<playQueue.count)
-            } else {
-                queueIndex = (queueIndex + 1) % playQueue.count
-            }
-        }
+        queueIndex = nextIdx
         let nowTrack = playQueue[queueIndex]
         currentTrack = nowTrack
         clock.currentTime = 0
         clock.duration = nowTrack.duration
+        lyricOffsetSeconds = 0
+        clock.activeLyricIndex = nil
         cachedNowPlayingArtworkData = nil
         loadLyrics(for: nowTrack)
         loadArtworkForCurrentTrack(nowTrack)
         prepareNextGaplessTrack()
         recordPlaybackIntoHistory(nowTrack)
         syncNowPlaying()
+        if case .comments(let pid) = activeRightPanel {
+            loadCommentsForCurrentTrack(pluginId: pid)
+        }
     }
 
     public func togglePlayPause() {
@@ -972,7 +1124,15 @@ public final class TapeAmpStore: ObservableObject {
             return
         }
         if isShuffled {
-            queueIndex = Int.random(in: 0..<playQueue.count)
+            if playQueue.count > 1 {
+                var candidate = Int.random(in: 0..<playQueue.count)
+                if candidate == queueIndex {
+                    candidate = (candidate + 1) % playQueue.count
+                }
+                queueIndex = candidate
+            } else {
+                queueIndex = 0
+            }
         } else {
             let nextIdx = queueIndex + 1
             if nextIdx < playQueue.count {
@@ -980,6 +1140,8 @@ public final class TapeAmpStore: ObservableObject {
             } else if repeatMode == .all || !autoAdvance {
                 queueIndex = 0
             } else {
+                plannedNextTrackID = nil
+                gaplessHandoff.plannedNextTrackID = nil
                 audioEngine.stop()
                 return
             }
@@ -1033,10 +1195,31 @@ public final class TapeAmpStore: ObservableObject {
         setVolume(volume + delta)
     }
 
+    public func cycleRepeatMode() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
+    }
+
+    public func toggleMute() {
+        if volume > 0.001 {
+            preMuteVolume = volume
+            setVolume(0.0)
+        } else {
+            let restored = preMuteVolume > 0.01 ? preMuteVolume : 0.65
+            setVolume(restored)
+        }
+    }
+
     public func toggleFavorite(for track: TrackRecord) {
         let newFav = database.toggleFavorite(trackId: track.id)
         if currentTrack?.id == track.id {
             currentTrack?.isFavorite = newFav
+        }
+        for i in playQueue.indices where playQueue[i].id == track.id {
+            playQueue[i].isFavorite = newFav
         }
         if let idx = tracks.firstIndex(where: { $0.id == track.id }) {
             tracks[idx].isFavorite = newFav
@@ -1117,6 +1300,24 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     public func applyDSPConfig() {
+        let clamped = DSPConfiguration.clampBalance(dspConfig.channelBalance)
+        if dspConfig.channelBalance != clamped {
+            dspConfig.channelBalance = clamped
+        }
+        if channelBalance != clamped {
+            channelBalance = clamped
+        }
+        audioEngine.updateDSPConfig(dspConfig)
+    }
+
+    public func setChannelBalance(_ value: Float) {
+        let clamped = DSPConfiguration.clampBalance(value)
+        if channelBalance != clamped {
+            channelBalance = clamped
+        }
+        if dspConfig.channelBalance != clamped {
+            dspConfig.channelBalance = clamped
+        }
         audioEngine.updateDSPConfig(dspConfig)
     }
 

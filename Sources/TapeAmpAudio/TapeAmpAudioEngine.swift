@@ -3,6 +3,84 @@ import CoreAudio
 import CAudioBridge
 import TapeAmpSources
 
+/// Deterministic gapless queue handoff coordinator shared between `TapeAmpStore` and automated tests.
+/// Eliminates Shuffle + Gapless desync by locking `plannedNextTrackID` at pre-queue time and
+/// resolving the exact index from the audio engine's actually-started `playingTrackId`.
+public struct GaplessQueueHandoff: Sendable, Equatable {
+    public enum RepeatPolicy: Sendable, Equatable {
+        case off
+        case all
+        case one
+    }
+
+    public var plannedNextTrackID: String?
+
+    public init(plannedNextTrackID: String? = nil) {
+        self.plannedNextTrackID = plannedNextTrackID
+    }
+
+    /// Computes and locks the next track ID to pre-queue into `TapeAmpAudioEngine`.
+    public mutating func planNextTrackID(
+        queueIDs: [String],
+        currentIndex: Int,
+        currentTrackID: String?,
+        repeatPolicy: RepeatPolicy,
+        isShuffled: Bool
+    ) -> String? {
+        guard !queueIDs.isEmpty else {
+            plannedNextTrackID = nil
+            return nil
+        }
+        if repeatPolicy == .one, let cur = currentTrackID {
+            plannedNextTrackID = cur
+            return cur
+        }
+        if isShuffled {
+            let candidate: String?
+            if queueIDs.count > 1, let cur = currentTrackID {
+                let pool = queueIDs.filter { $0 != cur }
+                candidate = pool.randomElement() ?? queueIDs.randomElement()
+            } else {
+                candidate = queueIDs.randomElement()
+            }
+            plannedNextTrackID = candidate
+            return candidate
+        }
+        let nextIdx = currentIndex + 1
+        if nextIdx < queueIDs.count {
+            let id = queueIDs[nextIdx]
+            plannedNextTrackID = id
+            return id
+        } else if repeatPolicy == .all {
+            let id = queueIDs[0]
+            plannedNextTrackID = id
+            return id
+        }
+        plannedNextTrackID = nil
+        return nil
+    }
+
+    /// Resolves the exact queue index after the audio engine gaplessly transitioned to `playingTrackId`.
+    /// Never rolls a second random index!
+    public mutating func resolveAdvancedIndex(
+        queueIDs: [String],
+        currentIndex: Int,
+        repeatPolicy: RepeatPolicy,
+        playingTrackId: String?
+    ) -> Int? {
+        defer { plannedNextTrackID = nil }
+        guard !queueIDs.isEmpty else { return nil }
+        if let exactID = playingTrackId ?? plannedNextTrackID,
+           let matchedIdx = queueIDs.firstIndex(of: exactID) {
+            return matchedIdx
+        }
+        if repeatPolicy == .one, currentIndex >= 0, currentIndex < queueIDs.count {
+            return currentIndex
+        }
+        return (max(0, currentIndex) + 1) % queueIDs.count
+    }
+}
+
 /// High-level audiophile audio engine coordinating:
 /// - Local & Remote (`RemoteAVIOBridge`) FFmpeg PCM decoding + Native DSD (DSF/DFF + DoP/FIR)
 /// - Default Bounded Streaming Pipeline (~6MB RAM) + Optional Opt-In Full-Track Memory Preload
@@ -43,7 +121,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
     // Callbacks
     public var onStatusUpdate: (@Sendable (StatusUpdate) -> Void)?
-    public var onTrackFinished: (@Sendable (String, Bool) -> Void)? // (trackId, gaplessContinued)
+    public var onTrackFinished: (@Sendable (String, Bool, String?) -> Void)? // (finishedTrackId, gaplessContinued, nextTrackId)
     public var onUnreachableRemoteTrack: (@Sendable (String, String) -> Void)? // (trackId, reason)
     public var onError: (@Sendable (String) -> Void)?
 
@@ -128,6 +206,12 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         stateLock.lock()
         nextGaplessTrack = track
         stateLock.unlock()
+    }
+
+    public var queuedGaplessTrackID: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return nextGaplessTrack?.id
     }
 
     public func resolveOutputDevice() -> AudioOutputDevice? {
@@ -399,7 +483,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
             }
 
-            let signalPath = buildSignalPath(
+            var signalPath = buildSignalPath(
                 track: activeTrack,
                 format: stream.format,
                 hal: activeHAL,
@@ -410,6 +494,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 isFullPreload: stream.preloadedPCM != nil,
                 softwareVol: softwareVol
             )
+            var lastSignalPathDSPConfig = dspPipeline.config
 
             stateLock.lock()
             _state = pausedFlag ? .paused : .playing
@@ -555,11 +640,35 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     replayGainLinear: liveRG
                 )
 
-                // CRITICAL: If toggling Pure Direct <-> EQ switched output format (.s16 <-> .f32),
+                // CRITICAL: If toggling Pure Direct <-> EQ or Channel Balance switched output format (.s16 <-> .f32),
                 // atomically flush & switch CoreAudio HAL inputFormat so ZERO byte-misalignment clipping can ever occur!
                 if processed.format != currentHALFormat {
                     halOutput.switchInputFormatSafely(processed.format)
                     currentHALFormat = processed.format
+                }
+
+                // Refresh live signalPath snapshot whenever DSP config (e.g. PEQ / Pure Direct / Channel Balance) changes mid-track
+                let liveDSPConfig = dspPipeline.config
+                if liveDSPConfig != lastSignalPathDSPConfig {
+                    lastSignalPathDSPConfig = liveDSPConfig
+                    let liveBitExact = dspPipeline.isBitExactPassThrough(
+                        sourceFormat: stream.format.sampleFormat,
+                        sourceRate: sourceRate,
+                        outputRate: Int(activeHAL.sampleRate),
+                        softwareVolume: liveSwVol,
+                        replayGainLinear: liveRG
+                    )
+                    signalPath = buildSignalPath(
+                        track: activeTrack,
+                        format: stream.format,
+                        hal: halOutput.activeConfig ?? activeHAL,
+                        device: device,
+                        profile: profile,
+                        bitExactPath: liveBitExact,
+                        useDoP: stream.useDoP,
+                        isFullPreload: stream.preloadedPCM != nil,
+                        softwareVol: liveSwVol
+                    )
                 }
 
                 // Read-only tap for VU / FFT meters (zero mutation of output buffer!)
@@ -649,7 +758,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             stateLock.unlock()
 
             if let nextTrack {
-                onTrackFinished?(finishedTrackId, true)
+                onTrackFinished?(finishedTrackId, true, nextTrack.id)
                 activeTrack = nextTrack
                 continue
             } else {
@@ -664,7 +773,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     stateLock.unlock()
                     meterEngine.reset()
                     emitStatus(state: .stopped, currentTime: 0, duration: stream.format.durationSeconds, format: stream.format, signalPath: .idle, trackId: finishedTrackId, notice: nil)
-                    onTrackFinished?(finishedTrackId, false)
+                    onTrackFinished?(finishedTrackId, false, nil)
                 }
                 return
             }
@@ -928,8 +1037,14 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             ))
         } else {
             var dspParts: [String] = []
-            if !dspPipeline.config.isPureDirectBypass && dspPipeline.config.peqEnabled { dspParts.append("10段 PEQ") }
-            if !dspPipeline.config.isPureDirectBypass && dspPipeline.config.replayGainMode != .off { dspParts.append("ReplayGain") }
+            let cfg = dspPipeline.config
+            if !cfg.isPureDirectBypass && cfg.peqEnabled { dspParts.append("10段 PEQ") }
+            if !cfg.isPureDirectBypass && cfg.replayGainMode != .off { dspParts.append("ReplayGain") }
+            if abs(cfg.channelBalance) >= 0.0001 {
+                let pct = Int((abs(cfg.channelBalance) * 100.0).rounded())
+                let side = cfg.channelBalance < 0 ? "L" : "R"
+                dspParts.append("声道平衡 \(side)\(pct)%")
+            }
             if !rateMatched { dspParts.append("libsoxr VHQ -> \(Int(hal.sampleRate))Hz") }
             if abs(softwareVol - 1.0) > 0.001 { dspParts.append("软件音量 \(Int(softwareVol * 100))%") }
             steps.append(SignalPathStep(
