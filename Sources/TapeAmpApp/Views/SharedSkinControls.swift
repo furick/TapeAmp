@@ -374,7 +374,7 @@ public struct LibraryWindowToggleButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isOpen ? "隐藏独立曲库管理窗口 (⌘L)" : "打开独立曲库管理窗口 (⌘L)")
+        .help(isOpen ? "折叠收起专属曲库面板 (⌘L)" : "展开当前皮肤专属曲库面板 (⌘L)")
     }
 }
 
@@ -383,11 +383,13 @@ public struct CompactEQPillButton: View {
     @ObservedObject var store: TapeAmpStore
     public let accent: Color
     public var isLight: Bool = false
+    public var iconOnly: Bool = false
 
-    public init(store: TapeAmpStore, accent: Color, isLight: Bool = false) {
+    public init(store: TapeAmpStore, accent: Color, isLight: Bool = false, iconOnly: Bool = false) {
         self.store = store
         self.accent = accent
         self.isLight = isLight
+        self.iconOnly = iconOnly
     }
 
     public var body: some View {
@@ -403,12 +405,14 @@ public struct CompactEQPillButton: View {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundColor(active ? accent : inactiveFG.opacity(0.8))
-                Text(eqOn ? "EQ · \(store.activeEQShortLabel)" : (hasBalance ? "EQ · 平衡" : "EQ"))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(active ? accent : inactiveFG)
-                    .lineLimit(1)
+                if !iconOnly {
+                    Text(eqOn ? "EQ · \(store.activeEQShortLabel)" : (hasBalance ? "EQ · 平衡" : "EQ"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(active ? accent : inactiveFG)
+                        .lineLimit(1)
+                }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, iconOnly ? 7 : 9)
             .padding(.vertical, 4.5)
             .background(active ? accent.opacity(0.16) : inactiveBG)
             .overlay(
@@ -624,6 +628,115 @@ public struct PlayerSideTabDrawer: View {
 // 4. Isolated High-Frequency Leaf Controls (Scrubber, Clock, Volume, [词], Skin Switcher)
 // ============================================================================
 
+/// AppKit mouse-tracking overlay that blocks `NSWindow.isMovableByWindowBackground`
+/// so dragging sliders/scrubbers inside borderless hardware windows never moves the window.
+public struct NonWindowDraggableHorizontalSliderOverlay: NSViewRepresentable {
+    public var inset: CGFloat = 0
+    public var toolTip: String? = nil
+    public var onHoverChanged: ((Bool) -> Void)? = nil
+    public var onChange: (Double) -> Void
+    public var onEnded: ((Double) -> Void)? = nil
+
+    public init(
+        inset: CGFloat = 0,
+        toolTip: String? = nil,
+        onHoverChanged: ((Bool) -> Void)? = nil,
+        onChange: @escaping (Double) -> Void,
+        onEnded: ((Double) -> Void)? = nil
+    ) {
+        self.inset = inset
+        self.toolTip = toolTip
+        self.onHoverChanged = onHoverChanged
+        self.onChange = onChange
+        self.onEnded = onEnded
+    }
+
+    public func makeNSView(context: Context) -> NonWindowDraggableSliderNSView {
+        let view = NonWindowDraggableSliderNSView()
+        applyProperties(to: view)
+        return view
+    }
+
+    public func updateNSView(_ nsView: NonWindowDraggableSliderNSView, context: Context) {
+        applyProperties(to: nsView)
+    }
+
+    private func applyProperties(to view: NonWindowDraggableSliderNSView) {
+        view.inset = inset
+        view.toolTip = toolTip
+        view.onHoverChanged = onHoverChanged
+        view.onChange = onChange
+        view.onEnded = onEnded
+    }
+}
+
+public final class NonWindowDraggableSliderNSView: NSView {
+    var inset: CGFloat = 0
+    var onHoverChanged: ((Bool) -> Void)?
+    var onChange: ((Double) -> Void)?
+    var onEnded: ((Double) -> Void)?
+
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isDragging = false
+
+    public override var mouseDownCanMoveWindow: Bool { false }
+    public override var isOpaque: Bool { false }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    private func normalizedRatio(for event: NSEvent) -> Double {
+        let pt = convert(event.locationInWindow, from: nil)
+        let effectiveW = max(1, bounds.width - inset * 2)
+        return max(0, min(1, Double((pt.x - inset) / effectiveW)))
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        if !isDragging {
+            onHoverChanged?(false)
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        onChange?(normalizedRatio(for: event))
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        onChange?(normalizedRatio(for: event))
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        let ratio = normalizedRatio(for: event)
+        onEnded?(ratio)
+        let pt = convert(event.locationInWindow, from: nil)
+        if !bounds.contains(pt) {
+            onHoverChanged?(false)
+        }
+    }
+}
+
 /// Draggable top-edge hairline progress scrubber (isolated clock observer — 0 Hz impact on siblings!).
 public struct DockScrubberBar: View {
     @ObservedObject var clock: PlaybackClockStore
@@ -667,15 +780,15 @@ public struct DockScrubberBar: View {
                     .frame(width: geo.size.width * frac, height: barH)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .contentShape(Rectangle())
-            .onHover { isHovered = $0 }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
+            .overlay(
+                NonWindowDraggableHorizontalSliderOverlay(
+                    inset: 0,
+                    onHoverChanged: { isHovered = $0 },
+                    onChange: { ratio in
                         guard clock.duration > 0 else { return }
-                        let ratio = max(0, min(1, val.location.x / max(1, geo.size.width)))
                         onSeek(ratio * clock.duration)
                     }
+                )
             )
         }
         .frame(height: height)
@@ -701,26 +814,29 @@ public struct DockTimeReadout: View {
     }
 }
 
-/// Exact 1:1 visual-proportion volume slider matching macOS's system HUD bar (fillWidth == volume * width).
+/// Exact 1:1 visual-proportion volume slider matching macOS Control Center (full-travel knob, zero end deadzones).
 public struct DockVolumeControlView: View {
     @Binding public var volume: Float
     public let accent: Color
     public let secondaryText: Color
     public var sliderWidth: CGFloat = 84
+    public var onToggleMute: (() -> Void)? = nil
 
     @State private var isHovered = false
-    @State private var preMuteVolume: Float = 0.5
+    @State private var preMuteVolume: Float = 0.25
 
     public init(
         volume: Binding<Float>,
         accent: Color,
         secondaryText: Color,
-        sliderWidth: CGFloat = 84
+        sliderWidth: CGFloat = 84,
+        onToggleMute: (() -> Void)? = nil
     ) {
         self._volume = volume
         self.accent = accent
         self.secondaryText = secondaryText
         self.sliderWidth = sliderWidth
+        self.onToggleMute = onToggleMute
     }
 
     private var speakerIcon: String {
@@ -735,7 +851,9 @@ public struct DockVolumeControlView: View {
         let pct = Int((clamped * 100).rounded())
         HStack(spacing: 6) {
             Button(action: {
-                if volume > 0.005 {
+                if let onToggleMute {
+                    onToggleMute()
+                } else if volume > 0.005 {
                     preMuteVolume = volume
                     volume = 0
                 } else {
@@ -752,8 +870,10 @@ public struct DockVolumeControlView: View {
 
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
-                let fillW = w * clamped
                 let knobD: CGFloat = isHovered ? 11 : 9
+                let travel = max(1, w - knobD)
+                let knobX = clamped * travel
+                let fillW: CGFloat = clamped <= 0.001 ? 0 : (clamped >= 0.999 ? w : knobX + knobD * 0.5)
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(secondaryText.opacity(0.24))
@@ -765,21 +885,27 @@ public struct DockVolumeControlView: View {
                         .fill(Color.white)
                         .shadow(color: .black.opacity(0.32), radius: 2, y: 1)
                         .frame(width: knobD, height: knobD)
-                        .offset(x: max(0, min(w - knobD, fillW - knobD * 0.5)))
+                        .offset(x: knobX)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { val in
-                            let ratio = max(0, min(1, val.location.x / w))
+                .overlay(
+                    NonWindowDraggableHorizontalSliderOverlay(
+                        inset: knobD * 0.5,
+                        toolTip: "系统音量 \(pct)%",
+                        onHoverChanged: { isHovered = $0 },
+                        onChange: { ratio in
                             volume = Float(ratio)
                         }
+                    )
                 )
             }
             .frame(width: sliderWidth, height: 18)
-            .onHover { isHovered = $0 }
             .help("系统音量 \(pct)%")
+        }
+        .onChange(of: volume) { _, newVal in
+            if newVal > 0.01 {
+                preMuteVolume = newVal
+            }
         }
     }
 }
@@ -823,11 +949,12 @@ public struct DesktopLyricsBadgeButton: View {
     }
 }
 
-/// Shared In-Window Skin Switcher Popover (⌘⇧T) supporting all 11 skins + Dock Icon Picker + Mini/JSON shortcuts.
+/// Shared In-Window Skin Switcher Popover (⌘⇧T) supporting all 9 skins + Day/Night Appearance Control + Dock Icon Picker.
 public struct SkinSwitcherPopoverView: View {
     @ObservedObject var store: TapeAmpStore
     public let palette: SkinPalette
     public var onDismiss: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var systemColorScheme
 
     public init(store: TapeAmpStore, palette: SkinPalette, onDismiss: (() -> Void)? = nil) {
         self.store = store
@@ -838,7 +965,7 @@ public struct SkinSwitcherPopoverView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("切换播放端皮肤")
+                Text("切换皮肤外观")
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(.secondary)
                 Spacer()
@@ -849,49 +976,108 @@ public struct SkinSwitcherPopoverView: View {
             .padding(.horizontal, 8)
             .padding(.bottom, 2)
 
+            // Explicit Day/Night Appearance Mode Bar (active only for skins declaring `supportsAppearanceMode == true`)
+            HStack(spacing: 8) {
+                Text("深浅模式")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                if store.activeSkin.supportsAppearanceMode {
+                    Picker("", selection: Binding(
+                        get: { store.libraryAppearance },
+                        set: { store.setAppearanceMode($0, systemScheme: systemColorScheme) }
+                    )) {
+                        ForEach(LibraryAppearanceMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 176)
+                } else {
+                    Text("当前皮肤为固定材质")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary.opacity(0.72))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.05))
+                        .cornerRadius(6)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+
+            // Quick Model / Colorway Switcher inside Skin Popover for Multi-Variant Hardware Skins
+            if store.activeSkin == .cassetteDeck {
+                HStack(spacing: 4) {
+                    ForEach(WalkmanColorway.allCases) { cw in
+                        let active = store.walkmanColorway == cw
+                        Button(cw.badgeLabel) {
+                            store.walkmanColorway = cw
+                        }
+                        .font(.system(size: 10, weight: active ? .bold : .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity)
+                        .background(active ? Color(hex: "#2563eb") : Color.primary.opacity(0.06))
+                        .foregroundColor(active ? .white : .primary)
+                        .cornerRadius(6)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+            } else if store.activeSkin == .cdPlayer {
+                HStack(spacing: 4) {
+                    ForEach(CDPlayerStyle.allCases) { st in
+                        let active = store.cdPlayerStyle == st
+                        Button(st.shortLabel) {
+                            store.cdPlayerStyle = st
+                        }
+                        .font(.system(size: 9.5, weight: active ? .bold : .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity)
+                        .background(active ? palette.accent : Color.primary.opacity(0.06))
+                        .foregroundColor(active ? .white : .primary)
+                        .cornerRadius(6)
+                        .buttonStyle(.plain)
+                        .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+            }
+
             Divider().opacity(0.3)
 
             ScrollView(showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(SkinKind.allCases) { skin in
-                        let active = store.activeSkin == skin
-                        Button(action: {
-                            store.customTheme = nil
-                            store.activeSkin = skin
-                            onDismiss?()
-                        }) {
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(skin.swatchColor)
-                                    .frame(width: 9, height: 9)
-                                    .shadow(color: skin.swatchColor.opacity(0.6), radius: 3)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(skin.rawValue)
-                                        .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                                        .foregroundColor(active ? palette.accent : .primary)
-                                    Text(skin.subtitle)
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                if active {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(palette.accent)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5.5)
-                            .background(active ? palette.accent.opacity(0.14) : Color.clear)
-                            .cornerRadius(8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                    Text("现代一体皮肤")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary.opacity(0.85))
+                        .padding(.horizontal, 8)
+                        .padding(.top, 2)
+                        .padding(.bottom, 2)
+
+                    ForEach(SkinKind.allCases.filter(\.isModernDeck)) { skin in
+                        skinRow(skin)
+                    }
+
+                    Text("复古硬件皮肤 · 内嵌同风格曲库")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary.opacity(0.85))
+                        .padding(.horizontal, 8)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+
+                    ForEach(SkinKind.allCases.filter(\.usesIndependentPlayerWindow)) { skin in
+                        skinRow(skin)
                     }
                 }
             }
-            .frame(maxHeight: 330)
+            .frame(maxHeight: 340)
 
             Divider().opacity(0.3)
 
@@ -970,6 +1156,55 @@ public struct SkinSwitcherPopoverView: View {
             .padding(.top, 2)
         }
         .padding(12)
-        .frame(width: 274)
+        .frame(width: 282)
+    }
+
+    private func skinRow(_ skin: SkinKind) -> some View {
+        let active = store.activeSkin == skin
+        return Button(action: {
+            store.showSkinPopover = false
+            onDismiss?()
+            store.customTheme = nil
+            store.activeSkin = skin
+        }) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(skin.swatchColor)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: skin.swatchColor.opacity(0.6), radius: 3)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(skin.rawValue)
+                            .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                            .foregroundColor(active ? palette.accent : .primary)
+                        if skin.supportsAppearanceMode {
+                            Text("日/夜")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.08))
+                                .cornerRadius(4)
+                        }
+                    }
+                    Text(skin.subtitle)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(palette.accent)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
+            .background(active ? palette.accent.opacity(0.14) : Color.clear)
+            .cornerRadius(8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

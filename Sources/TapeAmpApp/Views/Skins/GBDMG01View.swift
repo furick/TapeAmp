@@ -91,20 +91,13 @@ private enum GBDMGPalette {
 }
 
 // ============================================================================
-// 1. Full-Window 1989 Game Boy DMG-01 Brick View (Desk Stage + Collector Rack)
+// 1. Borderless Bare-Hardware 1989 Game Boy DMG-01 View (318 × 552 Stage)
 // ============================================================================
 
 public struct GBDMG01View: View {
     @ObservedObject var store: TapeAmpStore
 
     public static let plateAssetName = "skin_gb_dmg01_shell"
-
-    private enum CollectorTab: Int, CaseIterable {
-        case cartridges = 0
-        case queue = 1
-        case lyrics = 2
-        case comments = 3
-    }
 
     @State private var layout = GBDMG01Layout()
     @State private var plateImage: NSImage?
@@ -123,96 +116,50 @@ public struct GBDMG01View: View {
     @State private var selectedCalibrationID: String? = "screenRect"
     @State private var cursorNormalized: CGPoint?
 
-    @State private var showCollectorPane: Bool = true
-    @State private var collectorTab: CollectorTab = .cartridges
-    @State private var rackSearchQuery: String = ""
     @State private var loadedAlbumTracks: [TrackRecord] = []
-    @FocusState private var isRackSearchFocused: Bool
 
     public init(store: TapeAmpStore) {
         self.store = store
     }
 
-    private var commentsPluginID: String? {
-        store.primaryCommentsPlugin?.id
-    }
-
-    private var filteredAlbums: [AlbumSummary] {
-        let q = rackSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.albums }
-        return store.albums.filter {
-            $0.album.lowercased().contains(q)
-                || $0.albumArtist.lowercased().contains(q)
-                || $0.genre.lowercased().contains(q)
-        }
-    }
-
     public var body: some View {
-        HStack(spacing: 0) {
-            // LEFT: 1989 DMG-01 Studio Desk Stage
-            VStack(spacing: 8) {
-                topDeskToolbar
-
-                Spacer(minLength: 4)
-
-                // Core 3-Layer Sandwich Hardware Plate (Scales cleanly to any window size!)
-                GBDMG01SandwichPlate(
-                    store: store,
-                    plateImage: plateImage,
-                    layout: $layout,
-                    screenMode: $screenMode,
-                    isVolumeOSDVisible: isVolumeOSDVisible,
-                    isBootSplashVisible: isBootSplashVisible,
-                    cartridgeOffsetRatio: cartridgeOffsetRatio,
-                    cartridgeOpacity: cartridgeOpacity,
-                    albumTracksFallback: loadedAlbumTracks,
-                    isCalibrationMode: isCalibrationMode,
-                    selectedCalibrationID: $selectedCalibrationID,
-                    cursorNormalized: $cursorNormalized,
-                    onAdjustVolume: { delta in adjustVolume(delta) },
-                    onPreviousTrack: { playPreviousInCurrentAlbum() },
-                    onNextTrack: { playNextInCurrentAlbum() },
-                    onToggleEQ: { store.showAudioSettingsSheet = true },
-                    onToggleDesktopLyrics: { store.showDesktopLyrics.toggle() }
-                )
-                .padding(.top, 24)
-                .padding(.horizontal, 26)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if isCalibrationMode {
-                    calibrationInspectorBar
-                        .padding(.horizontal, 18)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                Spacer(minLength: 4)
-
-                bottomDeskFooter
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.118, green: 0.123, blue: 0.138),
-                        Color(red: 0.078, green: 0.082, blue: 0.094)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .ignoresSafeArea()
+        ZStack(alignment: .bottom) {
+            // Pure Borderless 3-Layer Sandwich Hardware Plate (318 × 552 bare chassis)
+            GBDMG01SandwichPlate(
+                store: store,
+                plateImage: plateImage,
+                layout: $layout,
+                screenMode: $screenMode,
+                isVolumeOSDVisible: isVolumeOSDVisible,
+                isBootSplashVisible: isBootSplashVisible,
+                cartridgeOffsetRatio: cartridgeOffsetRatio,
+                cartridgeOpacity: cartridgeOpacity,
+                albumTracksFallback: loadedAlbumTracks,
+                isCalibrationMode: isCalibrationMode,
+                selectedCalibrationID: $selectedCalibrationID,
+                cursorNormalized: $cursorNormalized,
+                onAdjustVolume: { delta in adjustVolume(delta) },
+                onPreviousTrack: { playPreviousInCurrentAlbum() },
+                onNextTrack: { playNextInCurrentAlbum() },
+                onToggleEQ: { store.showAudioSettingsSheet = true },
+                onCyclePlaybackMode: { store.cycleCombinedPlaybackMode() }
             )
+            .padding(.top, 26)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contextMenu {
+                hardwareContextMenu
+            }
 
-            // RIGHT: Collapsible Collector's Cartridge Rack / Queue / Lyrics / Comments
-            if showCollectorPane {
-                Rectangle()
-                    .fill(Color.white.opacity(0.09))
-                    .frame(width: 1)
-
-                collectorSidePane
-                    .frame(width: 368)
-                    .transition(.move(edge: .trailing))
+            if isCalibrationMode {
+                calibrationInspectorBar
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.clear)
         .background(hiddenKeyboardBridge)
         .onAppear {
             reloadPlate(force: false)
@@ -253,431 +200,187 @@ public struct GBDMG01View: View {
         }
     }
 
-    // MARK: - Quiet Desk Toolbar (3-Gen Switcher + Library ⌘L + Calibrate + Rack + Skin)
+    // MARK: - Hardware Context Menu
 
-    private var topDeskToolbar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 7) {
-                Spacer().frame(width: 70) // macOS traffic lights breathing room
-
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(GBDMGPalette.bg)
-                        .frame(width: 7, height: 7)
-                    Text("1989 DMG-01")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(.white.opacity(0.88))
-                    Text("(\(plateSourceLabel))")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.46))
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                // Independent Library Manager Window toggle (⌘L)
-                Button(action: { store.onToggleLibraryWindow?() }) {
-                    HStack(spacing: 4) {
-                        Text("🗂")
-                            .font(.system(size: 10.5))
-                        Text("曲库")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("⌘L")
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.55))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(store.isLibraryWindowVisible ? GBDMGPalette.bg.opacity(0.24) : Color.white.opacity(0.08))
-                    .foregroundColor(store.isLibraryWindowVisible ? GBDMGPalette.bg : .white.opacity(0.86))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(store.isLibraryWindowVisible ? GBDMGPalette.bg.opacity(0.6) : Color.white.opacity(0.12), lineWidth: 1)
-                    )
-                    .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .help("打开 / 收起独立曲库窗口 (⌘L)")
-
-                // Interactive Calibration Mode toggle (⌥⌘D)
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isCalibrationMode.toggle()
-                    }
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "viewfinder")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(isCalibrationMode ? "退出校准" : "校准")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(isCalibrationMode ? Color(hex: "#22c55e").opacity(0.24) : Color.white.opacity(0.08))
-                    .foregroundColor(isCalibrationMode ? Color(hex: "#86efac") : .white.opacity(0.84))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(isCalibrationMode ? Color(hex: "#22c55e").opacity(0.7) : Color.white.opacity(0.12), lineWidth: 1)
-                    )
-                    .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .help("开启/关闭归一化坐标校准 Debug 模式 (⌥⌘D)")
-
-                // Right Cartridge Rack collapse toggle (◫)
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showCollectorPane.toggle()
-                    }
-                }) {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(showCollectorPane ? GBDMGPalette.bg : .white.opacity(0.65))
-                        .frame(width: 27, height: 25)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .help("收起 / 展开右侧卡带收藏架")
-
-                // Skin Switcher Popover (⌘⇧T)
-                Button(action: { store.showSkinPopover.toggle() }) {
-                    Image(systemName: "paintpalette")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.86))
-                        .frame(width: 27, height: 25)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .help("切换皮肤外观 (⌘⇧T)")
-                .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
-                    SkinSwitcherPopoverView(
-                        store: store,
-                        palette: SkinPalette.resolve(
-                            skin: store.activeSkin,
-                            ambientPrimary: store.ambientPrimaryColor,
-                            ambientAccent: store.ambientAccentColor,
-                            custom: store.customTheme
-                        )
-                    )
+    @ViewBuilder
+    private var hardwareContextMenu: some View {
+        Button((!store.isHardwarePeripheralHidden && store.isHardwareLibraryExpanded) ? "收起曲库 (⌘L)" : "打开曲库 (⌘L)") {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if store.isHardwarePeripheralHidden {
+                    store.isHardwarePeripheralHidden = false
+                    store.isHardwareLibraryExpanded = true
+                } else {
+                    store.isHardwareLibraryExpanded.toggle()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
+        }
 
-            // Sleek 3-Generation Game Boy Quick Switcher Pill
-            HStack(spacing: 3) {
-                generationPillButton("DMG-01 砖头灰", skin: .gbDMG01, swatch: Color(hex: "#9bbc0f"))
-                generationPillButton("Pocket 绿薄机", skin: .gbPocketGreen, swatch: Color(hex: "#2ec27e"))
-                generationPillButton("Color 浅紫彩透", skin: .gbcAtomicPurple, swatch: Color(hex: "#c4b5fd"))
+        Button(store.isHardwarePeripheralHidden ? "展开右侧外设" : "收起右侧外设") {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                store.isHardwarePeripheralHidden.toggle()
             }
-            .padding(3)
-            .background(Color.white.opacity(0.06))
-            .overlay(
-                Capsule()
-                    .stroke(Color.white.opacity(0.11), lineWidth: 0.8)
-            )
-            .clipShape(Capsule())
+        }
+
+        Divider()
+
+        Menu("Game Boy 机型") {
+            Button {
+                switchSkin(.gbDMG01)
+            } label: {
+                if store.activeSkin == .gbDMG01 {
+                    Label("DMG-01 砖头灰", systemImage: "checkmark")
+                } else {
+                    Text("DMG-01 砖头灰")
+                }
+            }
+
+            Button {
+                switchSkin(.gbPocketGreen)
+            } label: {
+                if store.activeSkin == .gbPocketGreen {
+                    Label("Pocket 绿薄机", systemImage: "checkmark")
+                } else {
+                    Text("Pocket 绿薄机")
+                }
+            }
+
+            Button {
+                switchSkin(.gbcAtomicPurple)
+            } label: {
+                if store.activeSkin == .gbcAtomicPurple {
+                    Label("Color 浅紫彩透", systemImage: "checkmark")
+                } else {
+                    Text("Color 浅紫彩透")
+                }
+            }
+        }
+
+        Button("切换皮肤外观 (⌘⇧T)") {
+            if store.isHardwarePeripheralHidden {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    store.isHardwarePeripheralHidden = false
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    store.librarySkinPopoverToggleToken &+= 1
+                }
+            } else {
+                store.librarySkinPopoverToggleToken &+= 1
+            }
+        }
+
+        Button("迷你掌机模式 (⌘⇧M)") {
+            DispatchQueue.main.async {
+                store.onToggleMiniPlayer?()
+            }
+        }
+
+        Divider()
+
+        Button(isCalibrationMode ? "退出坐标校准模式 (⌥⌘D)" : "坐标校准模式 (⌥⌘D)") {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isCalibrationMode.toggle()
+            }
+        }
+
+        Button("导入自定义 PNG 底图…") {
+            if let url = SkinPlateAssetLoader.shared.importPlateInteractive(targetBaseName: Self.plateAssetName) {
+                reloadPlate(force: true)
+                store.showTemporaryBanner("已加载自定义底图：\(url.lastPathComponent)")
+            }
+        }
+
+        Divider()
+
+        Button("关闭窗口") {
+            DispatchQueue.main.async {
+                store.onCloseMainWindow?()
+            }
         }
     }
 
-    private func generationPillButton(_ title: String, skin: SkinKind, swatch: Color) -> some View {
-        let isActive = store.activeSkin == skin
-        return Button(action: {
-            if store.activeSkin != skin {
-                store.activeSkin = skin
-            }
-        }) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(swatch)
-                    .frame(width: 6, height: 6)
-                Text(title)
-                    .font(.system(size: 10.5, weight: isActive ? .bold : .medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .foregroundColor(isActive ? Color(hex: "#0f172a") : .white.opacity(0.76))
-            .background(isActive ? swatch : Color.clear)
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Quiet Desk Footer
-
-    private var bottomDeskFooter: some View {
-        HStack(spacing: 12) {
-            if let track = store.currentTrack {
-                Button(action: { store.toggleFavorite(for: track) }) {
-                    Image(systemName: track.isFavorite ? "heart.fill" : "heart")
-                        .font(.system(size: 13))
-                        .foregroundColor(track.isFavorite ? GBDMGPalette.magentaAccent : .white.opacity(0.65))
-                }
-                .buttonStyle(.plain)
-                .help("红心收藏")
-            }
-
-            Button(action: { store.isShuffled.toggle() }) {
-                Image(systemName: "shuffle")
-                    .font(.system(size: 12))
-                    .foregroundColor(store.isShuffled ? GBDMGPalette.bg : .white.opacity(0.58))
-            }
-            .buttonStyle(.plain)
-            .help("随机播放")
-
-            Button(action: { store.cycleRepeatMode() }) {
-                Image(systemName: store.repeatMode.icon)
-                    .font(.system(size: 12))
-                    .foregroundColor(store.repeatMode == .off ? .white.opacity(0.58) : GBDMGPalette.bg)
-            }
-            .buttonStyle(.plain)
-            .help("循环模式：\(store.repeatMode.rawValue)")
-
-            Spacer(minLength: 4)
-
-            Text("悬停掌机按键查看功能 · 方向键切歌/调音 · A 播停 · B 切屏 · START 开 EQ · SELECT 开桌面歌词")
-                .font(.system(size: 10.5))
-                .foregroundColor(.white.opacity(0.45))
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            Button("迷你掌机") { store.onToggleMiniPlayer?() }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.white.opacity(0.84))
-                .buttonStyle(.plain)
-
-            Text("·").foregroundColor(.white.opacity(0.3))
-
-            Button("切回现代皮肤") { store.activeSkin = .liquidDark }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.white.opacity(0.84))
-                .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 12)
-    }
-
-    // MARK: - Interactive Calibration Inspector Bar (⌥⌘D)
+    // MARK: - Compact Interactive Calibration Inspector Overlay (⌥⌘D)
 
     private var calibrationInspectorBar: some View {
-        VStack(spacing: 7) {
-            HStack(spacing: 8) {
-                Label("坐标校准模式", systemImage: "viewfinder.circle.fill")
-                    .font(.system(size: 11, weight: .bold))
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Label("坐标校准", systemImage: "viewfinder.circle.fill")
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(Color(hex: "#86efac"))
+                    .lineLimit(1)
 
                 if let pt = cursorNormalized {
-                    Text(String(format: "指针 (%.3f, %.3f)", pt.x, pt.y))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(Color(hex: "#38bdf8"))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
                         .background(Color.black.opacity(0.45))
                         .cornerRadius(4)
                 }
 
-                Spacer()
+                Spacer(minLength: 2)
 
-                Button("导入 PNG 底图…") {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isCalibrationMode = false
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.72))
+                }
+                .buttonStyle(.plain)
+                .help("退出坐标校准模式 (⌥⌘D)")
+            }
+
+            HStack(spacing: 5) {
+                Button("导入 PNG…") {
                     if let url = SkinPlateAssetLoader.shared.importPlateInteractive(targetBaseName: Self.plateAssetName) {
                         reloadPlate(force: true)
                         store.showTemporaryBanner("已加载自定义底图：\(url.lastPathComponent)")
                     }
                 }
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .buttonStyle(.borderedProminent)
                 .tint(GBDMGPalette.magentaAccent)
-                .controlSize(.small)
+                .controlSize(.mini)
 
-                Button("重载底图") {
+                Button("重载") {
                     reloadPlate(force: true)
                     store.showTemporaryBanner("已重新检测底图资源：\(plateSourceLabel)")
                 }
-                .font(.system(size: 10.5))
+                .font(.system(size: 10))
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
 
-                Button("重置默认") {
+                Button("重置") {
                     layout = GBDMG01Layout()
                 }
-                .font(.system(size: 10.5))
+                .font(.system(size: 10))
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
 
-                Button("复制 Swift 坐标") {
+                Spacer(minLength: 2)
+
+                Button("复制坐标") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(layout.exportSwiftCode(), forType: .string)
                     store.showTemporaryBanner("已复制归一化坐标代码，可直接粘贴回 GBDMG01Layout")
                 }
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#16a34a"))
-                .controlSize(.small)
-            }
-
-            HStack(spacing: 8) {
-                Text("提示：直接拖动红/绿/青框可移动位置，拖动选中框右下角白点可缩放尺寸；底图默认读取 `Assets/Skins/\(Self.plateAssetName).png` 或用户目录。")
-                    .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.62))
-                    .lineLimit(1)
-                Spacer()
+                .controlSize(.mini)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Color.black.opacity(0.58))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.78))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color(hex: "#22c55e").opacity(0.42), lineWidth: 1)
+                .stroke(Color(hex: "#22c55e").opacity(0.48), lineWidth: 1)
         )
         .cornerRadius(10)
-    }
-
-    // MARK: - Collapsible Collector Side Pane (Cartridges / Queue / Lyrics / Comments)
-
-    private var collectorSidePane: some View {
-        let pal = SkinPalette.resolve(
-            skin: .gbDMG01,
-            ambientPrimary: store.ambientPrimaryColor,
-            ambientAccent: store.ambientAccentColor,
-            custom: store.customTheme
-        )
-        return VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                collectorTabButton("卡带架", tab: .cartridges)
-                collectorTabButton("队列", tab: .queue)
-                collectorTabButton("歌词", tab: .lyrics)
-                if commentsPluginID != nil {
-                    collectorTabButton("热评", tab: .comments)
-                }
-            }
-            .padding(10)
-
-            Divider().opacity(0.18)
-
-            switch collectorTab {
-            case .cartridges:
-                cartridgeRackContent
-            case .queue:
-                PlayQueueDrawerView(store: store, palette: pal)
-            case .lyrics:
-                SyncedLyricsView(store: store, palette: pal)
-            case .comments:
-                if let pid = commentsPluginID {
-                    NetEaseCommentsPanelView(store: store, pluginId: pid, palette: pal)
-                } else {
-                    cartridgeRackContent
-                }
-            }
-        }
-        .background(Color(red: 0.072, green: 0.075, blue: 0.086).opacity(0.95))
-    }
-
-    private func collectorTabButton(_ title: String, tab: CollectorTab) -> some View {
-        let active = collectorTab == tab
-        return Button(title) {
-            collectorTab = tab
-            if tab == .comments, let pid = commentsPluginID {
-                store.loadCommentsForCurrentTrack(pluginId: pid)
-            }
-        }
-        .font(.system(size: 11.5, weight: active ? .bold : .medium))
-        .foregroundColor(active ? Color(hex: "#0f380f") : .white.opacity(0.62))
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-        .background(active ? GBDMGPalette.bg : Color.clear)
-        .cornerRadius(7)
-        .buttonStyle(.plain)
-    }
-
-    private var cartridgeRackContent: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.45))
-                TextField("搜索 1989 灰卡带、艺术家…", text: $rackSearchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white)
-                    .focused($isRackSearchFocused)
-                if !rackSearchQuery.isEmpty {
-                    Button(action: { rackSearchQuery = "" }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.5))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.07))
-            .cornerRadius(8)
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                    ForEach(filteredAlbums) { album in
-                        let isCurrent = store.currentTrack?.album == album.album
-                        Button(action: {
-                            store.playAlbum(album, triggerTapeSwap: true)
-                        }) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                // Iconic 1989 Game Boy gray cartridge molded top grip grooves
-                                HStack(spacing: 3) {
-                                    ForEach(0..<8, id: \.self) { _ in
-                                        Capsule()
-                                            .fill(isCurrent ? GBDMGPalette.bg.opacity(0.55) : Color.white.opacity(0.18))
-                                            .frame(height: 2.5)
-                                    }
-                                }
-                                .padding(.horizontal, 4)
-
-                                HStack(spacing: 8) {
-                                    AsyncArtworkView(
-                                        artworkKey: album.sampleArtworkKey,
-                                        localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
-                                        size: 40,
-                                        cornerRadius: 4
-                                    )
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(album.album)
-                                            .font(.system(size: 11.5, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                        Text(album.albumArtist)
-                                            .font(.system(size: 10))
-                                            .foregroundColor(.white.opacity(0.6))
-                                            .lineLimit(1)
-                                        Text("\(album.trackCount) 首")
-                                            .font(.system(size: 9, design: .monospaced))
-                                            .foregroundColor(GBDMGPalette.bg.opacity(0.88))
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                            }
-                            .padding(8)
-                            .background(isCurrent ? GBDMGPalette.mid2.opacity(0.45) : Color.white.opacity(0.055))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(isCurrent ? GBDMGPalette.bg.opacity(0.82) : Color.white.opacity(0.10), lineWidth: isCurrent ? 1.4 : 0.8)
-                            )
-                            .cornerRadius(8)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 14)
-            }
-        }
     }
 
     // MARK: - Hidden Keyboard Shortcuts (⌥⌘D Calibration + Arrow Hardware Keys)
@@ -691,7 +394,7 @@ public struct GBDMG01View: View {
             }
             .keyboardShortcut("d", modifiers: [.option, .command])
 
-            if !isRackSearchFocused {
+            if !store.isHardwareLibraryExpanded || store.isHardwarePeripheralHidden {
                 Button("") { adjustVolume(0.08) }
                     .keyboardShortcut(.upArrow, modifiers: [])
                 Button("") { adjustVolume(-0.08) }
@@ -708,6 +411,13 @@ public struct GBDMG01View: View {
     }
 
     // MARK: - Helpers
+
+    private func switchSkin(_ skin: SkinKind) {
+        guard store.activeSkin != skin else { return }
+        DispatchQueue.main.async {
+            store.activeSkin = skin
+        }
+    }
 
     private func reloadPlate(force: Bool) {
         if let loaded = SkinPlateAssetLoader.shared.loadPlate(named: Self.plateAssetName, forceReload: force) {
@@ -825,7 +535,7 @@ public struct GBDMG01SandwichPlate: View {
     public let onPreviousTrack: () -> Void
     public let onNextTrack: () -> Void
     public let onToggleEQ: () -> Void
-    public let onToggleDesktopLyrics: () -> Void
+    public let onCyclePlaybackMode: () -> Void
 
     private var effectiveAspectRatio: CGFloat {
         if let img = plateImage, img.size.height > 1 {
@@ -848,12 +558,22 @@ public struct GBDMG01SandwichPlate: View {
 
                     ZStack {
                         // ====================================================
-                        // LAYER 0 (zIndex -1): Protruding Classic 1989 Gray Cartridge
+                        // LAYER 0 (zIndex -1): Protruding Classic 1989 Gray Cartridge (Clickable -> Restore Companion & Toggle Library ⌘L)
                         // ====================================================
                         GBDMGTopCartridgeView(
                             artwork: store.currentArtworkImage,
-                            albumTitle: store.currentTrack?.album ?? "TAPEAMP DMG-01"
-                        )
+                            albumTitle: store.currentTrack?.album ?? "TAPEAMP DMG-01",
+                            isInteractive: !isCalibrationMode
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                if store.isHardwarePeripheralHidden {
+                                    store.isHardwarePeripheralHidden = false
+                                    store.isHardwareLibraryExpanded = true
+                                } else {
+                                    store.isHardwareLibraryExpanded.toggle()
+                                }
+                            }
+                        }
                         .frame(width: cartFrame.width, height: cartFrame.height)
                         .position(
                             x: cartFrame.midX,
@@ -878,8 +598,27 @@ public struct GBDMG01SandwichPlate: View {
                                     .drawingGroup()
                             }
                         }
-                        .shadow(color: .black.opacity(0.55), radius: isMiniMode ? 12 : 26, y: isMiniMode ? 6 : 14)
-                        .allowsHitTesting(false)
+                        .contentShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: plateSize.width * 0.036,
+                                bottomLeadingRadius: plateSize.width * 0.036,
+                                bottomTrailingRadius: plateSize.width * 0.19,
+                                topTrailingRadius: plateSize.width * 0.036,
+                                style: .continuous
+                            )
+                        )
+                        .shadow(
+                            color: .black.opacity(0.28),
+                            radius: isMiniMode ? 9 : 14,
+                            x: 0,
+                            y: isMiniMode ? 4 : 8
+                        )
+                        .shadow(
+                            color: .black.opacity(0.14),
+                            radius: isMiniMode ? 3 : 4,
+                            x: 0,
+                            y: 2
+                        )
                         .zIndex(0)
 
                         // ====================================================
@@ -973,9 +712,9 @@ public struct GBDMG01SandwichPlate: View {
                                 NormalizedHotspotButton(
                                     normalizedRect: layout.selectButton,
                                     plateSize: plateSize,
-                                    tooltip: store.showDesktopLyrics ? "SELECT · 关闭桌面歌词" : "SELECT · 开启桌面歌词",
+                                    tooltip: "切换播放模式（\(store.combinedPlaybackModeLabel)）",
                                     shape: .capsule
-                                ) { onToggleDesktopLyrics() }
+                                ) { onCyclePlaybackMode() }
 
                                 NormalizedHotspotButton(
                                     normalizedRect: layout.startButton,
@@ -1527,53 +1266,102 @@ private struct GBDMGScreenGlassFusionLayer: View {
 private struct GBDMGTopCartridgeView: View {
     let artwork: NSImage?
     let albumTitle: String
+    let isInteractive: Bool
+    let onTap: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    init(
+        artwork: NSImage?,
+        albumTitle: String,
+        isInteractive: Bool = true,
+        onTap: @escaping () -> Void = {}
+    ) {
+        self.artwork = artwork
+        self.albumTitle = albumTitle
+        self.isInteractive = isInteractive
+        self.onTap = onTap
+    }
 
     var body: some View {
-        ZStack {
-            // Classic matte cool-gray 1989 DMG-01 cartridge shell
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Color(hex: "#b5b4ac"), Color(hex: "#9b9a92"), Color(hex: "#84837b")],
-                        startPoint: .top,
-                        endPoint: .bottom
+        Button(action: {
+            guard isInteractive else { return }
+            onTap()
+        }) {
+            ZStack {
+                // Classic matte cool-gray 1989 DMG-01 cartridge shell
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#b5b4ac"), Color(hex: "#9b9a92"), Color(hex: "#84837b")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     )
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.white.opacity(0.32), lineWidth: 1)
-                )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.white.opacity(isHovered ? 0.55 : 0.32), lineWidth: 1)
+                    )
 
-            HStack(spacing: 6) {
-                cartridgeGrip
-                HStack(spacing: 5) {
-                    if let artwork {
-                        Image(nsImage: artwork)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 22, height: 22)
-                            .clipShape(RoundedRectangle(cornerRadius: 2.5))
+                HStack(spacing: 6) {
+                    cartridgeGrip
+                    HStack(spacing: 5) {
+                        if let artwork {
+                            Image(nsImage: artwork)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 22, height: 22)
+                                .clipShape(RoundedRectangle(cornerRadius: 2.5))
+                        }
+                        Text(albumTitle)
+                            .font(.system(size: 8.8, weight: .black, design: .monospaced))
+                            .foregroundColor(GBDMGPalette.bg)
+                            .lineLimit(1)
                     }
-                    Text(albumTitle)
-                        .font(.system(size: 8.8, weight: .black, design: .monospaced))
-                        .foregroundColor(GBDMGPalette.bg)
-                        .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3.5)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(hex: "#1c241b"))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3.5)
+                            .stroke(Color(hex: "#4b4e48"), lineWidth: 0.8)
+                    )
+                    .cornerRadius(3.5)
+                    cartridgeGrip
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3.5)
-                .frame(maxWidth: .infinity)
-                .background(Color(hex: "#1c241b"))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 3.5)
-                        .stroke(Color(hex: "#4b4e48"), lineWidth: 0.8)
-                )
-                .cornerRadius(3.5)
-                cartridgeGrip
+                .padding(.horizontal, 8)
+                .padding(.bottom, 9)
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 9)
+            .shadow(color: .black.opacity(0.28), radius: 5, y: -1)
+            .offset(y: isHovered ? -4 : 0)
+            .animation(.easeOut(duration: 0.16), value: isHovered)
         }
-        .shadow(color: .black.opacity(0.38), radius: 8, y: -2)
+        .buttonStyle(.plain)
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .onHover { hovering in
+            let next = hovering && isInteractive
+            if next != isHovered {
+                isHovered = next
+                if next {
+                    NSCursor.pointingHand.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+        }
+        .onChange(of: isInteractive) { _, active in
+            if !active && isHovered {
+                isHovered = false
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.pop()
+            }
+        }
+        .help("点击更换卡带 / 打开曲库 (⌘L)")
     }
 
     private var cartridgeGrip: some View {
@@ -1830,7 +1618,7 @@ public struct GBDMGMiniHandheldView: View {
                     }
                 },
                 onToggleEQ: { store.showAudioSettingsSheet = true },
-                onToggleDesktopLyrics: { store.showDesktopLyrics.toggle() }
+                onCyclePlaybackMode: { store.cycleCombinedPlaybackMode() }
             )
             .padding(.top, 24)
             .padding(.horizontal, 12)

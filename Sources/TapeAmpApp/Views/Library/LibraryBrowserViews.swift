@@ -119,10 +119,48 @@ public struct PlaylistMosaicArtworkView: View {
 // 1. Unified Album Cover Wall (Clean Full-Bleed Art + Hover-Only Play Overlay)
 // ============================================================================
 
+// ============================================================================
+// 1. Unified Song-Page Tag & Scrape Button + Album Cover Wall
+// ============================================================================
+
+struct SongPageScrapeButton: View {
+    @ObservedObject var store: TapeAmpStore
+    let tracks: [TrackRecord]
+    var maxBatch: Int = 200
+
+    var body: some View {
+        Button(action: triggerScrape) {
+            Label("标签与刮削", systemImage: "tag")
+                .font(.system(size: 11.5))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(tracks.isEmpty && store.selectedTrackIDs.isEmpty)
+        .fixedSize()
+        .help("编辑标签与在线刮削（已选曲目优先，未选则处理当前页面歌曲）")
+    }
+
+    private func triggerScrape() {
+        if !store.selectedTrackIDs.isEmpty {
+            let inView = tracks.filter { store.selectedTrackIDs.contains($0.id) }
+            if !inView.isEmpty {
+                store.openBatchTagStudio(for: inView)
+                return
+            }
+            store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
+            return
+        }
+        let batch = Array(tracks.prefix(maxBatch))
+        guard !batch.isEmpty else { return }
+        store.openBatchTagStudio(for: batch)
+    }
+}
+
 public struct AlbumWallView: View {
     @ObservedObject var store: TapeAmpStore
     let palette: SkinPalette
     @Binding var selectedAlbum: AlbumSummary?
+    public var compact: Bool = false
 
     @State private var loadedAlbumTracks: [TrackRecord] = []
 
@@ -140,56 +178,257 @@ public struct AlbumWallView: View {
                 }
         } else {
             let visibleAlbums = filteredAlbums
-            if visibleAlbums.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 32))
-                        .foregroundColor(palette.secondaryText.opacity(0.45))
-                    Text("当前筛选条件下暂无专辑")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundColor(palette.secondaryText)
-                    if store.libraryFilter.hasActiveFilters || store.libraryFilter.genre != nil || !store.searchQuery.isEmpty {
-                        Button("重置全部筛选") {
-                            store.searchQuery = ""
-                            store.resetLibraryFilter()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(palette.accent)
-                        .controlSize(.small)
-                    }
+            VStack(spacing: 0) {
+                if store.activeSkin == .cassetteDeck {
+                    walkmanRackModeBar(count: visibleAlbums.count)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+
+                if visibleAlbums.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: emptyAlbumIconName)
+                            .font(.system(size: 32))
+                            .foregroundColor(palette.secondaryText.opacity(0.45))
+                        Text("当前筛选条件下暂无专辑")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundColor(palette.secondaryText)
+                        if store.libraryFilter.hasActiveFilters || store.libraryFilter.genre != nil || !store.searchQuery.isEmpty {
+                            Button("重置全部筛选") {
+                                store.searchQuery = ""
+                                store.resetLibraryFilter()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(palette.accent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    albumShowcaseBody(visibleAlbums)
+                }
+            }
+        }
+    }
+
+    private var emptyAlbumIconName: String {
+        switch store.activeSkin {
+        case .cassetteDeck: return "recordingtape"
+        case .cdPlayer: return "opticaldisc"
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return "gamecontroller"
+        default: return "square.grid.2x2"
+        }
+    }
+
+    private func walkmanRackModeBar(count: Int) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "recordingtape")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(palette.accent)
+                Text("磁带专辑架（\(count)）")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(palette.secondaryText)
+            }
+            Spacer()
+            HStack(spacing: 2) {
+                ForEach(CassetteRackViewMode.allCases) { mode in
+                    let active = store.cassetteRackViewMode == mode
+                    Button(action: { store.cassetteRackViewMode = mode }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: mode.iconName)
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(mode.rawValue)
+                                .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(active ? palette.accent : Color.clear)
+                        .foregroundColor(active ? .white : palette.secondaryText)
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+            }
+            .padding(2.5)
+            .background(palette.cardSurface)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 0.7))
+            .cornerRadius(8)
+        }
+        .padding(.horizontal, compact ? 16 : 24)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+    }
+
+    private func openAlbumDetail(_ album: AlbumSummary) {
+        loadedAlbumTracks = []
+        selectedAlbum = album
+    }
+
+    private func scrapeAlbum(_ album: AlbumSummary) {
+        let db = store.database
+        let albName = album.album
+        let albArtist = album.albumArtist
+        Task.detached(priority: .userInitiated) {
+            let tracks = db.fetchTracks(album: albName, albumArtist: albArtist)
+            await MainActor.run {
+                store.openBatchTagStudio(for: tracks)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func albumShowcaseBody(_ visibleAlbums: [AlbumSummary]) -> some View {
+        let hPad: CGFloat = compact ? 16 : 24
+
+        switch store.activeSkin {
+        case .cassetteDeck:
+            switch store.cassetteRackViewMode {
+            case .cases:
                 ScrollView {
-                    let cols = [GridItem(.adaptive(minimum: 158, maximum: 192), spacing: 20)]
-                    LazyVGrid(columns: cols, spacing: 22) {
+                    let cols = [GridItem(.adaptive(minimum: compact ? 196 : 228, maximum: 280), spacing: 12)]
+                    LazyVGrid(columns: cols, spacing: 12) {
                         ForEach(visibleAlbums) { album in
-                            AlbumCardItemView(
+                            let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            CassetteCaseAlbumCardView(
                                 album: album,
+                                isLoaded: isLoaded,
                                 palette: palette,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: false) },
-                                onSelect: {
-                                    loadedAlbumTracks = []
-                                    selectedAlbum = album
-                                },
-                                onScrapeAlbum: {
-                                    let db = store.database
-                                    let albName = album.album
-                                    let albArtist = album.albumArtist
-                                    Task.detached(priority: .userInitiated) {
-                                        let tracks = db.fetchTracks(album: albName, albumArtist: albArtist)
-                                        await MainActor.run {
-                                            store.openBatchTagStudio(for: tracks)
-                                        }
-                                    }
-                                }
+                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
                             )
                         }
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.top, 12)
+                    .padding(.horizontal, hPad)
+                    .padding(.top, 10)
                     .padding(.bottom, 28)
                 }
+
+            case .spines:
+                ScrollView {
+                    let cols = [GridItem(.adaptive(minimum: 54, maximum: 68), spacing: 10)]
+                    LazyVGrid(columns: cols, spacing: 14) {
+                        ForEach(visibleAlbums) { album in
+                            let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            CassetteSpineAlbumCardView(
+                                album: album,
+                                isLoaded: isLoaded,
+                                accent: palette.accent,
+                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, hPad)
+                    .padding(.top, 14)
+                    .padding(.bottom, 28)
+                }
+
+            case .list:
+                ScrollView {
+                    LazyVStack(spacing: 5) {
+                        ForEach(visibleAlbums) { album in
+                            let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            CassetteListAlbumRowView(
+                                album: album,
+                                isLoaded: isLoaded,
+                                palette: palette,
+                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, hPad)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                }
+            }
+
+        case .cdPlayer:
+            ScrollView {
+                let cols = [GridItem(.adaptive(minimum: compact ? 132 : 148, maximum: 176), spacing: 14)]
+                LazyVGrid(columns: cols, spacing: 16) {
+                    ForEach(visibleAlbums) { album in
+                        let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                        CDDiscAlbumCardView(
+                            album: album,
+                            isCurrent: isCurrent,
+                            palette: palette,
+                            onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                            onSelect: { openAlbumDetail(album) },
+                            onScrapeAlbum: { scrapeAlbum(album) }
+                        )
+                    }
+                }
+                .padding(.horizontal, hPad)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+            }
+
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
+            ScrollView {
+                let cols = [GridItem(.adaptive(minimum: 122, maximum: 146), spacing: 14)]
+                LazyVGrid(columns: cols, spacing: 16) {
+                    ForEach(visibleAlbums) { album in
+                        let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                        switch store.activeSkin {
+                        case .gbDMG01:
+                            GBDMG01CartridgeCard(
+                                album: album,
+                                isCurrent: isCurrent,
+                                palette: palette,
+                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
+                            )
+                        case .gbPocketGreen:
+                            GBPocketCartridgeCard(
+                                album: album,
+                                isCurrent: isCurrent,
+                                palette: palette,
+                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
+                            )
+                        default:
+                            GBCAtomicCartridgeCard(
+                                album: album,
+                                isCurrent: isCurrent,
+                                palette: palette,
+                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, hPad)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+            }
+
+        default:
+            ScrollView {
+                let cardMin: CGFloat = compact ? 136 : 158
+                let cols = [GridItem(.adaptive(minimum: cardMin, maximum: compact ? 168 : 192), spacing: compact ? 14 : 20)]
+                LazyVGrid(columns: cols, spacing: compact ? 18 : 22) {
+                    ForEach(visibleAlbums) { album in
+                        AlbumCardItemView(
+                            album: album,
+                            palette: palette,
+                            cardSize: compact ? 140 : 164,
+                            onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                            onSelect: { openAlbumDetail(album) },
+                            onScrapeAlbum: { scrapeAlbum(album) }
+                        )
+                    }
+                }
+                .padding(.horizontal, hPad)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
             }
         }
     }
@@ -231,13 +470,7 @@ public struct AlbumWallView: View {
                 .controlSize(.small)
                 .disabled(albumTracks.isEmpty)
 
-                Button(action: { store.openBatchTagStudio(for: albumTracks) }) {
-                    Label("标签与刮削", systemImage: "tag")
-                        .font(.system(size: 11.5))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(albumTracks.isEmpty)
+                SongPageScrapeButton(store: store, tracks: albumTracks)
             }
             .padding(.horizontal, 24)
             .padding(.top, 12)
@@ -277,7 +510,7 @@ public struct AlbumWallView: View {
 
                     HStack(spacing: 10) {
                         Button(action: {
-                            if let f = albumTracks.first { store.playTrack(f, inQueue: albumTracks) }
+                            if let f = albumTracks.first { store.playTrack(f, inQueue: albumTracks, triggerTapeSwap: true) }
                         }) {
                             Label("播放专辑", systemImage: "play.fill")
                                 .font(.system(size: 12.5, weight: .semibold))
@@ -290,7 +523,7 @@ public struct AlbumWallView: View {
 
                         Button(action: {
                             let shuffled = albumTracks.shuffled()
-                            if let f = shuffled.first { store.playTrack(f, inQueue: shuffled) }
+                            if let f = shuffled.first { store.playTrack(f, inQueue: shuffled, triggerTapeSwap: true) }
                         }) {
                             Label("随机播放", systemImage: "shuffle")
                                 .font(.system(size: 12))
@@ -304,10 +537,10 @@ public struct AlbumWallView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 18)
+            .padding(.horizontal, compact ? 16 : 24)
+            .padding(.vertical, compact ? 14 : 18)
 
-            TrackListTableView(store: store, tracks: albumTracks, palette: palette)
+            TrackListTableView(store: store, tracks: albumTracks, palette: palette, compact: compact)
         }
     }
 }
@@ -316,6 +549,7 @@ public struct AlbumWallView: View {
 private struct AlbumCardItemView: View {
     let album: AlbumSummary
     let palette: SkinPalette
+    var cardSize: CGFloat = 164
     let onPlay: () -> Void
     let onSelect: () -> Void
     let onScrapeAlbum: () -> Void
@@ -329,7 +563,7 @@ private struct AlbumCardItemView: View {
                     artworkKey: album.sampleArtworkKey,
                     localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
                     remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: 164,
+                    size: cardSize,
                     cornerRadius: 12
                 )
                 .shadow(color: .black.opacity(isHovered ? 0.34 : 0.22), radius: isHovered ? 12 : 7, y: isHovered ? 6 : 3)
@@ -368,7 +602,7 @@ private struct AlbumCardItemView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
             }
-            .frame(width: 164, height: 164)
+            .frame(width: cardSize, height: cardSize)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -388,7 +622,7 @@ private struct AlbumCardItemView: View {
                     .lineLimit(1)
             }
         }
-        .frame(width: 164)
+        .frame(width: cardSize)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .onTapGesture(perform: onSelect)
@@ -402,6 +636,372 @@ private struct AlbumCardItemView: View {
 }
 
 // ============================================================================
+// 1b. Skin-Native Album Showcases inside Unified Library (Walkman / CD / Game Boy)
+// ============================================================================
+
+/// Walkman Cassette Case card (`专辑盒` view inside unified Library `专辑`).
+private struct CassetteCaseAlbumCardView: View {
+    let album: AlbumSummary
+    let isLoaded: Bool
+    let palette: SkinPalette
+    let onPlay: () -> Void
+    let onSelect: () -> Void
+    let onScrapeAlbum: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: 54,
+                    cornerRadius: 7
+                )
+                if isHovered {
+                    Button(action: onPlay) {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.white)
+                            )
+                            .shadow(color: .black.opacity(0.35), radius: 5, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(width: 54, height: 54)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(album.album)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(isLoaded ? palette.accent : palette.primaryText)
+                    .lineLimit(1)
+                Text(album.albumArtist)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(album.year > 0 ? "\(String(album.year)) · \(album.trackCount)首" : "\(album.trackCount)首")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(palette.secondaryText.opacity(0.8))
+                    if let hr = album.hiResBadge {
+                        Text(hr)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(palette.accent)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(isLoaded ? palette.accent.opacity(0.15) : (isHovered ? palette.cardSurface.opacity(1.25) : palette.cardSurface))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(isLoaded ? palette.accent.opacity(0.65) : palette.border, lineWidth: isLoaded ? 1.2 : 0.8)
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("装入磁带播放", action: onPlay)
+            Button("查看专辑详情", action: onSelect)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+        }
+    }
+}
+
+/// Walkman Vertical Cassette Spine card (`竖排带脊` view inside unified Library `专辑`).
+private struct CassetteSpineAlbumCardView: View {
+    let album: AlbumSummary
+    let isLoaded: Bool
+    let accent: Color
+    let onPlay: () -> Void
+    let onSelect: () -> Void
+    let onScrapeAlbum: () -> Void
+
+    @State private var isHovered = false
+
+    private var tintColor: Color {
+        let swatches: [Color] = [
+            Color(hex: "#0f766e"), Color(hex: "#1d4ed8"), Color(hex: "#9f1239"),
+            Color(hex: "#6d28d9"), Color(hex: "#b45309"), Color(hex: "#334155")
+        ]
+        return swatches[abs(album.id.hashValue) % swatches.count]
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 6) {
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: 34,
+                    cornerRadius: 5
+                )
+                Text(album.album)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(4)
+                    .multilineTextAlignment(.center)
+                Spacer(minLength: 2)
+                Text(album.year > 0 ? String(album.year) : "A")
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.72))
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity)
+            .frame(height: 164)
+            .background(
+                LinearGradient(
+                    colors: [tintColor, tintColor.opacity(0.58)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .cornerRadius(8)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isLoaded ? accent : Color.white.opacity(isHovered ? 0.55 : 0.22), lineWidth: isLoaded ? 2 : 0.9)
+            )
+            .shadow(color: .black.opacity(isHovered || isLoaded ? 0.30 : 0.16), radius: isHovered ? 8 : 4, y: 3)
+
+            if isHovered {
+                Button(action: onPlay) {
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                        )
+                        .shadow(color: .black.opacity(0.4), radius: 5, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 8)
+            }
+        }
+        .offset(y: isLoaded ? -5 : (isHovered ? -3 : 0))
+        .animation(.easeOut(duration: 0.15), value: isHovered)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("装入磁带播放", action: onPlay)
+            Button("查看专辑详情", action: onSelect)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+        }
+    }
+}
+
+/// Walkman Compact Inventory Row (`清单` view inside unified Library `专辑`).
+private struct CassetteListAlbumRowView: View {
+    let album: AlbumSummary
+    let isLoaded: Bool
+    let palette: SkinPalette
+    let onPlay: () -> Void
+    let onSelect: () -> Void
+    let onScrapeAlbum: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            AsyncArtworkView(
+                artworkKey: album.sampleArtworkKey,
+                localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                size: 34,
+                cornerRadius: 6
+            )
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(album.album)
+                    .font(.system(size: 12.5, weight: isLoaded ? .semibold : .medium))
+                    .foregroundColor(isLoaded ? palette.accent : palette.primaryText)
+                    .lineLimit(1)
+                Text(album.albumArtist)
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if album.year > 0 {
+                Text(String(album.year))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(palette.secondaryText.opacity(0.8))
+            }
+
+            Text("\(album.trackCount) 首")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(palette.secondaryText)
+                .frame(width: 44, alignment: .trailing)
+
+            Button(action: onPlay) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(isHovered || isLoaded ? palette.accent : palette.secondaryText.opacity(0.6))
+                    .frame(width: 24, height: 24)
+                    .background(isHovered ? palette.accent.opacity(0.14) : Color.clear)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("装入磁带播放")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isLoaded ? palette.accent.opacity(0.14) : (isHovered ? palette.cardSurface : Color.clear))
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("装入磁带播放", action: onPlay)
+            Button("查看专辑详情", action: onSelect)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+        }
+    }
+}
+
+/// CD Player Circular Optical Disc card inside unified Library `专辑`.
+private struct CDDiscAlbumCardView: View {
+    let album: AlbumSummary
+    let isCurrent: Bool
+    let palette: SkinPalette
+    let onPlay: () -> Void
+    let onSelect: () -> Void
+    let onScrapeAlbum: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: 104,
+                    cornerRadius: 52
+                )
+                .clipShape(CDDiscAnnulusShape(holeRatio: 0.165), style: FillStyle(eoFill: true))
+
+                // Subtle iridescent optical sheen
+                CDDiscAnnulusShape(holeRatio: 0.165)
+                    .fill(
+                        AngularGradient(
+                            colors: [
+                                Color.white.opacity(0.15),
+                                Color.cyan.opacity(0.08),
+                                Color.clear,
+                                Color.pink.opacity(0.08),
+                                Color.white.opacity(0.15)
+                            ],
+                            center: .center
+                        ),
+                        style: FillStyle(eoFill: true)
+                    )
+                    .frame(width: 104, height: 104)
+
+                // Acrylic spindle clamping hub
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 5)
+                    .frame(width: 30, height: 30)
+
+                Circle()
+                    .strokeBorder(isCurrent ? palette.accent : Color.white.opacity(0.32), lineWidth: isCurrent ? 2.0 : 0.9)
+                    .frame(width: 104, height: 104)
+
+                if isHovered {
+                    Button(action: onPlay) {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 34, height: 34)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                            )
+                            .shadow(color: .black.opacity(0.38), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
+            }
+            .frame(width: 104, height: 104)
+            .shadow(
+                color: isCurrent ? palette.accent.opacity(0.35) : Color.black.opacity(palette.isLight ? 0.16 : 0.42),
+                radius: isHovered ? 10 : 6,
+                y: 3
+            )
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .animation(.easeOut(duration: 0.15), value: isHovered)
+
+            VStack(spacing: 2) {
+                Text(album.album)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(isCurrent ? palette.accent : palette.primaryText)
+                    .lineLimit(1)
+                Text(album.albumArtist)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("\(album.trackCount) 首")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(palette.secondaryText.opacity(0.85))
+                    if let hr = album.hiResBadge {
+                        Text(hr)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(palette.accent)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 11)
+        .padding(.horizontal, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(isCurrent ? palette.accent.opacity(palette.isLight ? 0.11 : 0.16) : palette.cardSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(isCurrent ? palette.accent.opacity(0.65) : palette.border, lineWidth: isCurrent ? 1.2 : 0.8)
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("放入光盘播放", action: onPlay)
+            Button("查看专辑详情", action: onSelect)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+        }
+    }
+}
+
+// Game Boy 3D Molded Cartridge Cards live in dedicated per-skin files:
+// GBDMG01CartridgeCard.swift, GBPocketCartridgeCard.swift, and GBCAtomicCartridgeCard.swift.
+
+// ============================================================================
 // 2. Circular Artist Wall + Artist Detail Page (Apple Music / Roon Style)
 // ============================================================================
 
@@ -409,6 +1009,7 @@ public struct ArtistBrowserView: View {
     @ObservedObject var store: TapeAmpStore
     let palette: SkinPalette
     @Binding var selectedArtist: ArtistSummary?
+    public var compact: Bool = false
     @State private var loadedArtistTracks: [TrackRecord] = []
 
     public var body: some View {
@@ -485,6 +1086,15 @@ public struct ArtistBrowserView: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
+                Button(action: { store.addToPlaylistTrackIDs = artistTracks.map(\.id) }) {
+                    Label("加入歌单", systemImage: "text.badge.plus")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(artistTracks.isEmpty)
+
+                SongPageScrapeButton(store: store, tracks: artistTracks)
             }
             .padding(.horizontal, 24)
             .padding(.top, 12)
@@ -520,10 +1130,10 @@ public struct ArtistBrowserView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, compact ? 16 : 24)
             .padding(.vertical, 16)
 
-            TrackListTableView(store: store, tracks: artistTracks, palette: palette)
+            TrackListTableView(store: store, tracks: artistTracks, palette: palette, compact: compact)
         }
     }
 }
@@ -538,6 +1148,7 @@ public struct PlaylistDetailView: View {
     public let smartPlaylist: SmartPlaylistRecord?
     public let tracks: [TrackRecord]
     public let palette: SkinPalette
+    public var compact: Bool = false
 
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
@@ -592,6 +1203,8 @@ public struct PlaylistDetailView: View {
                         .buttonStyle(.bordered)
                         .disabled(tracks.isEmpty)
 
+                        SongPageScrapeButton(store: store, tracks: tracks)
+
                         if let pl = playlist {
                             Button("重命名") {
                                 renameDraft = pl.name
@@ -636,7 +1249,8 @@ public struct PlaylistDetailView: View {
                     store: store,
                     tracks: tracks,
                     palette: palette,
-                    activeCustomPlaylistID: playlist?.id
+                    activeCustomPlaylistID: playlist?.id,
+                    compact: compact
                 )
             }
         }
@@ -690,18 +1304,18 @@ public struct TrackListTableView: View {
                         .frame(width: 132, alignment: .leading)
                 }
                 Text("规格")
-                    .frame(width: compact ? 88 : 106, alignment: .leading)
+                    .frame(width: compact ? 104 : 110, alignment: .leading)
                 Text("时长")
-                    .frame(width: 44, alignment: .trailing)
+                    .frame(width: 42, alignment: .trailing)
                 Text("操作")
-                    .frame(width: 50, alignment: .trailing)
+                    .frame(width: compact ? 42 : 50, alignment: .trailing)
             }
             .font(.system(size: 11, weight: .medium))
             .foregroundColor(palette.secondaryText)
-            .padding(.horizontal, compact ? 14 : 24)
+            .padding(.horizontal, compact ? 16 : 24)
             .padding(.vertical, 7)
 
-            Divider().opacity(0.18).padding(.horizontal, compact ? 14 : 24)
+            Divider().opacity(0.18).padding(.horizontal, compact ? 16 : 24)
 
             if tracks.isEmpty {
                 VStack(spacing: 10) {
@@ -756,7 +1370,7 @@ public struct TrackListTableView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, compact ? 10 : 18)
+                    .padding(.horizontal, compact ? 6 : 18)
                     .padding(.vertical, 6)
                     .padding(.bottom, 22)
                 }
@@ -863,14 +1477,15 @@ private struct TrackRowItemView: View {
                 .foregroundColor(track.isHiRes ? Color(hex: "#fbbf24") : palette.secondaryText)
                 .cornerRadius(5)
                 .lineLimit(1)
-                .frame(width: compact ? 88 : 106, alignment: .leading)
+                .minimumScaleFactor(0.85)
+                .frame(width: compact ? 104 : 110, alignment: .leading)
 
             Text(formatClock(track.duration))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(palette.secondaryText)
-                .frame(width: 44, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if let pid = activeCustomPlaylistID {
                     Button(action: { onRemoveFromPlaylist(pid) }) {
                         Image(systemName: "xmark")
@@ -899,7 +1514,7 @@ private struct TrackRowItemView: View {
                 .buttonStyle(.plain)
                 .help("红心收藏")
             }
-            .frame(width: 50, alignment: .trailing)
+            .frame(width: compact ? 42 : 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -980,6 +1595,7 @@ public func formatRelativePlayTime(_ timestamp: Double, now: Date = Date()) -> S
 public struct PlayHistoryView: View {
     @ObservedObject var store: TapeAmpStore
     public let palette: SkinPalette
+    public var compact: Bool = false
     @State private var showClearConfirm = false
 
     private var visibleEntries: [PlayHistoryEntry] {
@@ -1021,6 +1637,8 @@ public struct PlayHistoryView: View {
                     .tint(palette.accent)
                     .controlSize(.small)
 
+                    SongPageScrapeButton(store: store, tracks: queueTracks)
+
                     Button(action: { showClearConfirm = true }) {
                         Label("清空历史", systemImage: "trash")
                             .font(.system(size: 11.5))
@@ -1036,24 +1654,26 @@ public struct PlayHistoryView: View {
             // Column headers
             HStack(spacing: 10) {
                 Text("#")
-                    .frame(width: 30, alignment: .trailing)
-                Text("歌曲 / 专辑")
+                    .frame(width: compact ? 24 : 30, alignment: .trailing)
+                Text(compact ? "歌曲 / 艺术家" : "歌曲 / 专辑")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text("艺术家")
-                    .frame(width: 132, alignment: .leading)
+                if !compact {
+                    Text("艺术家")
+                        .frame(width: 132, alignment: .leading)
+                }
                 Text("规格")
-                    .frame(width: 102, alignment: .leading)
+                    .frame(width: compact ? 88 : 102, alignment: .leading)
                 Text("播放时间")
-                    .frame(width: 82, alignment: .trailing)
+                    .frame(width: 76, alignment: .trailing)
                 Text("操作")
                     .frame(width: 50, alignment: .trailing)
             }
             .font(.system(size: 11, weight: .medium))
             .foregroundColor(palette.secondaryText)
-            .padding(.horizontal, 24)
+            .padding(.horizontal, compact ? 14 : 24)
             .padding(.vertical, 7)
 
-            Divider().opacity(0.18).padding(.horizontal, 24)
+            Divider().opacity(0.18).padding(.horizontal, compact ? 14 : 24)
 
             if entries.isEmpty {
                 VStack(spacing: 10) {
@@ -1081,6 +1701,7 @@ public struct PlayHistoryView: View {
                                 isPlaying: store.playbackState == .playing,
                                 isSelected: store.selectedTrackIDs.contains(track.id),
                                 palette: palette,
+                                compact: compact,
                                 onSingleClick: {
                                     let ids = NSEvent.modifierFlags.contains(.shift) ? queueTracks.map(\.id) : []
                                     store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
@@ -1129,6 +1750,7 @@ private struct PlayHistoryRowItemView: View {
     let isPlaying: Bool
     let isSelected: Bool
     let palette: SkinPalette
+    let compact: Bool
     let onSingleClick: () -> Void
     let onDoubleClick: () -> Void
     let onToggleFavorite: () -> Void
@@ -1151,7 +1773,7 @@ private struct PlayHistoryRowItemView: View {
                 }
             }
             .font(.system(size: 11, weight: isCurrent ? .bold : .regular, design: .monospaced))
-            .frame(width: 30, alignment: .trailing)
+            .frame(width: compact ? 24 : 30, alignment: .trailing)
 
             HStack(spacing: 10) {
                 AsyncArtworkView(
@@ -1166,7 +1788,7 @@ private struct PlayHistoryRowItemView: View {
                         .font(.system(size: 13, weight: isCurrent ? .semibold : .medium))
                         .foregroundColor(isCurrent ? palette.accent : palette.primaryText)
                         .lineLimit(1)
-                    Text(track.album)
+                    Text(compact ? "\(track.artist) · \(track.album)" : track.album)
                         .font(.system(size: 11))
                         .foregroundColor(palette.secondaryText)
                         .lineLimit(1)
@@ -1174,11 +1796,13 @@ private struct PlayHistoryRowItemView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(track.artist)
-                .font(.system(size: 12))
-                .foregroundColor(palette.secondaryText)
-                .lineLimit(1)
-                .frame(width: 132, alignment: .leading)
+            if !compact {
+                Text(track.artist)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .frame(width: 132, alignment: .leading)
+            }
 
             Text(track.specBadge)
                 .font(.system(size: 10, weight: track.isHiRes ? .semibold : .regular, design: .monospaced))
@@ -1188,13 +1812,13 @@ private struct PlayHistoryRowItemView: View {
                 .foregroundColor(track.isHiRes ? Color(hex: "#fbbf24") : palette.secondaryText)
                 .cornerRadius(5)
                 .lineLimit(1)
-                .frame(width: 102, alignment: .leading)
+                .frame(width: compact ? 88 : 102, alignment: .leading)
 
             Text(formatRelativePlayTime(entry.playedAt))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(palette.secondaryText)
                 .lineLimit(1)
-                .frame(width: 82, alignment: .trailing)
+                .frame(width: 76, alignment: .trailing)
 
             HStack(spacing: 8) {
                 Button(action: onAddToPlaylist) {
@@ -1267,6 +1891,7 @@ public struct LocalFolderBrowserView: View {
     @ObservedObject var store: TapeAmpStore
     public let rootFolderPath: String
     public let palette: SkinPalette
+    public var compact: Bool = false
 
     @State private var selectedSubfolderPath: String?
     @State private var loadedFolderTracks: [TrackRecord] = []
@@ -1321,14 +1946,7 @@ public struct LocalFolderBrowserView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button(action: { store.openBatchTagStudio(for: Array(displayTracks.prefix(200))) }) {
-                        Label("批量刮削标签", systemImage: "wand.and.stars")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(palette.accent)
-                    .controlSize(.small)
-                    .disabled(displayTracks.isEmpty)
+                    SongPageScrapeButton(store: store, tracks: displayTracks)
                 }
             }
             .padding(.horizontal, 14)
@@ -1354,8 +1972,8 @@ public struct LocalFolderBrowserView: View {
                 }
             }
 
-            // Full-width rich track table (non-compact! Artist + full Spec Badge + Actions!)
-            TrackListTableView(store: store, tracks: displayTracks, palette: palette, compact: false)
+            // Rich track table (adapts compactly inside hardware library wing!)
+            TrackListTableView(store: store, tracks: displayTracks, palette: palette, compact: compact)
                 .background(palette.cardSurface.opacity(0.3))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

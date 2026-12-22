@@ -108,6 +108,7 @@ private struct DesktopLyricsOverlayView: View {
 
 public struct MiniPlayerContentView: View {
     @ObservedObject var store: TapeAmpStore
+    @Environment(\.colorScheme) private var systemColorScheme
 
     public init(store: TapeAmpStore) {
         self.store = store
@@ -139,8 +140,12 @@ public struct MiniPlayerContentView: View {
     }
 
     private var modernMiniCapsule: some View {
+        let effScheme = store.resolvedColorScheme(systemScheme: systemColorScheme)
         let pal = SkinPalette.resolve(
             skin: store.activeSkin,
+            colorScheme: effScheme,
+            walkmanColorway: store.walkmanColorway,
+            cdPlayerStyle: store.cdPlayerStyle,
             ambientPrimary: store.ambientPrimaryColor,
             ambientAccent: store.ambientAccentColor,
             custom: store.customTheme
@@ -498,6 +503,12 @@ private struct MenuBarPopoverView: View {
 //    - Graded Level 1/2 Low-Memory Background + 0 Hz Occlusion Guard
 // ============================================================================
 
+/// Transparent borderless window that remains keyable & mainable for Option C floating hardware skins.
+private final class BorderlessKeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 @MainActor
 public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private enum PlayerWindowFamily: Hashable {
@@ -510,7 +521,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
         static func from(_ skin: SkinKind) -> PlayerWindowFamily {
             switch skin {
-            case .liquidLight, .liquidDark, .ambientGlow, .minimalPure: return .modern
+            case .liquidGlass, .ambientGlow: return .modern
             case .hifiStudio: return .hifi
             case .cassetteDeck: return .walkman
             case .cdPlayer: return .cdPlayer
@@ -521,19 +532,19 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private var store: TapeAmpStore!
-    private var playerWindow: NSWindow?
-    private var libraryWindow: NSWindow?
-    private var savedPlayerFrames: [PlayerWindowFamily: NSRect] = [:]
+    /// Single unified main window hosting all 8 non-Winamp skins (Modern Library+Immersive OR Hardware Deck+Option 2A Companion Console).
+    private var mainWindow: NSWindow?
+    private var savedCompactFrames: [PlayerWindowFamily: NSRect] = [:]
+    private var savedExpandedHardwareFrame: NSRect?
     private var currentPlayerFamily: PlayerWindowFamily?
-    private var savedLibraryWindowFrame: NSRect?
     private var savedMiniWindowOrigin: NSPoint?
 
     private var desktopLyricsController: DesktopLyricsPanelController!
     private var menuBarController: MenuBarStatusController!
     private var winampDockController: WinampDesktopDockController!
 
-    private var isPlayerCurrentlyOpen: Bool {
-        playerWindow != nil || winampDockController.isClusterVisible
+    private var isAnyPrimaryWindowOpen: Bool {
+        mainWindow != nil || winampDockController.isClusterVisible || winampDockController.isMediaLibraryOpen
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -555,13 +566,13 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         desktopLyricsController = DesktopLyricsPanelController(store: store)
         menuBarController = MenuBarStatusController(
             store: store,
-            onFocusPlayer: { [weak self] in self?.openOrFocusPlayerWindow() },
+            onFocusPlayer: { [weak self] in self?.openOrFocusMainWindow() },
             onToggleLibrary: { [weak self] in self?.toggleLibraryWindow() },
             onToggleMini: { [weak self] in self?.toggleMiniMode() },
             onOpenAudioSettings: { [weak self] in self?.openAudioSettings() }
         )
         winampDockController = WinampDesktopDockController(store: store) { [weak self] in
-            self?.handlePlayerClosed()
+            self?.handleWinampClusterClosed()
         }
 
         store.onToggleDesktopLyrics = { [weak self] visible in
@@ -577,13 +588,32 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             self?.toggleMiniMode()
         }
         store.onOpenLibraryWindow = { [weak self] in
-            self?.openOrFocusLibraryWindow()
+            self?.openLibraryView()
         }
         store.onToggleLibraryWindow = { [weak self] in
             self?.toggleLibraryWindow()
         }
         store.onFocusPlayerWindow = { [weak self] in
-            self?.openOrFocusPlayerWindow()
+            self?.openOrFocusMainWindow()
+        }
+        store.onHardwareLibraryExpandedChanged = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.adaptMainWindowForHardwareDockLayout(animated: true)
+            }
+        }
+        store.onHardwareDockLayoutChanged = { [weak self] in
+            DispatchQueue.main.async {
+                self?.adaptMainWindowForHardwareDockLayout(animated: true)
+            }
+        }
+        store.onHardwareWindowResizeDelta = { [weak self] dx, dy in
+            self?.resizeExpandedHardwareLibraryBy(dx: dx, dy: dy)
+        }
+        store.onMinimizeMainWindow = { [weak self] in
+            self?.mainWindow?.miniaturize(nil)
+        }
+        store.onCloseMainWindow = { [weak self] in
+            self?.closeMainWindowGracefully()
         }
         store.onSkinChanged = { [weak self] skin in
             DispatchQueue.main.async {
@@ -615,175 +645,374 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             object: NSApp
         )
 
-        // Launch behavior: always open independent Skinned Player Window.
-        // On first launch with 0 tracks in DB, ALSO open Standalone Library Window to guide folder import!
-        openOrFocusPlayerWindow()
+        // Launch behavior: ALWAYS a single cohesive skin experience (never a ghost dark modern window behind a retro skin!)
         let initialTrackCount = store.database.fetchStats().totalTracks
-        if initialTrackCount == 0 {
-            openOrFocusLibraryWindow()
+        if store.activeSkin == .winampClassic {
+            openOrFocusMainWindow()
+            if initialTrackCount == 0 {
+                openOrFocusWinampLibraryWindow()
+            }
+        } else {
+            if store.activeSkin.isSingleWindowHardware && initialTrackCount == 0 {
+                store.isHardwareLibraryExpanded = true
+            }
+            openOrFocusMainWindow()
         }
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    // MARK: - Independent Skinned Desktop Player Window (`⌘1`)
+    // MARK: - Unified Single Main Window (`⌘1`)
 
     public func openOrFocusMainWindow() {
-        openOrFocusPlayerWindow()
-    }
-
-    public func openOrFocusPlayerWindow() {
         let skin = store.activeSkin
         let family = PlayerWindowFamily.from(skin)
 
         if skin == .winampClassic {
+            closeUnifiedMainWindow(saveFrame: true)
             if !winampDockController.isClusterVisible {
-                if libraryWindow == nil {
+                if !winampDockController.isMediaLibraryOpen {
                     store.exitBackgroundLowMemoryMode()
                 } else {
-                    store.isPlayerWindowVisible = true
+                    store.isMainWindowVisible = true
                     store.isWindowOccluded = false
                     store.updateMeterActivation()
                 }
             } else if store.isMiniPlayerVisible {
                 winampDockController.toggleShadeMiniMode()
             }
-            let center = savedPlayerFrames[.modern].map { NSPoint(x: $0.midX, y: $0.midY) }
+            let center = savedCompactFrames[.modern].map { NSPoint(x: $0.midX, y: $0.midY) }
             winampDockController.showCluster(anchorCenter: center)
             currentPlayerFamily = .winamp
             return
         }
 
-        if let win = playerWindow {
+        closeWinampLibraryWindow()
+        if winampDockController.isClusterVisible {
+            winampDockController.hideCluster()
+        }
+
+        if let win = mainWindow {
             if store.isMiniPlayerVisible {
                 exitMiniMode(for: win)
             }
             if win.isMiniaturized { win.deminiaturize(nil) }
             win.makeKeyAndOrderFront(nil)
-            store.isPlayerWindowVisible = true
+            store.isMainWindowVisible = true
             store.isWindowOccluded = !win.occlusionState.contains(.visible)
+            store.updateMeterActivation()
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
         store.isMiniPlayerVisible = false
-        if libraryWindow == nil {
-            store.exitBackgroundLowMemoryMode()
-        } else {
-            store.isPlayerWindowVisible = true
-            store.isWindowOccluded = false
-            store.updateMeterActivation()
-        }
+        store.exitBackgroundLowMemoryMode()
+        store.prepareLibraryWindowForDisplay()
 
-        let defaultSize = skin.defaultPlayerWindowSize
-        let initialFrame = savedPlayerFrames[family] ?? NSRect(origin: .zero, size: defaultSize)
-        let win = NSWindow(
-            contentRect: initialFrame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        win.title = "TapeAmp"
-        win.titleVisibility = .hidden
-        win.titlebarAppearsTransparent = true
-        win.minSize = skin.minPlayerWindowSize
-        win.isReleasedWhenClosed = false
-        win.delegate = self
+        let isExpandedHardware = skin.isSingleWindowHardware && store.isHardwareLibraryExpanded
+        let initialFrame = computeFrameForMainWindow(skin: skin, family: family, expandedHardwareWing: isExpandedHardware, anchorScreen: NSScreen.main)
+        let minSize = computeMinSize(skin: skin, expandedHardwareWing: isExpandedHardware)
+
+        let win: NSWindow
+        if skin.isSingleWindowHardware {
+            // Option C: Borderless transparent floating hardware chassis + magnetic dual-bay peripheral!
+            let bw = BorderlessKeyableWindow(
+                contentRect: initialFrame,
+                styleMask: [.borderless, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            bw.title = "TapeAmp"
+            bw.isOpaque = false
+            bw.backgroundColor = .clear
+            bw.hasShadow = false // Authentic per-module shadows rendered directly in SwiftUI!
+            bw.isMovableByWindowBackground = true
+            bw.isReleasedWhenClosed = false
+            bw.delegate = self
+            win = bw
+        } else {
+            let tw = NSWindow(
+                contentRect: initialFrame,
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            tw.title = "TapeAmp"
+            tw.titleVisibility = .hidden
+            tw.titlebarAppearsTransparent = true
+            tw.minSize = minSize
+            tw.isReleasedWhenClosed = false
+            tw.delegate = self
+            win = tw
+        }
 
         let hosting = NSHostingController(rootView: PlayerDeckRootView(store: store))
         // CRITICAL macOS performance guard: stop NSHostingController from re-running full-tree sizeThatFits on every child state change!
         hosting.sizingOptions = []
         hosting.view.frame = NSRect(origin: .zero, size: initialFrame.size)
+        if skin.isSingleWindowHardware {
+            hosting.view.wantsLayer = true
+            hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        }
         win.contentViewController = hosting
         win.setFrame(initialFrame, display: true)
-        if savedPlayerFrames[family] == nil {
+        if savedCompactFrames[family] == nil && (!isExpandedHardware || savedExpandedHardwareFrame == nil) {
             win.center()
         }
         win.makeKeyAndOrderFront(nil)
-        playerWindow = win
+        mainWindow = win
         currentPlayerFamily = family
-        store.isPlayerWindowVisible = true
+        store.isMainWindowVisible = true
+        store.isLibraryWindowVisible = skin.isModernDeck || store.isHardwareLibraryExpanded
         store.isWindowOccluded = false
+        store.updateMeterActivation()
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    // MARK: - Standalone macOS Native Library Manager Window (`⌘L`)
-
-    public func openOrFocusLibraryWindow() {
-        if let win = libraryWindow {
-            if win.isMiniaturized { win.deminiaturize(nil) }
-            win.makeKeyAndOrderFront(nil)
-            store.isLibraryWindowVisible = true
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        store.prepareLibraryWindowForDisplay()
-
-        let defaultSize = NSSize(width: 1220, height: 760)
-        let initialFrame = savedLibraryWindowFrame ?? NSRect(origin: .zero, size: defaultSize)
-        let win = NSWindow(
-            contentRect: initialFrame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        win.title = "TapeAmp 曲库"
-        win.titleVisibility = .hidden
-        win.titlebarAppearsTransparent = true
-        win.minSize = NSSize(width: 940, height: 600)
-        win.isReleasedWhenClosed = false
-        win.delegate = self
-
-        let hosting = NSHostingController(rootView: LibraryWindowView(store: store))
-        hosting.sizingOptions = []
-        hosting.view.frame = NSRect(origin: .zero, size: initialFrame.size)
-        win.contentViewController = hosting
-        win.setFrame(initialFrame, display: true)
-        if savedLibraryWindowFrame == nil {
-            win.center()
-        }
-        win.makeKeyAndOrderFront(nil)
-        libraryWindow = win
-        store.isLibraryWindowVisible = true
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    public func toggleLibraryWindow() {
-        if let win = libraryWindow {
-            if win.isVisible && !win.isMiniaturized {
-                closeLibraryWindow(win)
-            } else {
-                openOrFocusLibraryWindow()
-            }
-        } else {
-            openOrFocusLibraryWindow()
-        }
-    }
-
-    private func closeLibraryWindow(_ win: NSWindow) {
-        savedLibraryWindowFrame = win.frame
-        win.orderOut(nil)
-        win.contentViewController = nil
-        libraryWindow = nil
-        store.releaseLibraryViewMemory()
-        if !isPlayerCurrentlyOpen {
+    private func closeMainWindowGracefully() {
+        guard mainWindow != nil else { return }
+        closeUnifiedMainWindow(saveFrame: true)
+        if !isAnyPrimaryWindowOpen {
             store.enterBackgroundLowMemoryMode()
         }
     }
 
-    private func handlePlayerClosed() {
-        store.isPlayerWindowVisible = false
-        if libraryWindow == nil {
+    public func openOrFocusPlayerWindow() {
+        openOrFocusMainWindow()
+    }
+
+    // MARK: - Library Open / Toggle (`⌘L`)
+
+    public func openLibraryView() {
+        if store.activeSkin == .winampClassic {
+            openOrFocusWinampLibraryWindow()
+            return
+        }
+        if mainWindow == nil {
+            if store.activeSkin.isSingleWindowHardware {
+                store.isHardwarePeripheralHidden = false
+                store.isHardwareLibraryExpanded = true
+            }
+            openOrFocusMainWindow()
+            return
+        }
+        if store.isMiniPlayerVisible, let win = mainWindow {
+            exitMiniMode(for: win)
+        }
+        if store.activeSkin.isModernDeck {
+            if store.showImmersiveView {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    store.showImmersiveView = false
+                }
+            }
+        } else {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if store.isHardwarePeripheralHidden {
+                    store.isHardwarePeripheralHidden = false
+                }
+                if !store.isHardwareLibraryExpanded {
+                    store.isHardwareLibraryExpanded = true
+                }
+            }
+        }
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func toggleLibraryWindow() {
+        if store.activeSkin == .winampClassic {
+            winampDockController.toggleMediaLibrary()
+            return
+        }
+
+        if mainWindow == nil {
+            if store.activeSkin.isSingleWindowHardware {
+                store.isHardwarePeripheralHidden = false
+                store.isHardwareLibraryExpanded = true
+            }
+            openOrFocusMainWindow()
+            return
+        }
+        if store.isMiniPlayerVisible, let win = mainWindow {
+            exitMiniMode(for: win)
+        }
+
+        if store.activeSkin.isModernDeck {
+            if store.showImmersiveView {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    store.showImmersiveView = false
+                }
+            }
+            mainWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            // 6 Single-Window Hardware Skins: restore Solo mode if hidden, else toggle Option 2A horizontal dual-column Library!
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if store.isHardwarePeripheralHidden {
+                    store.isHardwarePeripheralHidden = false
+                    store.isHardwareLibraryExpanded = true
+                } else {
+                    store.isHardwareLibraryExpanded.toggle()
+                }
+            }
+        }
+    }
+
+    // MARK: - Winamp 6th Borderless Magnetic Media Library Module (`ML`)
+
+    private func openOrFocusWinampLibraryWindow() {
+        guard store.activeSkin == .winampClassic else { return }
+        if !winampDockController.isClusterVisible && !winampDockController.isMediaLibraryOpen {
+            store.exitBackgroundLowMemoryMode()
+        }
+        winampDockController.openOrFocusMediaLibrary()
+    }
+
+    private func closeWinampLibraryWindow() {
+        winampDockController.closeMediaLibrary()
+        if !isAnyPrimaryWindowOpen {
+            store.enterBackgroundLowMemoryMode()
+        }
+    }
+
+    private func closeUnifiedMainWindow(saveFrame: Bool) {
+        guard let win = mainWindow else { return }
+        if saveFrame {
+            if store.isMiniPlayerVisible {
+                savedMiniWindowOrigin = win.frame.origin
+                store.isMiniPlayerVisible = false
+            } else if let family = currentPlayerFamily {
+                if store.activeSkin.isSingleWindowHardware && store.isHardwareLibraryExpanded {
+                    savedExpandedHardwareFrame = win.frame
+                } else {
+                    savedCompactFrames[family] = win.frame
+                }
+            }
+        }
+        win.orderOut(nil)
+        win.contentViewController = nil
+        mainWindow = nil
+        store.isMainWindowVisible = false
+        if store.activeSkin != .winampClassic {
+            store.isLibraryWindowVisible = false
+        }
+    }
+
+    private func handleWinampClusterClosed() {
+        store.isMainWindowVisible = false
+        if !winampDockController.isMediaLibraryOpen {
             store.enterBackgroundLowMemoryMode()
         }
     }
 
     private func openAudioSettings() {
-        if !isPlayerCurrentlyOpen && libraryWindow == nil {
-            openOrFocusPlayerWindow()
+        if !isAnyPrimaryWindowOpen {
+            openOrFocusMainWindow()
         }
         store.showAudioSettingsSheet = true
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Option 2A Borderless Hardware Three-State Geometry (Zero Hinge · Left-Anchored!)
+
+    private func computeBorderlessHardwareSize(for skin: SkinKind, screen: NSScreen? = nil) -> NSSize {
+        let margin = skin.hardwareShadowMargin
+        let chassis = skin.soloHardwareChassisSize
+        let screenW = (screen ?? mainWindow?.screen ?? NSScreen.main)?.visibleFrame.width ?? 1512
+        if abs(store.activeHardwareScreenWidth - screenW) > 1 {
+            store.activeHardwareScreenWidth = screenW
+        }
+
+        let contentW: CGFloat
+        let contentH: CGFloat
+
+        if store.isHardwarePeripheralHidden {
+            contentW = chassis.width
+            contentH = chassis.height
+        } else if store.isHardwareLibraryExpanded {
+            let baseExpanded = skin.expandedLibraryPeripheralSize(forScreenWidth: screenW)
+            let periphW = max(780, baseExpanded.width + store.hardwareLibraryExtraWidth)
+            let periphH = max(468, baseExpanded.height + store.hardwareLibraryExtraHeight)
+            contentW = chassis.width + skin.hardwareCompanionGap + periphW
+            contentH = max(chassis.height, periphH)
+        } else {
+            let periph = skin.compactPeripheralSize
+            contentW = chassis.width + skin.hardwareCompanionGap + periph.width
+            contentH = max(chassis.height, periph.height)
+        }
+        return NSSize(width: ceil(contentW + margin * 2), height: ceil(contentH + margin * 2))
+    }
+
+    private func adaptMainWindowForHardwareDockLayout(animated: Bool) {
+        guard store.activeSkin.isSingleWindowHardware,
+              !store.isMiniPlayerVisible,
+              let win = mainWindow else { return }
+        let skin = store.activeSkin
+        let targetSize = computeBorderlessHardwareSize(for: skin, screen: win.screen)
+        // Anchor left hardware top-left position rock-solid while expanding/retracting right companion console!
+        let targetOrigin = NSPoint(
+            x: win.frame.minX,
+            y: win.frame.maxY - targetSize.height
+        )
+        let clamped = clampFrameToScreen(NSRect(origin: targetOrigin, size: targetSize), screen: win.screen)
+        win.setFrame(clamped, display: true, animate: animated)
+    }
+
+    private func resizeExpandedHardwareLibraryBy(dx: CGFloat, dy: CGFloat) {
+        guard store.activeSkin.isSingleWindowHardware,
+              store.isHardwareLibraryExpanded,
+              !store.isMiniPlayerVisible,
+              let win = mainWindow else { return }
+        let skin = store.activeSkin
+        let visible = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 915)
+        let baseExpanded = skin.expandedLibraryPeripheralSize(forScreenWidth: visible.width)
+        let margin2 = skin.hardwareShadowMargin * 2
+        let maxExtraW = max(0, visible.width - skin.soloHardwareChassisSize.width - skin.hardwareCompanionGap - baseExpanded.width - margin2 - 24)
+        let minExtraW = 780 - baseExpanded.width
+        let maxExtraH = max(0, visible.height - baseExpanded.height - margin2 - 24)
+        let minExtraH = 468 - baseExpanded.height
+
+        let nextW = max(minExtraW, min(maxExtraW, store.hardwareLibraryExtraWidth + dx))
+        let nextH = max(minExtraH, min(maxExtraH, store.hardwareLibraryExtraHeight + dy))
+        if abs(nextW - store.hardwareLibraryExtraWidth) > 0.5 || abs(nextH - store.hardwareLibraryExtraHeight) > 0.5 {
+            store.hardwareLibraryExtraWidth = nextW
+            store.hardwareLibraryExtraHeight = nextH
+            adaptMainWindowForHardwareDockLayout(animated: false)
+        }
+    }
+
+    private func computeMinSize(skin: SkinKind, expandedHardwareWing: Bool) -> NSSize {
+        if skin.isSingleWindowHardware {
+            return computeBorderlessHardwareSize(for: skin)
+        }
+        return skin.minPlayerWindowSize
+    }
+
+    private func computeFrameForMainWindow(
+        skin: SkinKind,
+        family: PlayerWindowFamily,
+        expandedHardwareWing: Bool,
+        anchorScreen: NSScreen?
+    ) -> NSRect {
+        let visible = anchorScreen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 915)
+        if skin.isSingleWindowHardware {
+            let sz = computeBorderlessHardwareSize(for: skin, screen: anchorScreen)
+            if let saved = savedCompactFrames[family] {
+                let origin = NSPoint(x: saved.minX, y: saved.maxY - sz.height)
+                return clampFrameToScreen(NSRect(origin: origin, size: sz), screen: anchorScreen)
+            }
+            return clampFrameToScreen(
+                NSRect(x: visible.midX - sz.width / 2, y: visible.midY - sz.height / 2, width: sz.width, height: sz.height),
+                screen: anchorScreen
+            )
+        }
+        if let saved = savedCompactFrames[family] {
+            return clampFrameToScreen(saved, screen: anchorScreen)
+        }
+        let sz = skin.defaultPlayerWindowSize
+        return clampFrameToScreen(
+            NSRect(x: visible.midX - sz.width / 2, y: visible.midY - sz.height / 2, width: sz.width, height: sz.height),
+            screen: anchorScreen
+        )
     }
 
     // MARK: - Skin Transition & Per-Family Window Sizing
@@ -791,54 +1020,94 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private func handleSkinChanged(_ skin: SkinKind) {
         let newFamily = PlayerWindowFamily.from(skin)
 
+        // Switching TO Winamp 5-module cluster
         if skin == .winampClassic {
-            var anchorCenter: NSPoint? = savedPlayerFrames[.modern].map { NSPoint(x: $0.midX, y: $0.midY) }
-            if let win = playerWindow {
-                if !store.isMiniPlayerVisible, let prev = currentPlayerFamily {
-                    savedPlayerFrames[prev] = win.frame
-                    anchorCenter = NSPoint(x: win.frame.midX, y: win.frame.midY)
-                }
-                win.orderOut(nil)
-                win.contentViewController = nil
-                playerWindow = nil
+            var anchorCenter: NSPoint? = savedCompactFrames[.modern].map { NSPoint(x: $0.midX, y: $0.midY) }
+            if let win = mainWindow {
+                anchorCenter = NSPoint(x: win.frame.midX, y: win.frame.midY)
+                closeUnifiedMainWindow(saveFrame: true)
             }
+            store.isHardwareLibraryExpanded = false
+            store.showImmersiveView = false
             store.isMiniPlayerVisible = false
             currentPlayerFamily = .winamp
             winampDockController.showCluster(anchorCenter: anchorCenter)
-        } else {
-            if winampDockController.isClusterVisible {
-                winampDockController.hideCluster()
-                openOrFocusPlayerWindow()
-            } else if store.isMiniPlayerVisible {
-                currentPlayerFamily = newFamily
-                adaptMiniWindowSizeIfNeeded(for: skin)
-            } else if let win = playerWindow {
-                if let prev = currentPlayerFamily, prev != newFamily {
-                    savedPlayerFrames[prev] = win.frame
-                    let targetFrame: NSRect
-                    if let saved = savedPlayerFrames[newFamily] {
-                        targetFrame = clampFrameToScreen(saved, screen: win.screen)
-                    } else {
-                        let newSize = skin.defaultPlayerWindowSize
-                        let centered = NSRect(
-                            x: win.frame.midX - newSize.width / 2,
-                            y: win.frame.midY - newSize.height / 2,
-                            width: newSize.width,
-                            height: newSize.height
-                        )
-                        targetFrame = clampFrameToScreen(centered, screen: win.screen)
-                    }
-                    win.minSize = skin.minPlayerWindowSize
-                    win.setFrame(targetFrame, display: true, animate: true)
-                } else {
-                    win.minSize = skin.minPlayerWindowSize
-                }
-                currentPlayerFamily = newFamily
-            } else {
-                currentPlayerFamily = newFamily
-                openOrFocusPlayerWindow()
-            }
+            return
         }
+
+        // Leaving Winamp -> hide Winamp cluster & Winamp ML window cleanly
+        closeWinampLibraryWindow()
+        if winampDockController.isClusterVisible {
+            winampDockController.hideCluster()
+        }
+
+        if skin.isModernDeck {
+            if store.isHardwareLibraryExpanded {
+                store.isHardwareLibraryExpanded = false
+            }
+            store.isLibraryWindowVisible = true
+        } else {
+            store.showImmersiveView = false
+            store.isLibraryWindowVisible = store.isHardwareLibraryExpanded
+        }
+
+        // If already in Mini Mode, simply adapt mini size cleanly
+        if store.isMiniPlayerVisible, let win = mainWindow {
+            currentPlayerFamily = newFamily
+            adaptMiniWindowSizeIfNeeded(for: skin)
+            win.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        if let win = mainWindow {
+            let needsBorderless = skin.isSingleWindowHardware
+            let currentlyBorderless = (win is BorderlessKeyableWindow)
+            if needsBorderless != currentlyBorderless {
+                // Swap cleanly between Standard Titled Modern Window <-> Transparent Borderless Hardware Window!
+                let anchorCenter = NSPoint(x: win.frame.midX, y: win.frame.midY)
+                let screen = win.screen
+                closeUnifiedMainWindow(saveFrame: true)
+                currentPlayerFamily = newFamily
+                openOrFocusMainWindow()
+                if let recreated = mainWindow {
+                    let sz = recreated.frame.size
+                    let centered = clampFrameToScreen(
+                        NSRect(x: anchorCenter.x - sz.width / 2, y: anchorCenter.y - sz.height / 2, width: sz.width, height: sz.height),
+                        screen: screen
+                    )
+                    recreated.setFrame(centered, display: true)
+                }
+            } else if needsBorderless {
+                // Borderless Hardware -> Borderless Hardware: smoothly adapt to the new skin's exact silhouette size!
+                let targetSize = computeBorderlessHardwareSize(for: skin, screen: win.screen)
+                let targetFrame = clampFrameToScreen(
+                    NSRect(x: win.frame.minX, y: win.frame.maxY - targetSize.height, width: targetSize.width, height: targetSize.height),
+                    screen: win.screen
+                )
+                win.setFrame(targetFrame, display: true, animate: true)
+                currentPlayerFamily = newFamily
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+                store.isMainWindowVisible = true
+                store.isWindowOccluded = !win.occlusionState.contains(.visible)
+                store.updateMeterActivation()
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                let expanded = false
+                win.minSize = computeMinSize(skin: skin, expandedHardwareWing: expanded)
+                currentPlayerFamily = newFamily
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+                store.isMainWindowVisible = true
+                store.isWindowOccluded = !win.occlusionState.contains(.visible)
+                store.updateMeterActivation()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        } else {
+            currentPlayerFamily = newFamily
+            openOrFocusMainWindow()
+        }
+        store.ensureAlbumsLoadedForRackSkinIfNeeded()
     }
 
     private func clampFrameToScreen(_ frame: NSRect, screen: NSScreen?) -> NSRect {
@@ -851,7 +1120,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         return r
     }
 
-    // MARK: - Single-Window Smooth Mini-Mode Morph (All 11 Skins!)
+    // MARK: - Single-Window Smooth Mini-Mode Morph (All 9 Skins!)
 
     private func preferredMiniSize(for skin: SkinKind) -> NSSize {
         switch skin {
@@ -871,15 +1140,15 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     public func toggleMiniMode() {
         if store.activeSkin == .winampClassic {
             if !winampDockController.isClusterVisible {
-                openOrFocusPlayerWindow()
+                openOrFocusMainWindow()
             }
             winampDockController.toggleShadeMiniMode()
             return
         }
-        if playerWindow == nil {
-            openOrFocusPlayerWindow()
+        if mainWindow == nil {
+            openOrFocusMainWindow()
         }
-        guard let win = playerWindow else { return }
+        guard let win = mainWindow else { return }
         if store.isMiniPlayerVisible {
             exitMiniMode(for: win)
         } else {
@@ -893,7 +1162,11 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             return
         }
         let family = PlayerWindowFamily.from(store.activeSkin)
-        savedPlayerFrames[family] = win.frame
+        if store.activeSkin.isSingleWindowHardware && store.isHardwareLibraryExpanded {
+            savedExpandedHardwareFrame = win.frame
+        } else {
+            savedCompactFrames[family] = win.frame
+        }
         let targetSize = preferredMiniSize(for: store.activeSkin)
         let visible = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
@@ -926,30 +1199,24 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         savedMiniWindowOrigin = win.frame.origin
         let skin = store.activeSkin
         let family = PlayerWindowFamily.from(skin)
-        let visible = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let defaultSize = skin.defaultPlayerWindowSize
-        var targetFrame = savedPlayerFrames[family] ?? NSRect(
-            x: visible.midX - defaultSize.width / 2,
-            y: visible.midY - defaultSize.height / 2,
-            width: defaultSize.width,
-            height: defaultSize.height
-        )
-        let minSz = skin.minPlayerWindowSize
-        targetFrame.size.width = max(minSz.width, targetFrame.size.width)
-        targetFrame.size.height = max(minSz.height, targetFrame.size.height)
-        if !visible.intersects(targetFrame) {
-            targetFrame.origin = NSPoint(
-                x: visible.midX - targetFrame.width / 2,
-                y: visible.midY - targetFrame.height / 2
-            )
-        }
+        let expanded = skin.isSingleWindowHardware && store.isHardwareLibraryExpanded
+        let targetFrame = computeFrameForMainWindow(skin: skin, family: family, expandedHardwareWing: expanded, anchorScreen: win.screen)
+        let minSz = computeMinSize(skin: skin, expandedHardwareWing: expanded)
 
         win.level = .normal
-        win.isMovableByWindowBackground = false
-        win.minSize = minSz
         win.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        win.styleMask.insert(.resizable)
-        setTrafficLightsHidden(false, on: win)
+        if win is BorderlessKeyableWindow {
+            win.isMovableByWindowBackground = true
+            win.minSize = NSSize(width: 240, height: 240)
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.hasShadow = false
+        } else {
+            win.isMovableByWindowBackground = false
+            win.minSize = minSz
+            win.styleMask.insert(.resizable)
+            setTrafficLightsHidden(false, on: win)
+        }
         store.isMiniPlayerVisible = false
 
         win.setFrame(targetFrame, display: true, animate: true)
@@ -958,7 +1225,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func adaptMiniWindowSizeIfNeeded(for skin: SkinKind) {
-        guard store.isMiniPlayerVisible, let win = playerWindow else { return }
+        guard store.isMiniPlayerVisible, let win = mainWindow else { return }
         let targetSize = preferredMiniSize(for: skin)
         let origin = NSPoint(
             x: win.frame.maxX - targetSize.width,
@@ -979,7 +1246,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     // MARK: - Energy Hard Rule #1: Occlusion & Window Lifecycle Delegates
 
     public func windowDidChangeOcclusionState(_ notification: Notification) {
-        guard let win = notification.object as? NSWindow, win === playerWindow else { return }
+        guard let win = notification.object as? NSWindow, win === mainWindow else { return }
         let occluded = !win.occlusionState.contains(.visible)
         if store.isWindowOccluded != occluded {
             store.isWindowOccluded = occluded
@@ -987,12 +1254,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     public func windowDidMiniaturize(_ notification: Notification) {
-        guard let win = notification.object as? NSWindow, win === playerWindow else { return }
+        guard let win = notification.object as? NSWindow, win === mainWindow else { return }
         if !store.isWindowOccluded { store.isWindowOccluded = true }
     }
 
     public func windowDidDeminiaturize(_ notification: Notification) {
-        guard let win = notification.object as? NSWindow, win === playerWindow else { return }
+        guard let win = notification.object as? NSWindow, win === mainWindow else { return }
         let occluded = !win.occlusionState.contains(.visible)
         if store.isWindowOccluded != occluded {
             store.isWindowOccluded = occluded
@@ -1006,7 +1273,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     @objc private func handleAppDidUnhide() {
         if store.activeSkin == .winampClassic {
             store.isWindowOccluded = !winampDockController.isClusterVisible
-        } else if let win = playerWindow {
+        } else if let win = mainWindow {
             let occluded = !win.occlusionState.contains(.visible)
             if store.isWindowOccluded != occluded {
                 store.isWindowOccluded = occluded
@@ -1019,26 +1286,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         store.syncVolumeFromSystem()
     }
 
-    /// Closing Library window releases ONLY library RAM without touching Player.
-    /// Closing Player window keeps audio playing silently; ONLY when BOTH windows are closed do we enter full low-memory mode!
+    /// Closing main window keeps audio playing silently in low-memory background mode (~20 MB RSS).
+    /// Clicking Dock icon restores the window cleanly.
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender === libraryWindow {
-            closeLibraryWindow(sender)
-            return false
-        }
-        if sender === playerWindow {
-            if !store.isMiniPlayerVisible {
-                if let family = currentPlayerFamily {
-                    savedPlayerFrames[family] = sender.frame
-                }
-            } else {
-                savedMiniWindowOrigin = sender.frame.origin
-                store.isMiniPlayerVisible = false
-            }
-            sender.orderOut(nil)
-            sender.contentViewController = nil
-            playerWindow = nil
-            handlePlayerClosed()
+        if sender === mainWindow {
+            closeUnifiedMainWindow(saveFrame: true)
+            store.enterBackgroundLowMemoryMode()
             return false
         }
         return true
@@ -1046,7 +1299,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag || store.isMiniPlayerVisible {
-            openOrFocusPlayerWindow()
+            openOrFocusMainWindow()
         }
         return true
     }
@@ -1066,7 +1319,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func menuFocusPlayer() {
-        openOrFocusPlayerWindow()
+        openOrFocusMainWindow()
     }
 
     @objc private func menuOpenAudioSettings() {
@@ -1084,15 +1337,23 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func menuToggleSkinPopover() {
-        if NSApp.keyWindow === libraryWindow {
-            store.librarySkinPopoverToggleToken &+= 1
-        } else if store.activeSkin == .winampClassic && winampDockController.isClusterVisible {
+        if store.activeSkin == .winampClassic && winampDockController.isClusterVisible {
             winampDockController.toggleSkinPopover()
-        } else {
-            if playerWindow == nil {
-                openOrFocusPlayerWindow()
+        } else if store.activeSkin.isModernDeck {
+            if mainWindow == nil || store.isMiniPlayerVisible {
+                openOrFocusMainWindow()
             }
-            store.showSkinPopover.toggle()
+            store.librarySkinPopoverToggleToken &+= 1
+        } else {
+            if mainWindow == nil || store.isMiniPlayerVisible {
+                openOrFocusMainWindow()
+            }
+            if store.isHardwarePeripheralHidden {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    store.isHardwarePeripheralHidden = false
+                }
+            }
+            store.librarySkinPopoverToggleToken &+= 1
         }
     }
 
@@ -1101,10 +1362,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func menuFocusSearch() {
-        if NSApp.keyWindow === libraryWindow {
-            store.searchFocusToken &+= 1
-        } else if store.activeSkin == .winampClassic && winampDockController.isClusterVisible {
-            winampDockController.focusPlaylistSearch()
+        if store.activeSkin == .winampClassic {
+            winampDockController.focusMediaLibrarySearch()
         } else {
             store.searchFocusToken &+= 1
         }

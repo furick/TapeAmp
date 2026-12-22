@@ -22,6 +22,13 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
     private var lastKnownJackConnected: UInt32?
     private var systemListenersInstalled = false
 
+    private struct RegisteredListener {
+        var address: AudioObjectPropertyAddress
+        let block: AudioObjectPropertyListenerBlock
+    }
+    private var deviceListeners: [AudioDeviceID: [RegisteredListener]] = [:]
+    private let deviceMonitorQueue = DispatchQueue(label: "com.tapeamp.coreaudio.activewatch", qos: .userInteractive)
+
     public init() {
         loadProfiles()
     }
@@ -81,6 +88,41 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
         var devID: AudioDeviceID = kAudioObjectUnknown
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
+        return devID
+    }
+
+    /// Lightweight UID -> AudioDeviceID lookup without enumerating every device's physical formats.
+    public func deviceID(forUID uid: String) -> AudioDeviceID? {
+        guard !uid.isEmpty else { return nil }
+        var cfUIDRef: Unmanaged<CFString>? = Unmanaged.passUnretained(uid as CFString)
+        var devID: AudioDeviceID = kAudioObjectUnknown
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status: OSStatus = withUnsafeMutablePointer(to: &cfUIDRef) { uidPtr in
+            withUnsafeMutablePointer(to: &devID) { devPtr in
+                var translation = AudioValueTranslation(
+                    mInputData: uidPtr,
+                    mInputDataSize: UInt32(MemoryLayout<Unmanaged<CFString>?>.size),
+                    mOutputData: devPtr,
+                    mOutputDataSize: UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                var size = UInt32(MemoryLayout<AudioValueTranslation>.size)
+                return AudioObjectGetPropertyData(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &addr,
+                    0,
+                    nil,
+                    &size,
+                    &translation
+                )
+            }
+        }
+        guard status == noErr, devID != kAudioObjectUnknown, hasOutputStreams(devID) else {
+            return nil
+        }
         return devID
     }
 
@@ -190,8 +232,27 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
         }
     }
 
+    private func isMonitoredDevice(_ devID: AudioDeviceID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return monitoredDeviceID == devID
+    }
+
+    private func addTrackedListener(
+        for devID: AudioDeviceID,
+        address: AudioObjectPropertyAddress,
+        block: @escaping AudioObjectPropertyListenerBlock
+    ) {
+        var mutableAddr = address
+        let status = AudioObjectAddPropertyListenerBlock(devID, &mutableAddr, deviceMonitorQueue, block)
+        guard status == noErr else { return }
+        lock.lock()
+        deviceListeners[devID, default: []].append(RegisteredListener(address: mutableAddr, block: block))
+        lock.unlock()
+    }
+
     private func installDeviceListeners(for devID: AudioDeviceID) {
-        let queue = DispatchQueue(label: "com.tapeamp.coreaudio.activewatch", qos: .userInteractive)
+        removeDeviceListeners(for: devID)
 
         // Watch DeviceIsAlive (USB DAC unplug)
         var aliveAddr = AudioObjectPropertyAddress(
@@ -200,8 +261,8 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         if AudioObjectHasProperty(devID, &aliveAddr) {
-            AudioObjectAddPropertyListenerBlock(devID, &aliveAddr, queue) { [weak self] _, _ in
-                guard let self else { return }
+            addTrackedListener(for: devID, address: aliveAddr) { [weak self] _, _ in
+                guard let self, self.isMonitoredDevice(devID) else { return }
                 var alive: UInt32 = 1
                 var size = UInt32(MemoryLayout<UInt32>.size)
                 var a = aliveAddr
@@ -225,8 +286,8 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
                 lastKnownJackConnected = connected
                 lock.unlock()
             }
-            AudioObjectAddPropertyListenerBlock(devID, &jackAddr, queue) { [weak self] _, _ in
-                guard let self else { return }
+            addTrackedListener(for: devID, address: jackAddr) { [weak self] _, _ in
+                guard let self, self.isMonitoredDevice(devID) else { return }
                 var nowConnected: UInt32 = 0
                 var size = UInt32(MemoryLayout<UInt32>.size)
                 var a = jackAddr
@@ -242,42 +303,44 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             }
         }
 
-        // Watch macOS system volume on BOTH VirtualMainVolume AND VolumeScalar (ch 0/1/2) AND Mute!
-        // On Apple Silicon MacBooks, F11/F12 may notify VolumeScalar while VirtualMainVolume holds the exact HUD fraction.
+        // Watch macOS system volume on VirtualMainVolume, VolumeScalar (main + stereo pair), and Mute.
+        // Every callback guards `isMonitoredDevice(devID)` and reads canonical `getHardwareVolume(devID)` (VirtualMainVolume-first).
         var virtualVolAddr = AudioObjectPropertyAddress(
             mSelector: AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
             mScope: kAudioObjectPropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
         if AudioObjectHasProperty(devID, &virtualVolAddr) {
-            AudioObjectAddPropertyListenerBlock(devID, &virtualVolAddr, queue) { [weak self] _, _ in
-                guard let self, let v = self.getHardwareVolume(devID) else { return }
+            addTrackedListener(for: devID, address: virtualVolAddr) { [weak self] _, _ in
+                guard let self, self.isMonitoredDevice(devID), let v = self.getHardwareVolume(devID) else { return }
                 self.onHardwareVolumeChanged?(v)
             }
         }
-        for ch: UInt32 in [0, 1, 2] {
+
+        let channelsToWatch = volumeCandidateChannels(for: devID)
+        for ch in channelsToWatch {
             var volAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyVolumeScalar,
                 mScope: kAudioObjectPropertyScopeOutput,
                 mElement: ch
             )
             if AudioObjectHasProperty(devID, &volAddr) {
-                AudioObjectAddPropertyListenerBlock(devID, &volAddr, queue) { [weak self] _, _ in
-                    guard let self, let v = self.getHardwareVolume(devID) else { return }
+                addTrackedListener(for: devID, address: volAddr) { [weak self] _, _ in
+                    guard let self, self.isMonitoredDevice(devID), let v = self.getHardwareVolume(devID) else { return }
                     self.onHardwareVolumeChanged?(v)
                 }
             }
-        }
 
-        var muteAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(devID, &muteAddr) {
-            AudioObjectAddPropertyListenerBlock(devID, &muteAddr, queue) { [weak self] _, _ in
-                guard let self, let v = self.getHardwareVolume(devID) else { return }
-                self.onHardwareVolumeChanged?(v)
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: ch
+            )
+            if AudioObjectHasProperty(devID, &muteAddr) {
+                addTrackedListener(for: devID, address: muteAddr) { [weak self] _, _ in
+                    guard let self, self.isMonitoredDevice(devID), let v = self.getHardwareVolume(devID) else { return }
+                    self.onHardwareVolumeChanged?(v)
+                }
             }
         }
 
@@ -291,8 +354,8 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             var initialSrc: UInt32 = 0
             var size = UInt32(MemoryLayout<UInt32>.size)
             _ = AudioObjectGetPropertyData(devID, &srcAddr, 0, nil, &size, &initialSrc)
-            AudioObjectAddPropertyListenerBlock(devID, &srcAddr, queue) { [weak self] _, _ in
-                guard let self else { return }
+            addTrackedListener(for: devID, address: srcAddr) { [weak self] _, _ in
+                guard let self, self.isMonitoredDevice(devID) else { return }
                 var newSrc: UInt32 = 0
                 var s = UInt32(MemoryLayout<UInt32>.size)
                 var a = srcAddr
@@ -308,7 +371,13 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
     }
 
     private func removeDeviceListeners(for devID: AudioDeviceID) {
-        _ = devID
+        lock.lock()
+        let entries = deviceListeners.removeValue(forKey: devID) ?? []
+        lock.unlock()
+        for entry in entries {
+            var addr = entry.address
+            _ = AudioObjectRemovePropertyListenerBlock(devID, &addr, deviceMonitorQueue, entry.block)
+        }
     }
 
     // MARK: - CoreAudio Property Helpers
@@ -447,6 +516,49 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
         }
     }
 
+    private func preferredStereoChannels(_ devID: AudioDeviceID) -> [UInt32] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyPreferredChannelsForStereo,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pair: [UInt32] = [1, 2]
+        var size = UInt32(MemoryLayout<UInt32>.size * 2)
+        if AudioObjectHasProperty(devID, &addr),
+           AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &pair) == noErr,
+           pair[0] > 0 || pair[1] > 0 {
+            return pair[0] == pair[1] ? [pair[0]] : pair
+        }
+        return [1, 2]
+    }
+
+    private func volumeCandidateChannels(for devID: AudioDeviceID) -> [UInt32] {
+        var result: [UInt32] = [kAudioObjectPropertyElementMain]
+        for ch in preferredStereoChannels(devID) where !result.contains(ch) {
+            result.append(ch)
+        }
+        return result
+    }
+
+    /// Lightweight check used during 60fps slider drags to avoid full device/format enumeration.
+    public func isFixedVolumeBypass(for devID: AudioDeviceID) -> Bool {
+        if let uid = getStringProperty(devID, selector: kAudioDevicePropertyDeviceUID) {
+            lock.lock()
+            let cached = profiles[uid]
+            lock.unlock()
+            if let cached {
+                return cached.fixedVolumeBypass
+            }
+        }
+        let name = getStringProperty(devID, selector: kAudioDevicePropertyDeviceNameCFString) ?? ""
+        let transport = getTransportKind(devID, name: name)
+        switch transport {
+        case .hdmi: return true
+        case .usb, .thunderbolt: return !checkHardwareVolumeSupport(devID)
+        default: return false
+        }
+    }
+
     private func checkHardwareVolumeSupport(_ devID: AudioDeviceID) -> Bool {
         var virtualAddr = AudioObjectPropertyAddress(
             mSelector: AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
@@ -459,7 +571,7 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
                 return true
             }
         }
-        for ch: UInt32 in [0, 1, 2] {
+        for ch in volumeCandidateChannels(for: devID) {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyVolumeScalar,
                 mScope: kAudioObjectPropertyScopeOutput,
@@ -475,21 +587,45 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
         return false
     }
 
-    public func getHardwareVolume(_ devID: AudioDeviceID) -> Float? {
-        var muteAddr = AudioObjectPropertyAddress(
+    public func isHardwareMuted(_ devID: AudioDeviceID) -> Bool {
+        var mainMuteAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioObjectPropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        if AudioObjectHasProperty(devID, &muteAddr) {
+        if AudioObjectHasProperty(devID, &mainMuteAddr) {
             var muted: UInt32 = 0
-            var mSize = UInt32(MemoryLayout<UInt32>.size)
-            if AudioObjectGetPropertyData(devID, &muteAddr, 0, nil, &mSize, &muted) == noErr && muted != 0 {
-                return 0.0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(devID, &mainMuteAddr, 0, nil, &size, &muted) == noErr {
+                return muted != 0
             }
         }
 
-        // 1. Canonical macOS system volume (VirtualMainVolume — synced with Control Center, F11/F12 & AirPods!)
+        let stereo = preferredStereoChannels(devID)
+        var checkedAny = false
+        var allMuted = true
+        for ch in stereo {
+            var chMuteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: ch
+            )
+            guard AudioObjectHasProperty(devID, &chMuteAddr) else { continue }
+            var muted: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(devID, &chMuteAddr, 0, nil, &size, &muted) == noErr {
+                checkedAny = true
+                if muted == 0 {
+                    allMuted = false
+                }
+            }
+        }
+        return checkedAny && allMuted
+    }
+
+    /// Reads the device's canonical macOS volume scalar (0.0...1.0) ignoring the Mute flag.
+    public func getUnmutedHardwareVolume(_ devID: AudioDeviceID) -> Float? {
+        // 1. Canonical macOS system volume (VirtualMainVolume — 1:1 with Control Center, System Settings & F11/F12)
         var virtualAddr = AudioObjectPropertyAddress(
             mSelector: AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
             mScope: kAudioObjectPropertyScopeOutput,
@@ -503,8 +639,23 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             }
         }
 
-        // 2. Fallback to per-channel VolumeScalar
-        for ch: UInt32 in [0, 1, 2] {
+        // 2. Fallback: main-element VolumeScalar
+        var mainAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &mainAddr) {
+            var val: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(devID, &mainAddr, 0, nil, &size, &val) == noErr {
+                return max(0.0, min(1.0, val))
+            }
+        }
+
+        // 3. Fallback: average of preferred stereo output channels
+        var readings: [Float] = []
+        for ch in preferredStereoChannels(devID) {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyVolumeScalar,
                 mScope: kAudioObjectPropertyScopeOutput,
@@ -514,31 +665,58 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             var val: Float32 = 0
             var size = UInt32(MemoryLayout<Float32>.size)
             if AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &val) == noErr {
-                return max(0.0, min(1.0, val))
+                readings.append(max(0.0, min(1.0, val)))
             }
         }
-        return nil
+        guard !readings.isEmpty else { return nil }
+        return readings.reduce(0, +) / Float(readings.count)
+    }
+
+    public func getHardwareVolume(_ devID: AudioDeviceID) -> Float? {
+        if isHardwareMuted(devID) {
+            return 0.0
+        }
+        return getUnmutedHardwareVolume(devID)
+    }
+
+    @discardableResult
+    public func setHardwareMute(_ devID: AudioDeviceID, muted: Bool) -> Bool {
+        var muteVal: UInt32 = muted ? 1 : 0
+        var mainMuteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &mainMuteAddr) {
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(devID, &mainMuteAddr, &settable) == noErr && settable.boolValue {
+                return AudioObjectSetPropertyData(devID, &mainMuteAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &muteVal) == noErr
+            }
+        }
+
+        var anySet = false
+        for ch in preferredStereoChannels(devID) {
+            var chMuteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: ch
+            )
+            guard AudioObjectHasProperty(devID, &chMuteAddr) else { continue }
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(devID, &chMuteAddr, &settable) == noErr, settable.boolValue else { continue }
+            if AudioObjectSetPropertyData(devID, &chMuteAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &muteVal) == noErr {
+                anySet = true
+            }
+        }
+        return anySet
     }
 
     public func setHardwareVolume(_ devID: AudioDeviceID, scalar: Float) -> Bool {
         let clamped = max(0.0, min(1.0, scalar))
         var success = false
 
-        // Sync mute state cleanly when dragging to/from 0%
-        var muteAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(devID, &muteAddr) {
-            var settable: DarwinBoolean = false
-            if AudioObjectIsPropertySettable(devID, &muteAddr, &settable) == noErr && settable.boolValue {
-                var muteVal: UInt32 = (clamped <= 0.001) ? 1 : 0
-                _ = AudioObjectSetPropertyData(devID, &muteAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &muteVal)
-            }
-        }
-
-        // 1. Primary: VirtualMainVolume (directly moves macOS Control Center / Menu Bar / AirPods / Built-In / UAC2 system volume!)
+        // 1. Write volume FIRST before touching Mute so unmuting from 0% never triggers a
+        //    Mute listener that reads a stale 0.0 VirtualMainVolume and snaps the UI back to 0%!
         var virtualAddr = AudioObjectPropertyAddress(
             mSelector: AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
             mScope: kAudioObjectPropertyScopeOutput,
@@ -554,9 +732,25 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             }
         }
 
-        // 2. Fallback: per-channel VolumeScalar when VirtualMainVolume is absent
+        // 2. Fallback: main-element or preferred stereo VolumeScalar when VirtualMainVolume is absent
         if !success {
-            for ch: UInt32 in [0, 1, 2] {
+            var mainAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(devID, &mainAddr) {
+                var settable: DarwinBoolean = false
+                if AudioObjectIsPropertySettable(devID, &mainAddr, &settable) == noErr && settable.boolValue {
+                    var val = Float32(clamped)
+                    if AudioObjectSetPropertyData(devID, &mainAddr, 0, nil, UInt32(MemoryLayout<Float32>.size), &val) == noErr {
+                        success = true
+                    }
+                }
+            }
+        }
+        if !success {
+            for ch in preferredStereoChannels(devID) {
                 var addr = AudioObjectPropertyAddress(
                     mSelector: kAudioDevicePropertyVolumeScalar,
                     mScope: kAudioObjectPropertyScopeOutput,
@@ -569,6 +763,12 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
                 let status = AudioObjectSetPropertyData(devID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &val)
                 if status == noErr { success = true }
             }
+        }
+
+        // 3. Sync Mute state AFTER writing volume, and only when transitioning across the mute threshold
+        let shouldMute = (clamped <= 0.001)
+        if isHardwareMuted(devID) != shouldMute {
+            _ = setHardwareMute(devID, muted: shouldMute)
         }
         return success
     }

@@ -5,7 +5,7 @@ import TapeAmpLibrary
 
 // ============================================================================
 // TapeAmp × Authentic Winamp 2.x Classic Base Skin (True Multi-Window Magnetic Stack)
-// 3 Independent Borderless macOS Windows: Main Deck + 10-Band EQ + Resizable Playlist
+// 6 Independent Borderless macOS Windows: Main + EQ + Playlist + Art + Lyrics + Media Library
 // ============================================================================
 
 public enum WinampModuleKind: Hashable, CaseIterable, Sendable {
@@ -14,9 +14,10 @@ public enum WinampModuleKind: Hashable, CaseIterable, Sendable {
     case playlist
     case cover
     case lyrics
+    case mediaLibrary
 }
 
-private enum Winamp2Theme {
+enum Winamp2Theme {
     static let moduleWidth: CGFloat = 412
     static let mainHeight: CGFloat = 174
     static let eqHeight: CGFloat = 174
@@ -30,6 +31,9 @@ private enum Winamp2Theme {
     static let lyricsDefaultSize = CGSize(width: 300, height: 348)
     static let lyricsMinSize = CGSize(width: 240, height: 174)
     static let lyricsMaxSize = CGSize(width: 680, height: 720)
+    static let mediaLibraryDefaultSize = CGSize(width: 920, height: 580)
+    static let mediaLibraryMinSize = CGSize(width: 720, height: 440)
+    static let mediaLibraryMaxSize = CGSize(width: 1440, height: 960)
     static let snapThreshold: CGFloat = 14
 
     static let chassisTop = Color(hex: "#35394D")
@@ -47,6 +51,13 @@ private enum Winamp2Theme {
     static let plSelectBlue = Color(hex: "#0000C6")
     static let keyFaceTop = Color(hex: "#C5CBD8")
     static let keyFaceBottom = Color(hex: "#7E859A")
+    static let crtBackground = Color(hex: "#090C12")
+    static let crtStripeAlt = Color(hex: "#0E121B")
+    static let crtHover = Color(hex: "#151D2B")
+    static let hiResAmber = Color(hex: "#FBBF24")
+    static let headerTop = Color(hex: "#454C64")
+    static let headerBottom = Color(hex: "#282D3E")
+    static let genreBorder = Color(hex: "#2A3B2F")
 
     /// Iconic 28-step Winamp heat ramp: 0.0 (emerald green) -> 0.5 (lime/yellow) -> 0.8 (orange) -> 1.0 (fiery red).
     static func heatColor(normalized t: Double, dimmed: Bool = false) -> Color {
@@ -81,16 +92,19 @@ public final class WinampDockState: ObservableObject {
     @Published public var isPlaylistVisible: Bool = true
     @Published public var isCoverVisible: Bool = true
     @Published public var isLyricsVisible: Bool = true
+    @Published public var isMediaLibraryVisible: Bool = false
     @Published public var isMainShaded: Bool = false
     @Published public var isEQShaded: Bool = false
     @Published public var isPlaylistShaded: Bool = false
     @Published public var isCoverShaded: Bool = false
     @Published public var isLyricsShaded: Bool = false
+    @Published public var isMediaLibraryShaded: Bool = false
     @Published public var activeModule: WinampModuleKind = .main
     @Published public var autoEQHeadroom: Bool = true
     @Published public var isAlwaysOnTop: Bool = false
     @Published public var showSkinPopover: Bool = false
     @Published public var playlistSearchFocusToken: Int = 0
+    @Published public var mediaLibrarySearchFocusToken: Int = 0
 }
 
 // ============================================================================
@@ -114,8 +128,12 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 
     private var windows: [WinampModuleKind: WinampModuleWindow] = [:]
     private var savedFrames: [WinampModuleKind: NSRect] = [:]
-    private var preShadeMiniBackup: (eq: Bool, pl: Bool, cover: Bool, lyrics: Bool, mainShaded: Bool)?
+    private var preShadeMiniBackup: (eq: Bool, pl: Bool, cover: Bool, lyrics: Bool, ml: Bool, mainShaded: Bool)?
     public private(set) var isClusterVisible: Bool = false
+
+    public var isMediaLibraryOpen: Bool {
+        windows[.mediaLibrary] != nil && dockState.isMediaLibraryVisible
+    }
 
     // Active drag & resize session state (screen-space coordinates eliminate SwiftUI drag-feedback jitter!)
     private var draggingKind: WinampModuleKind?
@@ -187,6 +205,21 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             windows[.lyrics] = lrcWin
             lrcWin.orderFront(nil)
         }
+        if dockState.isMediaLibraryVisible {
+            if let existingML = windows[.mediaLibrary] {
+                if existingML.isMiniaturized { existingML.deminiaturize(nil) }
+                existingML.orderFront(nil)
+            } else {
+                store.prepareLibraryWindowForDisplay()
+                let mlFrame = resolvedMediaLibraryOpenFrame(mainFrame: mainFrame)
+                let mlWin = makeWindow(kind: .mediaLibrary, frame: mlFrame)
+                windows[.mediaLibrary] = mlWin
+                mlWin.orderFront(nil)
+            }
+            store.isLibraryWindowVisible = true
+        } else {
+            store.isLibraryWindowVisible = false
+        }
 
         dockState.activeModule = .main
         NSApp.activate(ignoringOtherApps: true)
@@ -196,18 +229,29 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
     public func hideCluster() {
         guard isClusterVisible || !windows.isEmpty else { return }
         for (kind, win) in windows {
-            savedFrames[kind] = win.frame
+            if kind == .mediaLibrary && dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
+                savedFrames[.mediaLibrary] = NSRect(
+                    x: win.frame.minX,
+                    y: win.frame.maxY - prev.height,
+                    width: win.frame.width,
+                    height: prev.height
+                )
+            } else {
+                savedFrames[kind] = win.frame
+            }
             win.orderOut(nil)
             win.contentViewController = nil
         }
         windows.removeAll()
         isClusterVisible = false
+        dockState.isMediaLibraryVisible = false
         dockState.showSkinPopover = false
         store.isMiniPlayerVisible = false
+        store.isLibraryWindowVisible = false
     }
 
     public func bringVisibleWindowsToFront() {
-        for kind in [WinampModuleKind.lyrics, .cover, .playlist, .equalizer, .main] {
+        for kind in [WinampModuleKind.mediaLibrary, .lyrics, .cover, .playlist, .equalizer, .main] {
             if let win = windows[kind] {
                 if win.isMiniaturized { win.deminiaturize(nil) }
                 win.orderFront(nil)
@@ -216,6 +260,75 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         windows[.main]?.makeKeyAndOrderFront(nil)
         store.isWindowOccluded = false
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func openOrFocusMediaLibrary() {
+        if !isMediaLibraryOpen {
+            toggleModule(.mediaLibrary)
+        } else if store.allFilteredTracks.isEmpty && store.stats.totalTracks > 0 {
+            store.prepareLibraryWindowForDisplay()
+        }
+        if dockState.isMediaLibraryShaded {
+            toggleShade(for: .mediaLibrary)
+        }
+        if let win = windows[.mediaLibrary] {
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+        }
+        dockState.activeModule = .mediaLibrary
+        store.isLibraryWindowVisible = true
+        store.isWindowOccluded = false
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func closeMediaLibrary() {
+        if let win = windows[.mediaLibrary] {
+            if dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
+                savedFrames[.mediaLibrary] = NSRect(
+                    x: win.frame.minX,
+                    y: win.frame.maxY - prev.height,
+                    width: win.frame.width,
+                    height: prev.height
+                )
+            } else {
+                savedFrames[.mediaLibrary] = win.frame
+            }
+            win.orderOut(nil)
+            win.contentViewController = nil
+            windows.removeValue(forKey: .mediaLibrary)
+        }
+        dockState.isMediaLibraryVisible = false
+        store.isLibraryWindowVisible = false
+        store.releaseLibraryViewMemory()
+        if windows.isEmpty {
+            store.isWindowOccluded = true
+        }
+    }
+
+    public func toggleMediaLibrary() {
+        if isMediaLibraryOpen, let win = windows[.mediaLibrary], win.isVisible && !win.isMiniaturized {
+            closeMediaLibrary()
+        } else {
+            openOrFocusMediaLibrary()
+        }
+    }
+
+    public func focusMediaLibrarySearch() {
+        if isMediaLibraryOpen, let win = windows[.mediaLibrary] {
+            if dockState.isMediaLibraryShaded {
+                toggleShade(for: .mediaLibrary)
+            }
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            dockState.activeModule = .mediaLibrary
+            dockState.mediaLibrarySearchFocusToken &+= 1
+            DispatchQueue.main.async { [weak self] in
+                self?.dockState.mediaLibrarySearchFocusToken &+= 1
+            }
+        } else {
+            focusPlaylistSearch()
+        }
     }
 
     public func toggleSkinPopover() {
@@ -264,10 +377,19 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             if backup.pl && !dockState.isPlaylistVisible { toggleModule(.playlist) }
             if backup.cover && !dockState.isCoverVisible { toggleModule(.cover) }
             if backup.lyrics && !dockState.isLyricsVisible { toggleModule(.lyrics) }
+            if backup.ml && !dockState.isMediaLibraryVisible { toggleModule(.mediaLibrary) }
             windows[.main]?.level = dockState.isAlwaysOnTop ? .floating : .normal
             store.isMiniPlayerVisible = false
         } else {
-            preShadeMiniBackup = (dockState.isEQVisible, dockState.isPlaylistVisible, dockState.isCoverVisible, dockState.isLyricsVisible, dockState.isMainShaded)
+            preShadeMiniBackup = (
+                dockState.isEQVisible,
+                dockState.isPlaylistVisible,
+                dockState.isCoverVisible,
+                dockState.isLyricsVisible,
+                dockState.isMediaLibraryVisible,
+                dockState.isMainShaded
+            )
+            if dockState.isMediaLibraryVisible { toggleModule(.mediaLibrary) }
             if dockState.isLyricsVisible { toggleModule(.lyrics) }
             if dockState.isCoverVisible { toggleModule(.cover) }
             if dockState.isPlaylistVisible { toggleModule(.playlist) }
@@ -348,7 +470,82 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
                 let win = makeWindow(kind: .lyrics, frame: frame)
                 windows[.lyrics] = win; win.orderFront(nil)
             }
+        case .mediaLibrary:
+            if dockState.isMediaLibraryVisible, windows[.mediaLibrary] != nil {
+                closeMediaLibrary()
+            } else {
+                store.prepareLibraryWindowForDisplay()
+                dockState.isMediaLibraryVisible = true
+                store.isLibraryWindowVisible = true
+                let frame = resolvedMediaLibraryOpenFrame(mainFrame: mainFrame)
+                let win = makeWindow(kind: .mediaLibrary, frame: frame)
+                windows[.mediaLibrary] = win
+                win.makeKeyAndOrderFront(nil)
+                dockState.activeModule = .mediaLibrary
+                store.isWindowOccluded = false
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
+    }
+
+    private func resolvedMediaLibraryOpenFrame(mainFrame: NSRect) -> NSRect {
+        let screen = windows[.main]?.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        if let saved = savedFrames[.mediaLibrary] {
+            let w = max(Winamp2Theme.mediaLibraryMinSize.width, min(Winamp2Theme.mediaLibraryMaxSize.width, min(saved.width, screen.width - 16)))
+            let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(Winamp2Theme.mediaLibraryMaxSize.height, min(saved.height, screen.height - 16)))
+            let h = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
+            var x = saved.minX
+            var y = saved.maxY - h
+            x = max(screen.minX + 8, min(screen.maxX - w - 8, x))
+            y = max(screen.minY + 8, min(screen.maxY - h - 8, y))
+            return NSRect(x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded())
+        }
+
+        let rawW = min(Winamp2Theme.mediaLibraryDefaultSize.width, screen.width - mainFrame.width - 32)
+        let targetW = max(Winamp2Theme.mediaLibraryMinSize.width, min(Winamp2Theme.mediaLibraryMaxSize.width, rawW.rounded()))
+        let rawH = min(Winamp2Theme.mediaLibraryDefaultSize.height, screen.height - 48)
+        let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(Winamp2Theme.mediaLibraryMaxSize.height, rawH.rounded()))
+        let targetH = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
+
+        // If standalone ML opened before main cluster is visible, center cleanly inside visible screen
+        guard windows[.main] != nil else {
+            let clampedW = min(targetW, screen.width - 24)
+            let clampedH = min(targetH, screen.height - 24)
+            let cx = max(screen.minX + 12, (screen.midX - clampedW / 2).rounded())
+            let cy = max(screen.minY + 12, (screen.midY - clampedH / 2).rounded())
+            return NSRect(x: cx, y: cy, width: clampedW, height: clampedH)
+        }
+
+        let rightSiblings = [windows[.cover], windows[.lyrics]].compactMap { $0?.frame }
+        let artOrLrcOccupiesMainRight = rightSiblings.contains { abs($0.minX - mainFrame.maxX) <= 18 }
+
+        var candidateX = mainFrame.maxX
+        var candidateW = targetW
+        if artOrLrcOccupiesMainRight, let rightmostMaxX = rightSiblings.map(\.maxX).max() {
+            let spaceRight = (screen.maxX - rightmostMaxX - 12).rounded()
+            if spaceRight >= Winamp2Theme.mediaLibraryMinSize.width {
+                candidateX = rightmostMaxX
+                candidateW = min(targetW, spaceRight)
+            } else {
+                candidateX = mainFrame.maxX
+            }
+        }
+
+        let clampedW = min(candidateW, max(Winamp2Theme.mediaLibraryMinSize.width, (screen.width - 16).rounded()))
+        let clampedH = min(targetH, (screen.height - 16).rounded())
+        if candidateX + clampedW > screen.maxX - 8 {
+            candidateX = max(screen.minX + 8, (screen.maxX - clampedW - 8).rounded())
+        }
+        if candidateX < screen.minX + 8 {
+            candidateX = screen.minX + 8
+        }
+        var topY = mainFrame.maxY
+        if topY > screen.maxY - 8 { topY = screen.maxY - 8 }
+        if topY - clampedH < screen.minY + 8 { topY = screen.minY + 8 + clampedH }
+        return NSRect(x: candidateX.rounded(), y: (topY - clampedH).rounded(), width: clampedW, height: clampedH)
     }
 
     public func toggleShade(for kind: WinampModuleKind) {
@@ -385,6 +582,14 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
                 newHeight = Winamp2Theme.shadeHeight
             } else {
                 newHeight = max(Winamp2Theme.lyricsMinSize.height, savedFrames[.lyrics]?.height ?? Winamp2Theme.lyricsDefaultSize.height)
+            }
+        case .mediaLibrary:
+            dockState.isMediaLibraryShaded.toggle()
+            if dockState.isMediaLibraryShaded {
+                savedFrames[.mediaLibrary] = oldFrame
+                newHeight = Winamp2Theme.shadeHeight
+            } else {
+                newHeight = max(Winamp2Theme.mediaLibraryMinSize.height, savedFrames[.mediaLibrary]?.height ?? Winamp2Theme.mediaLibraryDefaultSize.height)
             }
         }
 
@@ -429,10 +634,24 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         store.isWindowOccluded = true
     }
 
+    public func minimizeModule(_ kind: WinampModuleKind) {
+        if kind == .main {
+            minimizeCluster()
+            return
+        }
+        windows[kind]?.miniaturize(nil)
+        updateOcclusionState()
+    }
+
     public func closeModule(_ kind: WinampModuleKind) {
         if kind == .main {
             hideCluster()
             onCloseEntireAppToBackground()
+        } else if kind == .mediaLibrary {
+            closeMediaLibrary()
+            if !isClusterVisible && windows.isEmpty {
+                onCloseEntireAppToBackground()
+            }
         } else {
             toggleModule(kind)
         }
@@ -511,6 +730,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         case .playlist: return (Winamp2Theme.playlistMinSize, Winamp2Theme.playlistMaxSize)
         case .cover: return (Winamp2Theme.coverMinSize, Winamp2Theme.coverMaxSize)
         case .lyrics: return (Winamp2Theme.lyricsMinSize, Winamp2Theme.lyricsMaxSize)
+        case .mediaLibrary: return (Winamp2Theme.mediaLibraryMinSize, Winamp2Theme.mediaLibraryMaxSize)
         default: return (CGSize(width: Winamp2Theme.moduleWidth, height: Winamp2Theme.mainHeight), CGSize(width: Winamp2Theme.moduleWidth, height: Winamp2Theme.mainHeight))
         }
     }
@@ -522,6 +742,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         case .playlist: return dockState.isPlaylistShaded
         case .cover: return dockState.isCoverShaded
         case .lyrics: return dockState.isLyricsShaded
+        case .mediaLibrary: return dockState.isMediaLibraryShaded
         }
     }
 
@@ -679,6 +900,8 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             rootView = AnyView(WinampCoverModuleView(store: store, dock: self, dockState: dockState))
         case .lyrics:
             rootView = AnyView(WinampLyricsModuleView(store: store, dock: self, dockState: dockState))
+        case .mediaLibrary:
+            rootView = AnyView(WinampMediaLibraryView(store: store, dock: self, dockState: dockState))
         }
 
         let hosting = NSHostingController(rootView: rootView)
@@ -699,6 +922,18 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateOcclusionState()
+    }
+
+    public func windowDidMiniaturize(_ notification: Notification) {
+        updateOcclusionState()
+    }
+
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        updateOcclusionState()
+    }
+
+    private func updateOcclusionState() {
         let anyVisible = windows.values.contains { $0.occlusionState.contains(.visible) && !$0.isMiniaturized }
         store.isWindowOccluded = !anyVisible
     }
@@ -708,7 +943,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 // 2. Shared Authentic Winamp 2.x Classic Base-Skin Custom Controls
 // ============================================================================
 
-private struct WinampChassisFrame<Content: View>: View {
+struct WinampChassisFrame<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -754,12 +989,18 @@ private struct WinampChassisFrame<Content: View>: View {
     }
 }
 
-private struct WinampInsetWell<Content: View>: View {
+struct WinampInsetWell<Content: View>: View {
+    let backgroundColor: Color
     @ViewBuilder let content: Content
+
+    init(backgroundColor: Color = .black, @ViewBuilder content: () -> Content) {
+        self.backgroundColor = backgroundColor
+        self.content = content()
+    }
 
     var body: some View {
         ZStack {
-            Color.black
+            backgroundColor
             content
         }
         .overlay(
@@ -786,7 +1027,7 @@ private struct WinampInsetWell<Content: View>: View {
 }
 
 /// Authentic grooved-gold Winamp 2.x titlebar with zero-jitter screen-space window dragging!
-private struct WinampScanlineTitleBar: View {
+struct WinampScanlineTitleBar: View {
     let title: String
     let isActive: Bool
     let isShaded: Bool
@@ -1039,8 +1280,8 @@ private struct WinampAnalyzerCanvas: View {
     }
 }
 
-/// Chunky 3D Beveled Winamp Keycap with Authentic Glowing Green LED Indicator Bar (`EQ`, `PL`, `ON`, `AUTO`, `SHUFFLE`, `REPEAT`).
-private struct WinampLEDKeycap: View {
+/// Chunky 3D Beveled Winamp Keycap with Authentic Glowing Green LED Indicator Bar (`EQ`, `PL`, `ON`, `AUTO`, `SHUFFLE`, `REPEAT`, `LOCAL`).
+struct WinampLEDKeycap: View {
     let title: String
     let isOn: Bool
     var width: CGFloat? = nil
@@ -1091,6 +1332,68 @@ private struct WinampLEDKeycap: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Sharp 0px 3D beveled metallic Winamp steel action key (with optional gold highlight state).
+struct WinampClassicActionKey: View {
+    let title: String
+    var isHighlighted: Bool = false
+    var isDisabled: Bool = false
+    var width: CGFloat? = nil
+    var height: CGFloat = 21
+    var horizontalPadding: CGFloat = 8
+    var fontSize: CGFloat = 8.5
+    var help: String? = nil
+    let action: () -> Void
+
+    var body: some View {
+        let btn = Button(action: action) {
+            Text(title)
+                .font(.system(size: fontSize, weight: .black, design: .monospaced))
+                .foregroundColor(isDisabled ? Color(hex: "#464C5C") : Color(hex: "#161922"))
+                .lineLimit(1)
+                .padding(.horizontal, width == nil ? horizontalPadding : 2)
+                .frame(width: width, height: height)
+                .background(
+                    LinearGradient(
+                        colors: isHighlighted
+                            ? [Winamp2Theme.titleGold, Color(hex: "#B59C5A")]
+                            : [Color(hex: "#D0D6E4"), Color(hex: "#8A92A8"), Color(hex: "#6F768B")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(
+                    GeometryReader { geo in
+                        let w = geo.size.width
+                        let h = geo.size.height
+                        Path { p in
+                            p.move(to: CGPoint(x: 0.5, y: h - 0.5))
+                            p.addLine(to: CGPoint(x: 0.5, y: 0.5))
+                            p.addLine(to: CGPoint(x: w - 0.5, y: 0.5))
+                        }
+                        .stroke(Color.white.opacity(isDisabled ? 0.35 : 0.78), lineWidth: 1)
+                        Path { p in
+                            p.move(to: CGPoint(x: w - 0.5, y: 0.5))
+                            p.addLine(to: CGPoint(x: w - 0.5, y: h - 0.5))
+                            p.addLine(to: CGPoint(x: 0.5, y: h - 0.5))
+                        }
+                        .stroke(Color.black.opacity(0.86), lineWidth: 1)
+                    }
+                    .allowsHitTesting(false)
+                )
+                .opacity(isDisabled ? 0.65 : 1.0)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+
+        if let help {
+            btn.help(help)
+        } else {
+            btn
+        }
     }
 }
 
@@ -1554,16 +1857,23 @@ public struct WinampMainModuleView: View {
             .buttonStyle(.plain)
             .help("开关桌面悬浮歌词 [词]")
 
-            Button(action: { store.onToggleLibraryWindow?() }) {
+            let mlActive = dockState.isMediaLibraryVisible || store.isLibraryWindowVisible
+            Button(action: {
+                if let onToggle = store.onToggleLibraryWindow {
+                    onToggle()
+                } else {
+                    dock.toggleMediaLibrary()
+                }
+            }) {
                 Text("ML")
                     .font(.system(size: 7.5, weight: .black, design: .monospaced))
-                    .foregroundColor(store.isLibraryWindowVisible ? Winamp2Theme.ledBright : Color(hex: "#1B1E2B"))
+                    .foregroundColor(mlActive ? Winamp2Theme.ledBright : Color(hex: "#1B1E2B"))
                     .frame(width: 21, height: 15)
-                    .background(store.isLibraryWindowVisible ? Color(hex: "#14261D") : Color(hex: "#B5BCCB"))
+                    .background(mlActive ? Color(hex: "#14261D") : Color(hex: "#B5BCCB"))
                     .overlay(Rectangle().stroke(Color.black.opacity(0.8), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
-            .help("打开 / 隐藏独立曲库管理 (⌘L)")
+            .help("打开 / 隐藏 Winamp 媒体库 (⌘L)")
 
             HStack(spacing: 2) {
                 Button(action: { dock.toggleShade(for: .main) }) {
@@ -1626,8 +1936,12 @@ public struct WinampMainModuleView: View {
                             clutterButton("D", active: store.showDesktopLyrics, help: "D · 开关桌面悬浮歌词 [词]") {
                                 store.showDesktopLyrics.toggle()
                             }
-                            clutterButton("V", active: store.isLibraryWindowVisible, help: "V · 打开 / 隐藏独立曲库管理 (⌘L)") {
-                                store.onToggleLibraryWindow?()
+                            clutterButton("V", active: dockState.isMediaLibraryVisible || store.isLibraryWindowVisible, help: "V · 打开 / 隐藏 Winamp 媒体库 (⌘L)") {
+                                if let onToggle = store.onToggleLibraryWindow {
+                                    onToggle()
+                                } else {
+                                    dock.toggleMediaLibrary()
+                                }
                             }
                         }
                         .padding(.leading, 3)
@@ -1743,10 +2057,14 @@ public struct WinampMainModuleView: View {
                         }
                         .help("显示 / 隐藏播放列表窗口")
 
-                        WinampLEDKeycap(title: "ML", isOn: store.isLibraryWindowVisible, width: 32, height: 18) {
-                            store.onToggleLibraryWindow?()
+                        WinampLEDKeycap(title: "ML", isOn: dockState.isMediaLibraryVisible || store.isLibraryWindowVisible, width: 32, height: 18) {
+                            if let onToggle = store.onToggleLibraryWindow {
+                                onToggle()
+                            } else {
+                                dock.toggleMediaLibrary()
+                            }
                         }
-                        .help("打开 / 隐藏独立曲库管理 (⌘L)")
+                        .help("打开 / 隐藏 Winamp 媒体库 (⌘L)")
                     }
                 }
             }
@@ -2489,7 +2807,7 @@ private struct WinampPlaylistTimeLCD: View {
     }
 }
 
-private extension WinampDesktopDockController {
+extension WinampDesktopDockController {
     func beginDragIfNeeded(kind: WinampModuleKind) {
         if draggingKind != kind {
             beginDrag(kind: kind)
@@ -2497,7 +2815,7 @@ private extension WinampDesktopDockController {
     }
 }
 
-private struct WinampCornerResizeGrip: View {
+struct WinampCornerResizeGrip: View {
     @Binding var isResizing: Bool
     let onBegin: () -> Void
     let onUpdate: () -> Void

@@ -716,6 +716,29 @@ func runV2Tests() async {
         try await testDLNASubsonicMojibakeAndStreamDecoupling()
     }
 
+    await runTest("LANProtocolDiscovery Parsers (showmount, smbutil, Subsonic/Jellyfin Fingerprints & Host Extraction)") {
+        try testLANProtocolDiscoveryParsers()
+    }
+
+    await runTest("EQQRCodeCodec Share-Card PNG Generation & Vision/CoreImage QR Round-Trip") {
+        try testEQQRCodeRoundTrip()
+    }
+
+    await runTest("Output Device Follow-System Resolution & Seamless Mid-Track Switch (No 00:00 Restart)") {
+        try testOutputDeviceFollowSystemAndSeamlessSwitch()
+    }
+
+    if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
+        await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
+            let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
+            try assertTrue(!hosts.isEmpty, "Expected at least 1 NAS host discovered on LAN")
+            for h in hosts {
+                let labels = h.services.map(\.badgeLabel).joined(separator: " | ")
+                print("     📡 Discovered Host '\(h.hostName)' (\(h.ipAddress)): [\(labels)]")
+            }
+        }
+    }
+
     if let smbURL = ProcessInfo.processInfo.environment["TAPEAMP_TEST_SMB_URL"],
        !smbURL.isEmpty {
         await runLiveSMBVerificationSuite(shareRootURL: smbURL)
@@ -1990,6 +2013,199 @@ func testDLNASubsonicMojibakeAndStreamDecoupling() async throws {
     try assertEqual(subAlbums.count, 1)
     try assertEqual(subAlbums[0].album, "未命名专辑")
     try assertEqual(subAlbums[0].artist, "Track·Alpha")
+}
+
+func testLANProtocolDiscoveryParsers() throws {
+    let showmountSample = """
+    Exports list on 10.0.0.5:
+    /volume1/music                      10.0.0.0/24
+    /export/lossless                    *
+    /volume1/music                      *
+    """
+    try assertEqual(
+        LANProtocolDiscovery.parseShowmountExports(showmountSample),
+        ["/volume1/music", "/export/lossless"],
+        "showmount parser must extract deduplicated export paths"
+    )
+
+    let smbutilSample = """
+    Share                                           Type      Comments
+    -------------------------------
+    Music                                           Disk      Hi-Res Library
+    Lossless Audio                                  Disk
+    IPC$                                            IPC       IPC Service
+    ADMIN$                                          Disk      Remote Admin
+    4 shares listed
+    """
+    try assertEqual(
+        LANProtocolDiscovery.parseSMBUtilShares(smbutilSample),
+        ["Music", "Lossless Audio"],
+        "smbutil parser must keep visible Disk shares and strip IPC$/ADMIN$"
+    )
+
+    let navPing = #"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","serverVersion":"0.53.3 (13af8ed4)"}}"#.data(using: .utf8)!
+    try assertEqual(LANProtocolDiscovery.parseSubsonicPingFingerprint(navPing), "Navidrome 0.53.3")
+
+    let jfInfo = #"{"ServerName":"StudioNAS","ProductName":"Jellyfin","Version":"10.9.11"}"#.data(using: .utf8)!
+    try assertEqual(LANProtocolDiscovery.parseJellyfinPublicInfo(jfInfo), "Jellyfin 10.9.11")
+
+    try assertEqual(LANProtocolDiscovery.extractHostFromUserInput("smb://10.0.0.5/Music"), "10.0.0.5")
+    try assertEqual(LANProtocolDiscovery.extractHostFromUserInput("10.0.0.5:4533/rest"), "10.0.0.5")
+    try assertEqual(LANProtocolDiscovery.extractHostFromUserInput("nas.local"), "nas.local")
+
+    // Reject macOS Finder loopback FTP mounts that report fsType == "nfs"
+    try assertTrue(LANProtocolDiscovery.parseKernelNFSMountFrom("ftp://user@10.0.0.5:21/") == nil, "Must ignore ftp:// mounts reported as nfs")
+    let validNFS = LANProtocolDiscovery.parseKernelNFSMountFrom("10.0.0.5:/export/music")
+    try assertEqual(validNFS?.host, "10.0.0.5")
+    try assertEqual(validNFS?.exportPath, "/export/music")
+}
+
+func testEQQRCodeRoundTrip() throws {
+    let preset = PEQPreset.harman
+    let code = EQPresetCodec.encodeShareCode(
+        name: "森海 HD650 深夜人声",
+        preampDB: -3.5,
+        bands: preset.bands,
+        brand: "Sennheiser"
+    )
+    try assertTrue(code.hasPrefix("tapeamp-eq://v1/"), "Expected valid share code payload")
+
+    // 1. Pure QR PNG round-trip
+    guard let purePNG = EQQRCodeCodec.generateQRCodePNGData(from: code, pixelSize: 480) else {
+        throw TestFailure(message: "Failed to generate pure QR PNG")
+    }
+    try assertTrue(purePNG.count > 500, "QR PNG must be non-empty")
+    guard case .success(let parsedPure) = EQQRCodeCodec.decodeAndParseEQ(from: purePNG) else {
+        throw TestFailure(message: "Failed to scan & parse pure QR PNG")
+    }
+    try assertEqual(parsedPure.name, "森海 HD650 深夜人声")
+    try assertEqual(parsedPure.brand, "Sennheiser")
+    try assertEqual(parsedPure.bands.count, preset.bands.count)
+
+    // 2. Labeled Share Card PNG round-trip (exact PNG copied/exported by user!)
+    guard let cardCG = EQQRCodeCodec.generateShareCardCGImage(
+        payload: code,
+        title: "森海 HD650 深夜人声",
+        subtitle: "10 段 PEQ · Preamp -3.5 dB",
+        qrPixelSize: 560
+    ), let cardPNG = EQQRCodeCodec.pngData(from: cardCG) else {
+        throw TestFailure(message: "Failed to generate EQ QR share card PNG")
+    }
+    guard case .success(let parsedCard) = EQQRCodeCodec.decodeAndParseEQ(from: cardPNG) else {
+        throw TestFailure(message: "Failed to scan & parse labeled EQ QR share card PNG")
+    }
+    try assertEqual(parsedCard.name, "森海 HD650 深夜人声")
+    try assertEqual(parsedCard.bands.count, preset.bands.count)
+    try assertTrue(abs(parsedCard.preampDB - (-3.5)) < 0.01, "Preamp round-trip parity")
+}
+
+func testOutputDeviceFollowSystemAndSeamlessSwitch() throws {
+    let engine = TapeAmpAudioEngine()
+    // 1. Default state is Follow System (`selectedDeviceUID == nil`)
+    try assertTrue(engine.selectedDeviceUID == nil, "Default output preference must be Follow System (nil)")
+    let allDevices = engine.deviceManager.listOutputDevices()
+    if let sysDefault = allDevices.first(where: { $0.isDefault }) {
+        try assertEqual(engine.resolveOutputDevice()?.id, sysDefault.id, "Follow System must resolve macOS default output device")
+    }
+    // 2. Empty string normalizes to nil (Follow System)
+    engine.selectOutputDevice(uid: "")
+    try assertTrue(engine.selectedDeviceUID == nil, "Empty UID must normalize to Follow System (nil)")
+
+    // 3. Switching output device mid-playback on a silent 12s WAV must preserve timestamp (never restart from 00:00!)
+    guard !allDevices.isEmpty else { return }
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tapeamp_devswitch_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let wavPath = tmpDir.appendingPathComponent("silent_12s.wav").path
+    let sampleRate = 44100
+    let channels = 2
+    let totalFrames = sampleRate * 12
+    let pcmBytes = totalFrames * channels * 2
+    var wav = Data()
+    wav.append("RIFF".data(using: .ascii)!)
+    var chunkSize = UInt32(36 + pcmBytes).littleEndian
+    wav.append(Data(bytes: &chunkSize, count: 4))
+    wav.append("WAVEfmt ".data(using: .ascii)!)
+    var fmtSize = UInt32(16).littleEndian
+    var audioFmt = UInt16(1).littleEndian
+    var numCh = UInt16(channels).littleEndian
+    var sr = UInt32(sampleRate).littleEndian
+    var byteRate = UInt32(sampleRate * channels * 2).littleEndian
+    var blockAlign = UInt16(channels * 2).littleEndian
+    var bitsPerSample = UInt16(16).littleEndian
+    wav.append(Data(bytes: &fmtSize, count: 4))
+    wav.append(Data(bytes: &audioFmt, count: 2))
+    wav.append(Data(bytes: &numCh, count: 2))
+    wav.append(Data(bytes: &sr, count: 4))
+    wav.append(Data(bytes: &byteRate, count: 4))
+    wav.append(Data(bytes: &blockAlign, count: 2))
+    wav.append(Data(bytes: &bitsPerSample, count: 2))
+    wav.append("data".data(using: .ascii)!)
+    var dataSize = UInt32(pcmBytes).littleEndian
+    wav.append(Data(bytes: &dataSize, count: 4))
+    wav.append(Data(count: pcmBytes)) // 100% digital silence -> zero audible disturbance!
+    try wav.write(to: URL(fileURLWithPath: wavPath))
+
+    let lock = NSLock()
+    var latestTime: Double = 0
+    var minTimeAfterSwitch: Double = 999
+    var switchTriggered = false
+    engine.onStatusUpdate = { upd in
+        guard upd.currentTime >= 0 else { return }
+        lock.lock()
+        latestTime = upd.currentTime
+        if switchTriggered {
+            minTimeAfterSwitch = min(minTimeAfterSwitch, upd.currentTime)
+        }
+        lock.unlock()
+    }
+
+    let track = PlayableTrackDescriptor(id: "silent-devswitch", title: "Silent 12s", artist: "Test", album: "Test", localFilePath: wavPath)
+    engine.play(track: track, startAtSeconds: 4.5)
+    defer { engine.stop() }
+
+    // Wait up to 1.5s for playback to settle near 4.5s+
+    for _ in 0..<30 {
+        usleep(50_000)
+        lock.lock()
+        let t = latestTime
+        lock.unlock()
+        if engine.state == .playing && t >= 4.4 { break }
+    }
+    lock.lock()
+    let timeBeforeSwitch = latestTime
+    lock.unlock()
+    try assertTrue(timeBeforeSwitch >= 4.0, "Expected playback position >= 4.0s before switch, got \(timeBeforeSwitch)")
+
+    // Switch to another device if available, then back to Follow System (`nil`)
+    let altDevice = allDevices.first(where: { $0.id != engine.resolveOutputDevice()?.id })
+    lock.lock()
+    switchTriggered = true
+    lock.unlock()
+    if let alt = altDevice {
+        engine.selectOutputDevice(uid: alt.uid)
+        try assertEqual(engine.selectedDeviceUID, alt.uid, "Explicit device selection must store UID")
+        usleep(350_000)
+        engine.selectOutputDevice(uid: nil)
+        try assertTrue(engine.selectedDeviceUID == nil, "Selecting nil must restore Follow System")
+        usleep(350_000)
+    } else {
+        engine.selectOutputDevice(uid: allDevices[0].uid)
+        usleep(200_000)
+        engine.selectOutputDevice(uid: nil)
+        usleep(200_000)
+    }
+
+    lock.lock()
+    let afterMin = minTimeAfterSwitch
+    let finalTime = latestTime
+    lock.unlock()
+    try assertTrue(engine.state == .playing, "Playback must stay active after output switch, got \(engine.state)")
+    try assertTrue(finalTime >= 4.0, "Playback must NOT restart from 00:00 after device switch (finalTime=\(finalTime))")
+    if afterMin < 999 {
+        try assertTrue(afterMin >= 3.5, "Playback timestamp must never dip back to 00:00 during switch (minAfter=\(afterMin))")
+    }
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

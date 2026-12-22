@@ -481,9 +481,9 @@ public struct AddRemoteSourceSheet: View {
 
     @State private var selectedKind: RemoteSourceKind = .smb
     @State private var name: String = ""
-    @State private var endpointURL: String = "smb://192.168.1.10/Music"
+    @State private var endpointURL: String = ""
     @State private var host: String = ""
-    @State private var port: String = ""
+    @State private var port: String = "22"
     @State private var username: String = ""
     @State private var secret: String = ""
     @State private var rootPath: String = "/"
@@ -494,6 +494,18 @@ public struct AddRemoteSourceSheet: View {
     @State private var selectedCloudPluginId: String = "cloud-alipan"
     @State private var dlnaServers: [DLNADiscoveredServer] = []
     @State private var isScanningDLNA: Bool = false
+
+    // Unified LAN Multi-Protocol Auto-Discovery state
+    @State private var discoveredHosts: [DiscoveredLANHost] = []
+    @State private var isScanningLAN: Bool = false
+    @State private var hasCompletedInitialScan: Bool = false
+    @State private var manualProbeHost: String = ""
+    @State private var isProbingManualHost: Bool = false
+    @State private var selectedServiceID: String?
+    @State private var suppressKindDefaultsOnce: Bool = false
+    @State private var discoveredSMBShares: [String] = []
+    @State private var isEnumeratingSMBShares: Bool = false
+
     @State private var isTesting: Bool = false
     @State private var testStatus: String?
     @State private var testSucceeded: Bool = false
@@ -506,123 +518,165 @@ public struct AddRemoteSourceSheet: View {
                     .font(.system(size: 16, weight: .bold))
                 Spacer()
             }
-            .padding(16)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
 
             Divider()
 
             Form {
-                Picker("音源协议 / 类型", selection: $selectedKind) {
-                    ForEach(RemoteSourceKind.allCases, id: \.self) { k in
-                        Label(k.rawValue, systemImage: k.systemIcon).tag(k)
-                    }
-                }
-                .accessibilityIdentifier("remoteSourceKindPicker")
-                .onChange(of: selectedKind) { _, newKind in applyKindDefaults(newKind) }
+                // Section 1: Automatic Multi-Protocol LAN Discovery (Bonjour + SSDP + Kernel Mounts + Port Fingerprints)
+                lanAutoDiscoverySection
 
-                TextField("显示名称", text: $name, prompt: Text("例如：群晖无损音乐 / 阿里云盘 HiFi"))
-                    .accessibilityIdentifier("remoteSourceNameField")
-
-                if selectedKind == .dlna {
-                    HStack {
-                        Button(action: scanLANForDLNA) {
-                            Label(isScanningDLNA ? "正在局域网 SSDP 扫描..." : "扫描局域网 DLNA / UPnP 服务器", systemImage: "dot.radiowaves.left.and.right")
+                // Section 2: Protocol & Connection Details (crisp single-line labels)
+                Section("连接配置") {
+                    Picker("音源协议", selection: $selectedKind) {
+                        ForEach(RemoteSourceKind.allCases, id: \.self) { k in
+                            Label(k.rawValue, systemImage: k.systemIcon).tag(k)
                         }
-                        .disabled(isScanningDLNA)
-                        .accessibilityIdentifier("scanDLNAButton")
-                        Spacer()
                     }
-                    if !dlnaServers.isEmpty {
-                        ForEach(dlnaServers) { srv in
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(srv.friendlyName).font(.system(size: 12.5, weight: .semibold))
-                                    Text(srv.contentDirectoryControlURL.absoluteString).font(.system(size: 10)).foregroundColor(.secondary)
+                    .accessibilityIdentifier("remoteSourceKindPicker")
+                    .onChange(of: selectedKind) { _, newKind in
+                        if suppressKindDefaultsOnce {
+                            suppressKindDefaultsOnce = false
+                            return
+                        }
+                        selectedServiceID = nil
+                        applyKindDefaults(newKind)
+                    }
+
+                    TextField("显示名称", text: $name, prompt: Text("例如：群晖无损音乐 / 阿里云盘 HiFi"))
+                        .accessibilityIdentifier("remoteSourceNameField")
+
+                    if selectedKind == .dlna {
+                        HStack {
+                            Button(action: scanLANForDLNA) {
+                                Label(isScanningDLNA ? "正在扫描 DLNA..." : "单独扫描 DLNA / UPnP", systemImage: "dot.radiowaves.left.and.right")
+                            }
+                            .disabled(isScanningDLNA)
+                            .accessibilityIdentifier("scanDLNAButton")
+                            Spacer()
+                        }
+                        if !dlnaServers.isEmpty {
+                            ForEach(dlnaServers) { srv in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(srv.friendlyName).font(.system(size: 12.5, weight: .semibold))
+                                        Text(srv.contentDirectoryControlURL.absoluteString).font(.system(size: 10)).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("选用") {
+                                        name = srv.friendlyName
+                                        endpointURL = srv.contentDirectoryControlURL.absoluteString
+                                    }
+                                    .accessibilityIdentifier("selectDLNAServerButton")
                                 }
-                                Spacer()
-                                Button("选用") {
-                                    name = srv.friendlyName
-                                    endpointURL = srv.contentDirectoryControlURL.absoluteString
-                                }
-                                .accessibilityIdentifier("selectDLNAServerButton")
                             }
                         }
-                    }
-                    TextField("ContentDirectory 控制地址", text: $endpointURL)
-                        .accessibilityIdentifier("remoteSourceEndpointField")
-                } else if selectedKind == .s3 {
-                    Picker("对象存储预设", selection: $s3Preset) {
-                        ForEach(S3ProviderPreset.allCases) { p in
-                            Text(p.rawValue).tag(p)
+                        TextField("控制地址", text: $endpointURL, prompt: Text("例如：http://192.168.1.10:8200/ctl/ContentDir"))
+                            .accessibilityIdentifier("remoteSourceEndpointField")
+                    } else if selectedKind == .s3 {
+                        Picker("对象存储预设", selection: $s3Preset) {
+                            ForEach(S3ProviderPreset.allCases) { p in
+                                Text(p.rawValue).tag(p)
+                            }
                         }
-                    }
-                    .onChange(of: s3Preset) { _, p in
-                        region = p.defaultRegion
-                        endpointURL = p.endpointPlaceholder
-                        usePathStyle = p.defaultUsePathStyle
-                        if name.isEmpty { name = p.rawValue }
-                    }
-                    TextField("Endpoint URL", text: $endpointURL)
-                    TextField("Bucket 存储桶名称", text: $bucket)
-                    TextField("Region 地域", text: $region)
-                    TextField("Access Key ID", text: $username)
-                    SecureField("Secret Access Key", text: $secret)
-                    TextField("根目录前缀（可选）", text: $rootPath)
-                    Toggle("使用 Path-Style 路径模式（MinIO / R2 推荐开启）", isOn: $usePathStyle)
-                } else if selectedKind == .cloudPlugin {
-                    Picker("云盘插件", selection: $selectedCloudPluginId) {
-                        Text("阿里云盘 (cloud-alipan)").tag("cloud-alipan")
-                        Text("夸克网盘 (cloud-quark)").tag("cloud-quark")
-                        Text("百度网盘 (cloud-baidu)").tag("cloud-baidu")
-                        ForEach(store.pluginHost.plugins(supporting: .cloudSource).filter {
-                            !["cloud-alipan", "cloud-quark", "cloud-baidu"].contains($0.id)
-                        }) { p in
-                            Text("\(p.manifest.name) (\(p.id))").tag(p.id)
+                        .onChange(of: s3Preset) { _, p in
+                            region = p.defaultRegion
+                            endpointURL = p.endpointPlaceholder
+                            usePathStyle = p.defaultUsePathStyle
+                            if name.isEmpty { name = p.rawValue }
                         }
-                    }
-                    SecureField(cloudCredentialPlaceholder, text: $secret)
-                    Text(cloudCredentialHint)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                } else if selectedKind == .sftp {
-                    TextField("NAS / 服务器主机地址", text: $host)
-                        .accessibilityIdentifier("sftpHostField")
-                    TextField("端口", text: $port)
-                        .accessibilityIdentifier("sftpPortField")
-                    TextField("SSH 用户名", text: $username)
-                        .accessibilityIdentifier("sftpUsernameField")
-                    SecureField("密码（或留空使用 ~/.ssh 默认私钥）", text: $secret)
-                        .accessibilityIdentifier("sftpSecretField")
-                    TextField("远程音乐目录", text: $rootPath)
-                        .accessibilityIdentifier("sftpRootPathField")
-                } else {
-                    TextField(endpointLabel, text: $endpointURL)
-                        .accessibilityIdentifier("remoteSourceEndpointField")
-                    TextField("用户名（可选 / SMB 留空将使用系统钥匙串）", text: $username)
-                        .accessibilityIdentifier("remoteSourceUsernameField")
-                    SecureField(selectedKind == .smb ? "密码（可选，留空自动使用 macOS 钥匙串）" : "密码 / Token / API Key", text: $secret)
-                        .accessibilityIdentifier("remoteSourceSecretField")
-                    if selectedKind == .nfs || selectedKind == .webdav || selectedKind == .openlist {
-                        TextField("起始目录路径（可选，如 /Music/Lossless）", text: $rootPath)
-                            .accessibilityIdentifier("remoteRootPathField")
-                    }
-                }
+                        TextField("Endpoint", text: $endpointURL, prompt: Text(s3Preset.endpointPlaceholder))
+                        TextField("Bucket 名称", text: $bucket, prompt: Text("例如：my-hifi-music"))
+                        TextField("Region 地域", text: $region, prompt: Text(s3Preset.defaultRegion))
+                        TextField("Access Key ID", text: $username)
+                        SecureField("Secret Access Key", text: $secret)
+                        TextField("根目录前缀", text: $rootPath, prompt: Text("可选，例如 /Lossless"))
+                        Toggle("Path-Style 模式（MinIO / R2 推荐）", isOn: $usePathStyle)
+                    } else if selectedKind == .cloudPlugin {
+                        Picker("云盘插件", selection: $selectedCloudPluginId) {
+                            Text("阿里云盘 (cloud-alipan)").tag("cloud-alipan")
+                            Text("夸克网盘 (cloud-quark)").tag("cloud-quark")
+                            Text("百度网盘 (cloud-baidu)").tag("cloud-baidu")
+                            ForEach(store.pluginHost.plugins(supporting: .cloudSource).filter {
+                                !["cloud-alipan", "cloud-quark", "cloud-baidu"].contains($0.id)
+                            }) { p in
+                                Text("\(p.manifest.name) (\(p.id))").tag(p.id)
+                            }
+                        }
+                        SecureField("认证凭证", text: $secret, prompt: Text(cloudCredentialPlaceholder))
+                        Text(cloudCredentialHint)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    } else if selectedKind == .sftp {
+                        TextField("主机地址", text: $host, prompt: Text("例如：192.168.1.10"))
+                            .accessibilityIdentifier("sftpHostField")
+                        TextField("端口", text: $port, prompt: Text("22"))
+                            .accessibilityIdentifier("sftpPortField")
+                        TextField("用户名", text: $username, prompt: Text("SSH 登录用户名"))
+                            .accessibilityIdentifier("sftpUsernameField")
+                        SecureField("密码", text: $secret, prompt: Text("留空则使用 ~/.ssh 默认私钥"))
+                            .accessibilityIdentifier("sftpSecretField")
+                        TextField("起始目录", text: $rootPath, prompt: Text("例如：/volume1/music"))
+                            .accessibilityIdentifier("sftpRootPathField")
+                    } else {
+                        HStack(spacing: 8) {
+                            TextField(endpointLabel, text: $endpointURL, prompt: Text(endpointPrompt))
+                                .accessibilityIdentifier("remoteSourceEndpointField")
+                            if selectedKind == .smb {
+                                Button(isEnumeratingSMBShares ? "枚举中…" : "枚举共享") {
+                                    enumerateSMBSharesForCurrentHost()
+                                }
+                                .controlSize(.small)
+                                .disabled(isEnumeratingSMBShares || LANProtocolDiscovery.extractHostFromUserInput(endpointURL).isEmpty)
+                                .help("使用当前用户名（配合系统钥匙串）或访客列出此主机的 SMB 共享目录")
+                            }
+                        }
 
-                Toggle("并入曲库", isOn: $includeInUnifiedLibrary)
-                    .font(.system(size: 12))
+                        if selectedKind == .smb && !discoveredSMBShares.isEmpty {
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("可用共享")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .padding(.top, 3)
+                                LANPillFlowLayout(spacing: 6) {
+                                    ForEach(discoveredSMBShares, id: \.self) { share in
+                                        smbShareChip(share)
+                                    }
+                                }
+                            }
+                        }
+
+                        if selectedKind != .nfs {
+                            TextField("用户名", text: $username, prompt: Text(usernamePrompt))
+                                .accessibilityIdentifier("remoteSourceUsernameField")
+                            SecureField("密码", text: $secret, prompt: Text(secretPrompt))
+                                .accessibilityIdentifier("remoteSourceSecretField")
+                        }
+                        if selectedKind == .nfs || selectedKind == .webdav || selectedKind == .openlist {
+                            TextField("起始目录", text: $rootPath, prompt: Text("可选，例如 /Music/Lossless"))
+                                .accessibilityIdentifier("remoteRootPathField")
+                        }
+                    }
+
+                    Toggle("并入统一曲库", isOn: $includeInUnifiedLibrary)
+                        .font(.system(size: 12))
+                }
             }
             .formStyle(.grouped)
 
             if let testStatus {
-                HStack {
+                HStack(spacing: 8) {
                     Image(systemName: testSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundColor(testSucceeded ? .green : .orange)
                     Text(testStatus)
                         .font(.system(size: 12))
+                        .lineLimit(2)
                         .accessibilityIdentifier("remoteSourceTestStatus")
                     Spacer()
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 7)
             }
 
             Divider()
@@ -641,18 +695,291 @@ public struct AddRemoteSourceSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 580, height: 540)
+        .frame(width: 640, height: 620)
+        .task {
+            if !hasCompletedInitialScan {
+                await runLANDiscovery()
+            }
+        }
+    }
+
+    // MARK: - Unified LAN Auto-Discovery Section
+
+    private var lanAutoDiscoverySection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                    if isScanningLAN {
+                        ProgressView().controlSize(.mini)
+                        Text("正在自动探测局域网 NAS 与可用协议…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                    } else if discoveredHosts.isEmpty {
+                        Text(hasCompletedInitialScan ? "未自动发现局域网 NAS，可输入主机 IP 精准探测" : "准备扫描局域网…")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    } else {
+                        let protoTotal = discoveredHosts.reduce(0) { $0 + $1.services.count }
+                        Text("发现 \(discoveredHosts.count) 台设备 · \(protoTotal) 个可用协议（点选自动填入）")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    Spacer()
+
+                    Button(action: {
+                        Task { await runLANDiscovery() }
+                    }) {
+                        Label("重新扫描", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .controlSize(.small)
+                    .disabled(isScanningLAN)
+                    .accessibilityIdentifier("scanLANAllButton")
+                }
+
+                // Quick manual IP / hostname probe bar (for NAS without Bonjour/SSDP broadcast)
+                HStack(spacing: 6) {
+                    TextField("指定主机 IP 探测（如 192.168.1.10）", text: $manualProbeHost)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                        .onSubmit {
+                            Task { await probeManualHost() }
+                        }
+                        .accessibilityIdentifier("manualLANProbeHostField")
+
+                    Button(action: {
+                        Task { await probeManualHost() }
+                    }) {
+                        Text(isProbingManualHost ? "探测中…" : "探测协议")
+                            .font(.system(size: 11.5))
+                    }
+                    .controlSize(.small)
+                    .disabled(isProbingManualHost || manualProbeHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("manualLANProbeButton")
+                }
+
+                // Discovered NAS device cards with clickable protocol capsules
+                if !discoveredHosts.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(discoveredHosts) { hostCard in
+                            lanHostCardView(hostCard)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("局域网自动探测")
+        }
+    }
+
+    private func smbShareChip(_ share: String) -> some View {
+        Button(action: {
+            let h = LANProtocolDiscovery.extractHostFromUserInput(endpointURL)
+            if !h.isEmpty {
+                endpointURL = "smb://\(h)/\(share)"
+                if name.isEmpty || name.hasSuffix("(SMB)") {
+                    name = "\(h) · \(share)"
+                }
+            }
+        }) {
+            HStack(spacing: 4) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 9.5))
+                Text(share)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(Color.accentColor.opacity(0.14))
+            .foregroundColor(.accentColor)
+            .cornerRadius(7)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func lanHostCardView(_ hostCard: DiscoveredLANHost) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "externaldrive.connected.to.line.below")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                Text(hostCard.hostName)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(hostCard.ipAddress)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.secondary.opacity(0.12))
+                    .cornerRadius(4)
+                Spacer()
+                Text("\(hostCard.services.count) 项可用")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+
+            LANPillFlowLayout(spacing: 6) {
+                ForEach(hostCard.services) { svc in
+                    lanServicePill(svc)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.035))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
+        .cornerRadius(10)
+    }
+
+    private func lanServicePill(_ svc: DiscoveredLANService) -> some View {
+        let isPicked = selectedServiceID == svc.id
+        return Button(action: { applyDiscoveredService(svc) }) {
+            HStack(spacing: 5) {
+                Image(systemName: svc.kind.systemIcon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(svc.badgeLabel)
+                    .font(.system(size: 11, weight: isPicked ? .semibold : .medium))
+                    .lineLimit(1)
+                if isPicked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                } else if !svc.needsAuth || svc.isAlreadyMounted {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 5.5, height: 5.5)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(isPicked ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
+            .foregroundColor(isPicked ? .accentColor : .primary)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isPicked ? Color.accentColor.opacity(0.75) : Color.primary.opacity(0.10), lineWidth: 1)
+            )
+            .cornerRadius(8)
+        }
+        .buttonStyle(.plain)
+        .help("\(svc.detailSubtitle)（点击自动填入）")
+    }
+
+    private func runLANDiscovery() async {
+        isScanningLAN = true
+        let extra = manualProbeHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let results = await LANProtocolDiscovery.discoverLAN(extraHost: extra.isEmpty ? nil : extra, timeoutSeconds: 2.0)
+        discoveredHosts = results
+        hasCompletedInitialScan = true
+        isScanningLAN = false
+    }
+
+    private func probeManualHost() async {
+        let raw = manualProbeHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        isProbingManualHost = true
+        if let found = await LANProtocolDiscovery.probeHost(raw) {
+            discoveredHosts.removeAll { $0.id == found.id }
+            discoveredHosts.insert(found, at: 0)
+            testSucceeded = true
+            testStatus = "已在 \(found.ipAddress) 探测到 \(found.services.count) 个可用协议"
+        } else {
+            testSucceeded = false
+            testStatus = "未在 \(raw) 探测到常见 NAS / 音乐服务端口，可手动填写地址"
+        }
+        isProbingManualHost = false
+    }
+
+    private func applyDiscoveredService(_ svc: DiscoveredLANService) {
+        selectedServiceID = svc.id
+        discoveredSMBShares = []
+        if selectedKind != svc.kind {
+            suppressKindDefaultsOnce = true
+            selectedKind = svc.kind
+        }
+        name = svc.displayName
+        includeInUnifiedLibrary = RemoteSourceConfig.defaultIncludeInLibrary(for: svc.kind)
+        if svc.kind == .sftp {
+            host = svc.ipAddress
+            port = String(svc.port)
+            endpointURL = svc.endpointURL
+            rootPath = svc.rootPath
+        } else {
+            host = ""
+            port = ""
+            endpointURL = svc.endpointURL
+            rootPath = svc.rootPath
+        }
+        testSucceeded = true
+        if !svc.needsAuth || svc.isAlreadyMounted {
+            testStatus = "已自动填入「\(svc.detailSubtitle)」，可直接测试连接或保存"
+        } else if svc.kind == .smb && svc.endpointURL.hasSuffix("/") {
+            testStatus = "已填入主机 \(svc.ipAddress)，请补全共享名（如 /音乐）或填写用户名后点「枚举共享」"
+            enumerateSMBSharesForCurrentHost()
+        } else {
+            testStatus = "已自动填入「\(svc.detailSubtitle)」，补充账号密码后测试连接"
+        }
+    }
+
+    private func enumerateSMBSharesForCurrentHost() {
+        let h = LANProtocolDiscovery.extractHostFromUserInput(endpointURL)
+        guard !h.isEmpty else { return }
+        isEnumeratingSMBShares = true
+        let userArg = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let shares = await LANProtocolDiscovery.enumerateSMBShares(host: h, username: userArg.isEmpty ? nil : userArg)
+            discoveredSMBShares = shares
+            isEnumeratingSMBShares = false
+            if shares.isEmpty && !userArg.isEmpty {
+                testSucceeded = false
+                testStatus = "未能自动列出共享目录（可能需要先输入密码或在路径末尾手动补充共享名，如 smb://\(h)/Music）"
+            } else if !shares.isEmpty {
+                testSucceeded = true
+                testStatus = "已枚举到 \(shares.count) 个 SMB 共享目录，点击下方目录名即可自动填入"
+            }
+        }
     }
 
     private var endpointLabel: String {
         switch selectedKind {
-        case .smb: return "SMB 共享地址（如 smb://192.168.1.10/Music 或 /Volumes/Music）"
-        case .nfs: return "NFS 地址（如 nfs://192.168.1.10/volume1/music）"
-        case .webdav: return "WebDAV 地址（如 https://nas.local:5006/music）"
-        case .subsonic: return "Subsonic / Navidrome 地址（如 http://192.168.1.10:4533）"
-        case .jellyfin: return "Jellyfin / Emby 地址（如 http://192.168.1.10:8096）"
-        case .openlist: return "AList / OpenList 地址（如 http://127.0.0.1:5244）"
+        case .smb: return "共享地址"
+        case .nfs: return "导出地址"
+        case .webdav: return "服务地址"
+        case .subsonic: return "服务地址"
+        case .jellyfin: return "服务地址"
+        case .openlist: return "服务地址"
         default: return "服务地址"
+        }
+    }
+
+    private var endpointPrompt: String {
+        switch selectedKind {
+        case .smb: return "例如：smb://192.168.1.10/Music 或 /Volumes/Music"
+        case .nfs: return "例如：nfs://192.168.1.10/volume1/music"
+        case .webdav: return "例如：https://nas.local:5006/music"
+        case .subsonic: return "例如：http://192.168.1.10:4533"
+        case .jellyfin: return "例如：http://192.168.1.10:8096"
+        case .openlist: return "例如：http://127.0.0.1:5244"
+        default: return "输入服务端地址"
+        }
+    }
+
+    private var usernamePrompt: String {
+        switch selectedKind {
+        case .smb: return "可选，留空自动使用系统钥匙串"
+        case .subsonic, .jellyfin, .openlist, .webdav: return "登录账号"
+        default: return "用户名"
+        }
+    }
+
+    private var secretPrompt: String {
+        switch selectedKind {
+        case .smb: return "可选，留空自动使用 macOS 钥匙串"
+        case .jellyfin: return "密码或 API Key"
+        default: return "登录密码 / Token"
         }
     }
 
@@ -676,21 +1003,19 @@ public struct AddRemoteSourceSheet: View {
 
     private func applyKindDefaults(_ kind: RemoteSourceKind) {
         testStatus = nil
+        discoveredSMBShares = []
         host = ""
-        port = ""
+        port = kind == .sftp ? "22" : ""
+        endpointURL = ""
         rootPath = "/"
         includeInUnifiedLibrary = RemoteSourceConfig.defaultIncludeInLibrary(for: kind)
         switch kind {
-        case .smb: endpointURL = "smb://192.168.1.10/Music"; name = "NAS (SMB)"
-        case .nfs: endpointURL = "nfs://192.168.1.10/volume1/music"; name = "NAS (NFS)"
-        case .dlna: endpointURL = ""; name = "DLNA 媒体服务器"
-        case .webdav: endpointURL = "https://192.168.1.10:5006/music"; name = "NAS WebDAV"
-        case .subsonic: endpointURL = "http://192.168.1.10:4533"; name = "Navidrome"
-        case .jellyfin: endpointURL = "http://192.168.1.10:8096"; name = "Jellyfin 音乐库"
-        case .openlist: endpointURL = "http://127.0.0.1:5244"; name = "AList / OpenList"
-        case .sftp: host = "192.168.1.10"; port = "22"; rootPath = "/volume1/music"; name = "NAS SFTP"
-        case .s3: endpointURL = s3Preset.endpointPlaceholder; region = s3Preset.defaultRegion; name = s3Preset.rawValue
-        case .cloudPlugin: name = "我的网盘音乐"
+        case .s3:
+            endpointURL = s3Preset.endpointPlaceholder
+            region = s3Preset.defaultRegion
+            if name.isEmpty { name = s3Preset.rawValue }
+        default:
+            break
         }
     }
 
@@ -788,6 +1113,48 @@ public struct AddRemoteSourceSheet: View {
 //    Tabs: 声音风格 (22 Presets + 10-Band) | 耳机适配 (Offline AutoEQ) | 导入与社区
 // ============================================================================
 
+/// True variable-width horizontal wrapping flow layout for discovered protocol & share capsules.
+private struct LANPillFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? 520
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = 0
+        var totalW: CGFloat = 0
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + sz.width > maxW {
+                x = 0
+                y += rowH + spacing
+                rowH = 0
+            }
+            x += sz.width + spacing
+            totalW = max(totalW, x - spacing)
+            rowH = max(rowH, sz.height)
+        }
+        return CGSize(width: max(totalW, min(maxW, totalW)), height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowH: CGFloat = 0
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + sz.width > bounds.maxX {
+                x = bounds.minX
+                y += rowH + spacing
+                rowH = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
+        }
+    }
+}
+
 private enum EQStudioTab: String, CaseIterable {
     case style = "声音风格"
     case headphone = "耳机适配"
@@ -802,6 +1169,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
     @State private var activeTab: EQStudioTab = .style
     @State private var selectedStyleCategory: PEQPresetCategory = .reference
     @State private var showSavePresetPopover: Bool = false
+    @State private var showQRSharePopover: Bool = false
     @State private var newPresetName: String = ""
 
     // Headphone AutoEQ tab state
@@ -812,6 +1180,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
     // Import & Community tab state
     @State private var importRawText: String = ""
     @State private var importPreview: ParsedEQImport? = nil
+    @State private var importDetectedViaQR: Bool = false
     @State private var importCustomName: String = ""
     @State private var importError: String? = nil
     @State private var isImportDropTargeted: Bool = false
@@ -890,14 +1259,19 @@ public struct AudioSettingsAndSignalPathSheet: View {
 
                                 Spacer()
 
-                                Button(action: { store.copyCurrentEQShareCode() }) {
-                                    Label("复制分享码", systemImage: "doc.on.doc")
+                                Button(action: { showQRSharePopover.toggle() }) {
+                                    Label("分享二维码", systemImage: "qrcode")
                                         .font(.system(size: 11, weight: .medium))
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(!anyEQOn)
-                                .help("复制单行 TapeAmp 分享码")
+                                .help("浮出 EQ 二维码卡片（右键可复制图片或导出 PNG）")
+                                .popover(isPresented: $showQRSharePopover, arrowEdge: .bottom) {
+                                    EQQRCodeSharePopover(store: store) {
+                                        showQRSharePopover = false
+                                    }
+                                }
 
                                 Button(action: { store.exportCurrentEQAsAutoEQFile() }) {
                                     Label("导出 .txt", systemImage: "square.and.arrow.up")
@@ -983,8 +1357,16 @@ public struct AudioSettingsAndSignalPathSheet: View {
                             HStack {
                                 Picker("播放设备", selection: Binding(
                                     get: { store.selectedDeviceUID ?? "" },
-                                    set: { store.selectOutputDevice($0) }
+                                    set: { store.selectOutputDevice($0.isEmpty ? nil : $0) }
                                 )) {
+                                    let sysDefaultName = store.outputDevices.first(where: { $0.isDefault })?.name
+                                    Text(sysDefaultName.map { "跟随系统（当前：\($0)）" } ?? "跟随系统默认输出")
+                                        .tag("")
+                                    Divider()
+                                    if let pinnedUID = store.selectedDeviceUID,
+                                       !store.outputDevices.contains(where: { $0.uid == pinnedUID }) {
+                                        Text("已断开设备（自动回退系统默认）").tag(pinnedUID)
+                                    }
                                     ForEach(store.outputDevices) { dev in
                                         Text("\(dev.name)（\(dev.transport.rawValue)）").tag(dev.uid)
                                     }
@@ -1582,25 +1964,26 @@ public struct AudioSettingsAndSignalPathSheet: View {
 
     private var importAndCommunityTabBody: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // 1. Auto-Detect Import Area (Zero Format Dropdown!)
+            // 1. Auto-Detect Import Area (QR Code Image First + Clipboard Screenshot/Text + .txt/.json)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text("导入 EQ 参数")
+                    Text("导入 EQ 二维码 / 参数")
                         .font(.system(size: 12.5, weight: .bold))
                     Spacer()
-                    Button(action: pasteAndDetectFromClipboard) {
-                        Label("从剪贴板导入", systemImage: "doc.on.clipboard")
+                    Button(action: pickAndImportEQFile) {
+                        Label("导入二维码 / 文件…", systemImage: "qrcode")
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
-                    Button(action: pickAndImportEQFile) {
-                        Label("选择文件…", systemImage: "folder")
+                    Button(action: pasteAndDetectFromClipboard) {
+                        Label("识别剪贴板", systemImage: "doc.on.clipboard")
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help("自动识别剪贴板中的 EQ 二维码截图/图片，或参数文本")
                 }
 
                 ZStack(alignment: .topLeading) {
@@ -1615,14 +1998,20 @@ public struct AudioSettingsAndSignalPathSheet: View {
                         )
                         .cornerRadius(8)
                         .onChange(of: importRawText) { _, newText in
-                            parseImportInput(newText, fallbackName: nil)
+                            if !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                importDetectedViaQR = false
+                                parseImportInput(newText, fallbackName: nil)
+                            } else if !importDetectedViaQR {
+                                importPreview = nil
+                                importError = nil
+                            }
                         }
-                        .onDrop(of: [.fileURL], isTargeted: $isImportDropTargeted) { providers in
+                        .onDrop(of: [.fileURL, .png, .tiff, .image], isTargeted: $isImportDropTargeted) { providers in
                             handleDroppedEQFile(providers)
                         }
 
                     if importRawText.isEmpty {
-                        Text("直接粘贴参数文本，或将文件拖入此处…")
+                        Text("拖入 EQ 二维码图片（PNG/JPG/截图）或参数文件，也可粘贴文本…")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary.opacity(0.7))
                             .padding(.horizontal, 10)
@@ -1631,11 +2020,11 @@ public struct AudioSettingsAndSignalPathSheet: View {
                     }
                 }
 
-                Text("自动识别 AutoEQ / Equalizer APO (.txt)、Poweramp (.json) 与 TapeAmp 分享码")
+                Text("支持识别 TapeAmp 二维码图片与截图，兼容 AutoEQ (.txt) 与 Poweramp (.json)")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
 
-                if let err = importError, !importRawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let err = importError {
                     Text(err)
                         .font(.system(size: 11))
                         .foregroundColor(.orange)
@@ -1645,7 +2034,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
                 if let preview = importPreview {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text("已识别：\(preview.format.rawValue)")
+                            Text("已识别：\(importDetectedViaQR ? "EQ 二维码" : preview.format.rawValue)")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
@@ -1659,6 +2048,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
                             Button("清空") {
                                 importRawText = ""
                                 importPreview = nil
+                                importDetectedViaQR = false
                                 importError = nil
                             }
                             .font(.system(size: 10.5))
@@ -1793,21 +2183,43 @@ public struct AudioSettingsAndSignalPathSheet: View {
         }
     }
 
-    // MARK: - Import Helpers
+    // MARK: - Import Helpers (QR Image + Clipboard Screenshot + Text/JSON Files)
 
     private func pasteAndDetectFromClipboard() {
-        guard let str = NSPasteboard.general.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            importError = "剪贴板中没有文本内容"
+        let pb = NSPasteboard.general
+
+        // 1. Check clipboard image first (copied QR card, WeChat image, or macOS screenshot)
+        if let imgData = pb.data(forType: .png) ?? pb.data(forType: .tiff) {
+            importFromQRImageData(imgData, fallbackName: nil, sourceLabel: "剪贴板图片")
             return
         }
+        if let nsImg = NSImage(pasteboard: pb),
+           let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            importFromQRCGImage(cgImg, fallbackName: nil, sourceLabel: "剪贴板图片")
+            return
+        }
+
+        // 2. Check copied image/text file URL on clipboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let firstURL = urls.first {
+            loadEQFile(firstURL)
+            return
+        }
+
+        // 3. Fallback to clipboard text (share code / Poweramp JSON / AutoEQ .txt)
+        guard let str = pb.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            importError = "剪贴板中没有二维码图片或文本内容"
+            return
+        }
+        importDetectedViaQR = false
         importRawText = str
         parseImportInput(str, fallbackName: nil)
     }
 
     private func pickAndImportEQFile() {
         let panel = NSOpenPanel()
-        panel.title = "选择 AutoEQ (.txt) 或 Poweramp (.json) 预设文件"
-        panel.allowedContentTypes = [.plainText, .json]
+        panel.title = "选择 EQ 二维码图片，或 AutoEQ (.txt) / Poweramp (.json) 文件"
+        panel.allowedContentTypes = [.image, .png, .jpeg, .tiff, .plainText, .json]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
@@ -1817,30 +2229,88 @@ public struct AudioSettingsAndSignalPathSheet: View {
 
     private func handleDroppedEQFile(_ providers: [NSItemProvider]) -> Bool {
         guard let p = providers.first else { return false }
-        p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL?
-            if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else {
-                url = item as? URL
+        if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else {
+                    url = item as? URL
+                }
+                if let url {
+                    DispatchQueue.main.async { loadEQFile(url) }
+                }
             }
-            if let url {
-                DispatchQueue.main.async { loadEQFile(url) }
+            return true
+        }
+        for imgType in [UTType.png, UTType.tiff, UTType.image] {
+            if p.hasItemConformingToTypeIdentifier(imgType.identifier) {
+                p.loadDataRepresentation(forTypeIdentifier: imgType.identifier) { data, _ in
+                    if let data {
+                        DispatchQueue.main.async {
+                            importFromQRImageData(data, fallbackName: nil, sourceLabel: "拖入图片")
+                        }
+                    }
+                }
+                return true
             }
         }
-        return true
+        return false
     }
 
     private func loadEQFile(_ url: URL) {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
-            importError = "无法读取文件（请确认是 UTF-8 文本或 JSON 文件）"
-            return
-        }
         let stem = url.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: " ParametricEQ", with: "")
+            .replacingOccurrences(of: " QR", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = stem.isEmpty ? nil : stem
+
+        if let ut = UTType(filenameExtension: url.pathExtension), ut.conforms(to: .image) {
+            guard let data = try? Data(contentsOf: url) else {
+                importError = "无法读取图片文件"
+                return
+            }
+            importFromQRImageData(data, fallbackName: fallback, sourceLabel: url.lastPathComponent)
+            return
+        }
+
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            importError = "无法读取文件（请确认是二维码图片或 UTF-8 文本/JSON 文件）"
+            return
+        }
+        importDetectedViaQR = false
         importRawText = text
-        parseImportInput(text, fallbackName: stem.isEmpty ? nil : stem)
+        parseImportInput(text, fallbackName: fallback)
+    }
+
+    private func importFromQRImageData(_ data: Data, fallbackName: String?, sourceLabel: String) {
+        switch EQQRCodeCodec.decodeAndParseEQ(from: data, fallbackName: fallbackName) {
+        case .success(let parsed):
+            importRawText = ""
+            importDetectedViaQR = true
+            importPreview = parsed
+            importCustomName = parsed.name
+            importError = nil
+        case .failure:
+            importDetectedViaQR = false
+            importPreview = nil
+            importError = "未能在\(sourceLabel)中识别到有效的 TapeAmp EQ 二维码"
+        }
+    }
+
+    private func importFromQRCGImage(_ cgImage: CGImage, fallbackName: String?, sourceLabel: String) {
+        switch EQQRCodeCodec.decodeAndParseEQ(from: cgImage, fallbackName: fallbackName) {
+        case .success(let parsed):
+            importRawText = ""
+            importDetectedViaQR = true
+            importPreview = parsed
+            importCustomName = parsed.name
+            importError = nil
+        case .failure:
+            importDetectedViaQR = false
+            importPreview = nil
+            importError = "未能在\(sourceLabel)中识别到有效的 TapeAmp EQ 二维码"
+        }
     }
 
     private func parseImportInput(_ text: String, fallbackName: String?) {
@@ -1870,6 +2340,130 @@ public struct AudioSettingsAndSignalPathSheet: View {
         case .bitPerfect: return Color(red: 0.96, green: 0.76, blue: 0.18)
         case .highQuality: return .cyan
         case .resampled: return .orange
+        }
+    }
+}
+
+private struct EQQRCodeSharePopover: View {
+    @ObservedObject var store: TapeAmpStore
+    var onDismiss: () -> Void
+
+    @State private var snapshot: TapeAmpStore.EQShareSnapshot?
+    @State private var cardCGImage: CGImage?
+    @State private var previewNSImage: NSImage?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if let snap = snapshot, let img = previewNSImage, let cg = cardCGImage {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(snap.name)
+                            .font(.system(size: 13, weight: .bold))
+                            .lineLimit(1)
+                        Text(snap.summary)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+
+                Image(nsImage: img)
+                    .interpolation(.none)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 228)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                    .contextMenu {
+                        Button {
+                            store.copyEQQRImageToClipboard(cg)
+                        } label: {
+                            Label("复制二维码图片", systemImage: "doc.on.doc")
+                        }
+
+                        Button {
+                            store.saveEQQRImageAsPNG(cg, suggestedName: snap.name)
+                        } label: {
+                            Label("导出二维码为 PNG…", systemImage: "square.and.arrow.down")
+                        }
+
+                        Divider()
+
+                        Button {
+                            store.copyCurrentEQShareCode()
+                        } label: {
+                            Label("复制纯文本分享码", systemImage: "link")
+                        }
+                    }
+                    .help("右键二维码可复制图片或导出 PNG")
+
+                Text("右键二维码可复制图片或导出 PNG")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+
+                HStack(spacing: 8) {
+                    Button(action: {
+                        store.copyEQQRImageToClipboard(cg)
+                    }) {
+                        Label("复制图片", systemImage: "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button(action: {
+                        store.saveEQQRImageAsPNG(cg, suggestedName: snap.name)
+                    }) {
+                        Label("导出 PNG…", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button(action: {
+                        store.copyCurrentEQShareCode()
+                    }) {
+                        Image(systemName: "link")
+                            .font(.system(size: 11.5))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("复制纯文本分享码")
+                }
+            } else {
+                Text("当前未开启均衡器，无法生成二维码")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .padding(16)
+            }
+        }
+        .padding(14)
+        .frame(width: 266)
+        .onAppear {
+            regenerateQR()
+        }
+    }
+
+    private func regenerateQR() {
+        guard let snap = store.buildCurrentEQShareSnapshot() else {
+            snapshot = nil
+            cardCGImage = nil
+            previewNSImage = nil
+            return
+        }
+        snapshot = snap
+        if let cg = EQQRCodeCodec.generateShareCardCGImage(
+            payload: snap.shareCode,
+            title: snap.name,
+            subtitle: snap.summary,
+            qrPixelSize: 560
+        ) {
+            cardCGImage = cg
+            previewNSImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
     }
 }

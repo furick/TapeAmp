@@ -23,7 +23,7 @@ public struct CDMujiLayout: Equatable, Codable, Sendable {
     public var fallbackAspectRatio: CGFloat = 0.9729 // 718 × 738
     public var discCenter = CGPoint(x: 0.500, y: 0.494)
     public var discDiameterRatio: CGFloat = 0.628    // relative to plate width
-    public var statusLEDCenter = CGPoint(x: 0.939, y: 0.055)
+    public var statusLEDCenter = CGPoint(x: 0.936, y: 0.058)
     public var statusLEDRadius: CGFloat = 0.0085
 
     public init() {}
@@ -40,10 +40,10 @@ public struct CDMujiLayout: Equatable, Codable, Sendable {
 
 public struct CDDiscmanLayout: Equatable, Codable, Sendable {
     public var fallbackAspectRatio: CGFloat = 0.8280 // 703 × 849
-    public var discCenter = CGPoint(x: 0.498, y: 0.438)
+    public var discCenter = CGPoint(x: 0.495, y: 0.431)
     public var discDiameterRatio: CGFloat = 0.768    // relative to plate width
-    public var lidDiameterRatio: CGFloat = 0.808     // circular frosted flip-up lid
-    public var lcdRect = CGRect(x: 0.326, y: 0.792, width: 0.348, height: 0.064)
+    public var lidDiameterRatio: CGFloat = 0.802     // circular frosted flip-up lid (seats flush in 0.804 machined bevel)
+    public var lcdRect = CGRect(x: 0.318, y: 0.799, width: 0.364, height: 0.060)
     public var openLatchRect = CGRect(x: 0.935, y: 0.145, width: 0.065, height: 0.092)
 
     // 5 Invisible Sculpted Crescent Key Hotspots
@@ -77,18 +77,18 @@ public struct CDDiscmanLayout: Equatable, Codable, Sendable {
 
 public struct CD100Layout: Equatable, Codable, Sendable {
     public var fallbackAspectRatio: CGFloat = 1.3303 // 870 × 654
-    public var bayRect = CGRect(x: 0.064, y: 0.056, width: 0.436, height: 0.562)
-    public var discCenter = CGPoint(x: 0.285, y: 0.342)
+    public var bayRect = CGRect(x: 0.067, y: 0.052, width: 0.432, height: 0.564)
+    public var discCenter = CGPoint(x: 0.284, y: 0.337)
     public var discDiameterRatio: CGFloat = 0.382    // relative to plate width
-    public var openCloseButton = CGRect(x: 0.812, y: 0.482, width: 0.122, height: 0.066)
-    public var ledMatrixRect = CGRect(x: 0.066, y: 0.678, width: 0.870, height: 0.138)
+    public var openCloseButton = CGRect(x: 0.810, y: 0.480, width: 0.121, height: 0.064)
+    public var ledMatrixRect = CGRect(x: 0.067, y: 0.677, width: 0.865, height: 0.133)
 
     // 5 Invisible Bottom Mechanical Key Hotspots
-    public var btnPlayPause = CGRect(x: 0.064, y: 0.876, width: 0.160, height: 0.068)
-    public var btnPrev = CGRect(x: 0.314, y: 0.876, width: 0.158, height: 0.068)
-    public var btnNext = CGRect(x: 0.506, y: 0.876, width: 0.120, height: 0.068)
-    public var btnFav = CGRect(x: 0.660, y: 0.876, width: 0.120, height: 0.068)
-    public var btnRepeat = CGRect(x: 0.814, y: 0.876, width: 0.120, height: 0.068)
+    public var btnPlayPause = CGRect(x: 0.066, y: 0.878, width: 0.159, height: 0.064)
+    public var btnPrev = CGRect(x: 0.314, y: 0.878, width: 0.159, height: 0.064)
+    public var btnNext = CGRect(x: 0.505, y: 0.878, width: 0.120, height: 0.064)
+    public var btnFav = CGRect(x: 0.658, y: 0.878, width: 0.120, height: 0.064)
+    public var btnRepeat = CGRect(x: 0.811, y: 0.878, width: 0.120, height: 0.064)
 
     public init() {}
 
@@ -116,13 +116,6 @@ public struct CD100Layout: Equatable, Codable, Sendable {
 
 public struct CDPlayerSkinView: View {
     @ObservedObject var store: TapeAmpStore
-
-    private enum RightTab: Int, CaseIterable {
-        case cdRack = 0
-        case queue = 1
-        case lyrics = 2
-        case comments = 3
-    }
 
     private enum DiscSwapPhase {
         case idle
@@ -158,18 +151,16 @@ public struct CDPlayerSkinView: View {
     @State private var selectedCalibrationID: String? = "discBounds"
     @State private var cursorNormalized: CGPoint?
 
-    // Collapsible Right CD Rack / Queue / Lyrics / Comments Pane
-    @State private var showRightPane: Bool = true
-    @State private var rightTab: RightTab = .cdRack
-    @State private var rackSearchQuery: String = ""
-    @FocusState private var isRackSearchFocused: Bool
-
     public init(store: TapeAmpStore) {
         self.store = store
     }
 
     private var style: CDPlayerStyle { store.cdPlayerStyle }
     private var isDarkDesk: Bool { style.isDarkDesk }
+
+    private var material: HardwareMaterialProfile {
+        HardwareMaterialProfile.resolve(skin: .cdPlayer, cdPlayerStyle: style)
+    }
 
     private var accentColor: Color {
         switch style {
@@ -179,44 +170,60 @@ public struct CDPlayerSkinView: View {
         }
     }
 
-    private var deskPrimaryText: Color {
-        isDarkDesk ? Color(hex: "#f1f5f9") : Color(hex: "#1e293b")
+    private var stageTopPadding: CGFloat {
+        switch style {
+        case .muji: return 4
+        case .discman: return 4
+        case .cd100: return 48
+        }
     }
 
-    private var deskSecondaryText: Color {
-        isDarkDesk ? Color(hex: "#94a3b8") : Color(hex: "#64748b")
+    private var stageBottomPadding: CGFloat {
+        switch style {
+        case .muji: return 4
+        case .discman: return 8
+        case .cd100: return 14
+        }
     }
 
-    private var deskControlSurface: Color {
-        isDarkDesk ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+    private var stageHorizontalPadding: CGFloat {
+        switch style {
+        case .muji: return 10
+        case .discman: return 10
+        case .cd100: return 4
+        }
     }
 
-    private var deskBorderColor: Color {
-        isDarkDesk ? Color.white.opacity(0.10) : Color.black.opacity(0.09)
+    private func compactModelTag(for candidate: CDPlayerStyle) -> String {
+        switch candidate {
+        case .muji: return "MUJI"
+        case .discman: return "Discman"
+        case .cd100: return "CD100"
+        }
     }
 
-    private var commentsPluginID: String? {
-        store.primaryCommentsPlugin?.id
+    private func modelDotColor(for candidate: CDPlayerStyle) -> Color {
+        switch candidate {
+        case .muji: return Color(hex: "#d97706")
+        case .discman: return Color(hex: "#38bdf8")
+        case .cd100: return Color(hex: "#22c55e")
+        }
     }
 
-    private var filteredAlbums: [AlbumSummary] {
-        let q = rackSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.albums }
-        return store.albums.filter {
-            $0.album.lowercased().contains(q)
-                || $0.albumArtist.lowercased().contains(q)
-                || $0.genre.lowercased().contains(q)
+    private func toggleHardwareLibrary() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if store.isHardwarePeripheralHidden {
+                store.isHardwarePeripheralHidden = false
+                store.isHardwareLibraryExpanded = true
+            } else {
+                store.isHardwareLibraryExpanded.toggle()
+            }
         }
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            // LEFT: Studio Desk Stage (Top Bar + Hardware Plate + Calibration + Quiet Bottom Controls)
+        ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                topDeskToolbar
-
-                Spacer(minLength: 4)
-
                 CDHardwareSandwichStage(
                     store: store,
                     style: style,
@@ -235,40 +242,35 @@ public struct CDPlayerSkinView: View {
                     discShadowBoost: discShadowBoost,
                     isCalibrationMode: isCalibrationMode,
                     selectedCalibrationID: $selectedCalibrationID,
-                    cursorNormalized: $cursorNormalized
+                    cursorNormalized: $cursorNormalized,
+                    onToggleLibrary: toggleHardwareLibrary
                 )
-                .padding(.top, style == .muji ? 12 : 10)
-                .padding(.bottom, style == .muji ? 72 : 10)
-                .padding(.horizontal, 26)
+                .padding(.top, stageTopPadding)
+                .padding(.bottom, stageBottomPadding)
+                .padding(.horizontal, stageHorizontalPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .zIndex(10)
 
-                if isCalibrationMode {
-                    calibrationInspectorBar
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 8)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                Spacer(minLength: 2)
-
-                bottomControlBar
+                microControlDock
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 2)
+                    .zIndex(1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(deskBackdrop.ignoresSafeArea())
 
-            // RIGHT: Collapsible CD Rack / Queue / Lyrics / Comments Pane
-            if showRightPane {
-                Rectangle()
-                    .fill(deskBorderColor)
-                    .frame(width: 1)
-
-                rightCollectorPane
-                    .frame(width: 332)
-                    .transition(.move(edge: .trailing))
+            if isCalibrationMode {
+                calibrationInspectorBar
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 2)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(80)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.clear)
         .preferredColorScheme(isDarkDesk ? .dark : .light)
         .background(hiddenKeyboardBridge)
+        .contextMenu { hardwareContextMenu }
         .onAppear {
             reloadPlate(force: false)
             displayedArtwork = store.currentArtworkImage
@@ -303,283 +305,33 @@ public struct CDPlayerSkinView: View {
         }
     }
 
-    // MARK: - Studio Desk Backdrop
+    // MARK: - Hardware-Matched Micro Control Dock (Strictly Fits 432px Bare Chassis)
 
-    @ViewBuilder
-    private var deskBackdrop: some View {
-        switch style {
-        case .muji:
-            // Sunlit warm matte architectural gallery wall for wall-mounted MUJI CPD-4
-            LinearGradient(
-                colors: [
-                    Color(red: 0.955, green: 0.949, blue: 0.933),
-                    Color(red: 0.910, green: 0.902, blue: 0.882)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .discman:
-            // Sleek nocturnal obsidian-slate studio desk with subtle ambient album halo
-            ZStack {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.088, green: 0.098, blue: 0.132),
-                        Color(red: 0.048, green: 0.054, blue: 0.076)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [
-                        store.ambientPrimaryColor.opacity(0.22),
-                        Color.clear
-                    ],
-                    center: .center,
-                    startRadius: 30,
-                    endRadius: 380
-                )
-            }
-        case .cd100:
-            // Bright minimalist 1982 European audio studio table
-            LinearGradient(
-                colors: [
-                    Color(red: 0.912, green: 0.922, blue: 0.938),
-                    Color(red: 0.842, green: 0.858, blue: 0.882)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
-    }
+    private var microControlDock: some View {
+        let mat = material
+        let trackBg: Color = mat.isShellLight ? Color.black.opacity(0.14) : Color.white.opacity(0.16)
+        let recessBg: Color = mat.isShellLight ? Color.black.opacity(0.06) : Color.black.opacity(0.26)
 
-    // MARK: - Top Desk Toolbar (3-Model Pill + 校准 + ◫ Rack + 换肤)
-
-    private var topDeskToolbar: some View {
-        HStack(spacing: 8) {
-            Spacer().frame(width: 72) // macOS traffic lights breathing room
-
-            // 3-Model Classic CD Player Switcher Pill
-            HStack(spacing: 2) {
-                ForEach(CDPlayerStyle.allCases) { candidate in
-                    let active = store.cdPlayerStyle == candidate
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            store.cdPlayerStyle = candidate
-                        }
-                    }) {
-                        Text(candidate.shortLabel)
-                            .font(.system(size: 11, weight: active ? .bold : .medium))
-                            .foregroundColor(active ? .white : deskSecondaryText)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(
-                                Capsule()
-                                    .fill(active ? accentColor : Color.clear)
-                            )
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(2.5)
-            .background(
-                Capsule()
-                    .fill(deskControlSurface)
-                    .overlay(Capsule().stroke(deskBorderColor, lineWidth: 0.8))
-            )
-
-            Spacer(minLength: 4)
-
-            // 校准 (⌥⌘D)
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isCalibrationMode.toggle()
-                }
-            }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "viewfinder")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text(isCalibrationMode ? "退出校准" : "校准")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .padding(.horizontal, 8.5)
-                .padding(.vertical, 4.5)
-                .background(
-                    isCalibrationMode
-                        ? Color(hex: "#22c55e").opacity(isDarkDesk ? 0.26 : 0.18)
-                        : deskControlSurface
-                )
-                .foregroundColor(
-                    isCalibrationMode
-                        ? (isDarkDesk ? Color(hex: "#86efac") : Color(hex: "#15803d"))
-                        : deskPrimaryText.opacity(0.84)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(isCalibrationMode ? Color(hex: "#22c55e").opacity(0.65) : deskBorderColor, lineWidth: 0.9)
-                )
-                .cornerRadius(8)
-            }
-            .buttonStyle(.plain)
-            .help("开启/关闭归一化坐标校准 Debug 模式 (⌥⌘D)")
-
-            // ◫ Right CD Rack Toggle
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showRightPane.toggle()
-                }
-            }) {
-                Image(systemName: "sidebar.right")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(showRightPane ? accentColor : deskSecondaryText)
-                    .frame(width: 28, height: 26)
-                    .background(deskControlSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(deskBorderColor, lineWidth: 0.8))
-                    .cornerRadius(7)
-            }
-            .buttonStyle(.plain)
-            .help(showRightPane ? "收起右侧 CD 碟架" : "展开右侧 CD 碟架")
-
-            // 换肤 (⌘⇧T)
-            Button(action: { store.showSkinPopover.toggle() }) {
-                Image(systemName: "paintpalette")
-                    .font(.system(size: 12))
-                    .foregroundColor(deskPrimaryText.opacity(0.86))
-                    .frame(width: 28, height: 26)
-                    .background(deskControlSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(deskBorderColor, lineWidth: 0.8))
-                    .cornerRadius(7)
-            }
-            .buttonStyle(.plain)
-            .help("切换皮肤外观 (⌘⇧T)")
-            .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
-                SkinSwitcherPopoverView(
-                    store: store,
-                    palette: SkinPalette.resolve(
-                        skin: isDarkDesk ? .cdPlayer : .liquidLight,
-                        ambientPrimary: store.ambientPrimaryColor,
-                        ambientAccent: accentColor,
-                        custom: store.customTheme
-                    )
-                )
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 6)
-    }
-
-    // MARK: - Quiet Bottom Control Bar (Full 10-Slot Control Parity!)
-
-    private var bottomControlBar: some View {
-        VStack(spacing: 7) {
-            // Row 1: Now Playing Metadata + Isolated Live Draggable Scrubber
-            HStack(spacing: 12) {
-                HStack(spacing: 7) {
-                    Text(store.currentTrack?.title ?? "等待放入 CD 专辑")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(deskPrimaryText)
-                        .lineLimit(1)
-
-                    if let track = store.currentTrack {
-                        Text("· \(track.artist)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(deskSecondaryText)
-                            .lineLimit(1)
-
-                        Text(track.specBadge)
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(accentColor)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(accentColor.opacity(isDarkDesk ? 0.16 : 0.12))
-                            .cornerRadius(4)
-                            .fixedSize()
-                    }
-                }
-                .layoutPriority(1)
-
-                CDLiveScrubberView(
-                    clock: store.clock,
-                    accent: accentColor,
-                    trackBg: isDarkDesk ? Color.white.opacity(0.14) : Color.black.opacity(0.12),
-                    textColor: deskSecondaryText
-                ) { targetSec in
-                    store.seek(to: targetSec)
-                }
-                .frame(minWidth: 145, maxWidth: 280)
+        return VStack(spacing: 4) {
+            // Row 1: Isolated Live Draggable Scrubber
+            CDLiveScrubberView(
+                clock: store.clock,
+                accent: accentColor,
+                trackBg: trackBg,
+                textColor: mat.keycapText
+            ) { targetSec in
+                store.seek(to: targetSec)
             }
 
-            // Row 2: Full 10-Slot Controls (Library, Heart, Shuffle, Repeat, Transport, EQ/DAC, Volume+Mute, [词], Mini CD)
-            HStack(spacing: 6) {
-                // 🗂 曲库 ⌘L
-                Button(action: { store.onToggleLibraryWindow?() }) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "books.vertical")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("曲库")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("⌘L")
-                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(deskSecondaryText)
-                    }
-                    .foregroundColor(deskPrimaryText.opacity(0.9))
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 4)
-                    .background(deskControlSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(deskBorderColor, lineWidth: 0.8))
-                    .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .help("打开 / 收起独立曲库窗口 (⌘L)")
-
-                // Heart
-                if let track = store.currentTrack {
-                    Button(action: { store.toggleFavorite(for: track) }) {
-                        Image(systemName: track.isFavorite ? "heart.fill" : "heart")
-                            .font(.system(size: 12))
-                            .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : deskSecondaryText)
-                            .frame(width: 20, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
-                } else {
-                    Image(systemName: "heart")
-                        .font(.system(size: 12))
-                        .foregroundColor(deskSecondaryText.opacity(0.4))
-                        .frame(width: 20, height: 22)
-                }
-
-                // Shuffle
-                Button(action: { store.isShuffled.toggle() }) {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(store.isShuffled ? accentColor : deskSecondaryText)
-                        .frame(width: 20, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(store.isShuffled ? "随机播放：开启" : "随机播放：关闭")
-
-                // Repeat 3-State
-                Button(action: { store.cycleRepeatMode() }) {
-                    Image(systemName: store.repeatMode.icon)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(store.repeatMode == .off ? deskSecondaryText : accentColor)
-                        .frame(width: 20, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("循环模式：\(store.repeatMode.rawValue)")
-
-                // Subtle inline transport (handy for MUJI Prev/Next as well as quick reach)
-                HStack(spacing: 3) {
+            // Row 2: Essential Playback Controls (Transport + Shuffle/Repeat + EQ + Volume + 3-Model Dots)
+            HStack(spacing: 5) {
+                // Play / Prev / Next micro transport cluster
+                HStack(spacing: 2) {
                     Button(action: { store.playPreviousTrack() }) {
                         Image(systemName: "backward.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(deskPrimaryText.opacity(0.8))
-                            .frame(width: 18, height: 20)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(mat.keycapActiveText.opacity(0.85))
+                            .frame(width: 19, height: 20)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -587,9 +339,9 @@ public struct CDPlayerSkinView: View {
 
                     Button(action: { store.togglePlayPause() }) {
                         Image(systemName: store.playbackState == .playing ? "pause.fill" : "play.fill")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10.5, weight: .bold))
                             .foregroundColor(accentColor)
-                            .frame(width: 20, height: 20)
+                            .frame(width: 22, height: 20)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -597,376 +349,306 @@ public struct CDPlayerSkinView: View {
 
                     Button(action: { store.playNextTrack() }) {
                         Image(systemName: "forward.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(deskPrimaryText.opacity(0.8))
-                            .frame(width: 18, height: 20)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(mat.keycapActiveText.opacity(0.85))
+                            .frame(width: 19, height: 20)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("下一曲")
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .background(deskControlSurface)
-                .cornerRadius(6)
+                .padding(.horizontal, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(mat.keycapBg)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(mat.keycapBorder, lineWidth: 0.75)
+                        )
+                )
 
-                Spacer(minLength: 2)
+                // Shuffle & Repeat
+                HStack(spacing: 2) {
+                    Button(action: { store.isShuffled.toggle() }) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(store.isShuffled ? accentColor : mat.keycapText.opacity(0.75))
+                            .frame(width: 19, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.isShuffled ? "随机播放：开启" : "随机播放：关闭")
 
-                // EQ / DAC
+                    Button(action: { store.cycleRepeatMode() }) {
+                        Image(systemName: store.repeatMode.icon)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(store.repeatMode == .off ? mat.keycapText.opacity(0.75) : accentColor)
+                            .frame(width: 19, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("循环模式：\(store.repeatMode.rawValue)")
+                }
+
+                // Compact EQ / DAC Icon Button
                 Button(action: { store.showAudioSettingsSheet = true }) {
-                    HStack(spacing: 3.5) {
+                    ZStack(alignment: .topTrailing) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 10, weight: .semibold))
-                        Text(store.isEQEnabled ? "EQ·\(store.activeEQShortLabel)" : "EQ/DAC")
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
+                            .foregroundColor(store.isEQEnabled ? accentColor : mat.keycapText.opacity(0.85))
+                            .frame(width: 22, height: 20)
+
+                        if store.isEQEnabled {
+                            Circle()
+                                .fill(accentColor)
+                                .frame(width: 4, height: 4)
+                                .shadow(color: accentColor.opacity(0.85), radius: 2)
+                                .offset(x: -2, y: 2)
+                        }
                     }
-                    .foregroundColor(store.isEQEnabled ? accentColor : deskPrimaryText.opacity(0.82))
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 4)
-                    .background(store.isEQEnabled ? accentColor.opacity(isDarkDesk ? 0.18 : 0.12) : deskControlSurface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(store.isEQEnabled ? accentColor.opacity(0.5) : deskBorderColor, lineWidth: 0.8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .fill(store.isEQEnabled ? mat.keycapActiveBg : mat.keycapBg)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    .stroke(store.isEQEnabled ? accentColor.opacity(0.55) : mat.keycapBorder, lineWidth: 0.75)
+                            )
                     )
-                    .cornerRadius(7)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("均衡器与高解析 DAC 信号路径设置")
+                .help(store.isEQEnabled ? "均衡器：\(store.activeEQShortLabel)（点击设置）" : "均衡器与高解析 DAC 设置")
 
-                // Volume Slider + Mute
+                // Compact Volume Slider + Mute
                 CDCompactVolumeControl(
                     volume: store.volume,
                     accent: accentColor,
-                    secondaryText: deskSecondaryText,
+                    secondaryText: mat.keycapText,
+                    sliderWidth: 48,
                     onToggleMute: { store.toggleMute() },
                     onChangeVolume: { store.setVolume($0) }
                 )
 
-                // [词] Desktop Lyrics Toggle
-                CDDesktopLyricsToggle(
-                    store: store,
-                    accent: accentColor,
-                    secondaryText: deskSecondaryText
-                )
+                Spacer(minLength: 2)
 
-                // 迷你 CD 机
-                Button(action: { store.onToggleMiniPlayer?() }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "pip.enter")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("迷你 CD 机")
-                            .font(.system(size: 10, weight: .semibold))
+                // Compact 3-Model Hardware Selector Dots (MUJI / Discman / CD100)
+                HStack(spacing: 2) {
+                    ForEach(CDPlayerStyle.allCases) { candidate in
+                        let active = store.cdPlayerStyle == candidate
+                        let dotColor = modelDotColor(for: candidate)
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                store.cdPlayerStyle = candidate
+                            }
+                        }) {
+                            HStack(spacing: 3) {
+                                Circle()
+                                    .fill(active ? dotColor : mat.keycapText.opacity(0.32))
+                                    .frame(width: 4.5, height: 4.5)
+                                    .shadow(color: active ? dotColor.opacity(0.85) : .clear, radius: 2.5)
+                                Text(compactModelTag(for: candidate))
+                                    .font(.system(size: 8.8, weight: active ? .bold : .medium, design: .rounded))
+                                    .foregroundColor(active ? mat.keycapActiveText : mat.keycapText.opacity(0.78))
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 5)
+                            .frame(height: 18)
+                            .background(
+                                Capsule()
+                                    .fill(active ? mat.keycapBg : Color.clear)
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(active ? mat.keycapBorder : Color.clear, lineWidth: 0.7)
+                                    )
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(candidate.rawValue)
                     }
-                    .foregroundColor(deskPrimaryText.opacity(0.86))
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 4)
-                    .background(deskControlSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(deskBorderColor, lineWidth: 0.8))
-                    .cornerRadius(7)
                 }
-                .buttonStyle(.plain)
-                .help("切换迷你 CD 唱机模式 (⌘⇧M)")
+                .padding(2)
+                .background(
+                    Capsule()
+                        .fill(recessBg)
+                        .overlay(Capsule().stroke(mat.seamColor, lineWidth: 0.65))
+                )
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(
-            (isDarkDesk ? Color.black.opacity(0.30) : Color.white.opacity(0.55))
-                .overlay(alignment: .top) {
-                    Rectangle().fill(deskBorderColor).frame(height: 1)
-                }
-        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(HardwareSurfaceBackdrop(material: mat, cornerRadius: 10))
+        .shadow(color: .black.opacity(isDarkDesk ? 0.38 : 0.20), radius: 11, x: 0, y: 6)
+        .shadow(color: .black.opacity(isDarkDesk ? 0.18 : 0.10), radius: 2.5, x: 0, y: 1.5)
     }
 
-    // MARK: - Interactive Calibration Inspector Bar (⌥⌘D)
+    // MARK: - Compact Interactive Calibration Overlay (⌥⌘D · Fits 432px Chassis)
 
     private var calibrationInspectorBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Label("坐标校准 · \(style.rawValue)", systemImage: "viewfinder.circle.fill")
-                    .font(.system(size: 11, weight: .bold))
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Label("校准 · \(compactModelTag(for: style))", systemImage: "viewfinder.circle.fill")
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(Color(hex: "#86efac"))
+                    .fixedSize()
 
-                Text("(\(plateSourceLabel))")
-                    .font(.system(size: 9.5, design: .monospaced))
+                Text(plateSourceLabel)
+                    .font(.system(size: 9, design: .monospaced))
                     .foregroundColor(.white.opacity(0.65))
+                    .lineLimit(1)
+
+                Spacer(minLength: 2)
 
                 if let pt = cursorNormalized {
-                    Text(String(format: "指针 (%.3f, %.3f)", pt.x, pt.y))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(Color(hex: "#38bdf8"))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
                         .background(Color.black.opacity(0.45))
                         .cornerRadius(4)
+                        .fixedSize()
                 }
 
-                Spacer()
-
-                Button("导入 PNG 底图…") {
-                    if let url = SkinPlateAssetLoader.shared.importPlateInteractive(targetBaseName: style.plateAssetName) {
-                        reloadPlate(force: true)
-                        store.showTemporaryBanner("已加载自定义底图：\(url.lastPathComponent)")
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isCalibrationMode = false
                     }
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(width: 18, height: 18)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Circle())
                 }
-                .font(.system(size: 10.5, weight: .semibold))
+                .buttonStyle(.plain)
+                .help("退出坐标校准模式 (⌥⌘D)")
+            }
+
+            HStack(spacing: 6) {
+                Button("导入底图…") {
+                    importCustomPlateInteractive()
+                }
+                .font(.system(size: 10, weight: .semibold))
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#7c3aed"))
-                .controlSize(.small)
+                .controlSize(.mini)
 
-                Button("重载底图") {
+                Button("重载") {
                     reloadPlate(force: true)
                     store.showTemporaryBanner("已重新检测底图：\(plateSourceLabel)")
                 }
-                .font(.system(size: 10.5))
+                .font(.system(size: 10))
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
 
-                Button("重置默认") {
+                Button("重置") {
                     resetActiveLayout()
                 }
-                .font(.system(size: 10.5))
+                .font(.system(size: 10))
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
+
+                Spacer(minLength: 2)
 
                 Button("复制 Swift 坐标") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(exportActiveLayoutSwiftCode(), forType: .string)
                     store.showTemporaryBanner("已复制 \(style.rawValue) 归一化坐标代码")
                 }
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .buttonStyle(.borderedProminent)
                 .tint(Color(hex: "#16a34a"))
-                .controlSize(.small)
-            }
-
-            HStack {
-                Text("拖动线框移动位置，拖动选中框右下角白点缩放；当前读取 `Assets/Skins/\(style.plateAssetName).png` 或用户皮肤目录。")
-                    .font(.system(size: 9.8))
-                    .foregroundColor(.white.opacity(0.68))
-                    .lineLimit(1)
-                Spacer()
+                .controlSize(.mini)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.76))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.84))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(hex: "#22c55e").opacity(0.5), lineWidth: 1)
+                .stroke(Color(hex: "#22c55e").opacity(0.55), lineWidth: 1)
         )
         .cornerRadius(10)
+        .shadow(color: .black.opacity(0.45), radius: 12, x: 0, y: 6)
     }
 
-    // MARK: - Collapsible Right Panel (CD 碟架 / 队列 / 歌词 / 热评)
+    // MARK: - Bare Hardware Context Menu
 
-    private var rightCollectorPane: some View {
-        let panePalette = SkinPalette.resolve(
-            skin: isDarkDesk ? .cdPlayer : .liquidLight,
-            ambientPrimary: store.ambientPrimaryColor,
-            ambientAccent: accentColor,
-            custom: store.customTheme
-        )
-        let paneBg: Color = isDarkDesk
-            ? Color(red: 0.062, green: 0.070, blue: 0.094).opacity(0.95)
-            : Color.white.opacity(0.76)
+    @ViewBuilder
+    private var hardwareContextMenu: some View {
+        let isLibraryVisible = !store.isHardwarePeripheralHidden && store.isHardwareLibraryExpanded
+        Button(isLibraryVisible ? "收起曲库 (⌘L)" : "打开曲库 (⌘L)") {
+            toggleHardwareLibrary()
+        }
 
-        return VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                rightTabButton("CD 碟架", tab: .cdRack)
-                rightTabButton("队列", tab: .queue)
-                rightTabButton("歌词", tab: .lyrics)
-                if commentsPluginID != nil {
-                    rightTabButton("热评", tab: .comments)
-                }
+        Button(store.isHardwarePeripheralHidden ? "展开右侧外设" : "收起右侧外设") {
+            withAnimation(.easeInOut(duration: 0.20)) {
+                store.isHardwarePeripheralHidden.toggle()
             }
-            .padding(10)
+        }
 
-            Rectangle()
-                .fill(deskBorderColor)
-                .frame(height: 1)
+        Divider()
 
-            switch rightTab {
-            case .cdRack:
-                cdAlbumRackContent
-            case .queue:
-                PlayQueueDrawerView(store: store, palette: panePalette)
-            case .lyrics:
-                SyncedLyricsView(store: store, palette: panePalette)
-            case .comments:
-                if let pid = commentsPluginID {
-                    NetEaseCommentsPanelView(store: store, pluginId: pid, palette: panePalette)
+        ForEach(CDPlayerStyle.allCases) { candidate in
+            Button(action: {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    store.cdPlayerStyle = candidate
+                }
+            }) {
+                if store.cdPlayerStyle == candidate {
+                    Label(candidate.rawValue, systemImage: "checkmark")
                 } else {
-                    cdAlbumRackContent
+                    Text(candidate.rawValue)
                 }
             }
         }
-        .background(paneBg)
-    }
 
-    private func rightTabButton(_ title: String, tab: RightTab) -> some View {
-        let active = rightTab == tab
-        return Button(title) {
-            rightTab = tab
-            if tab == .comments, let pid = commentsPluginID {
-                store.loadCommentsForCurrentTrack(pluginId: pid)
-            }
+        Button("换碟演示") {
+            triggerAlbumDiscSwap()
         }
-        .font(.system(size: 11.5, weight: active ? .bold : .medium))
-        .foregroundColor(active ? .white : deskSecondaryText)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-        .background(active ? accentColor : Color.clear)
-        .cornerRadius(7)
-        .buttonStyle(.plain)
-    }
 
-    private var cdAlbumRackContent: some View {
-        VStack(spacing: 8) {
-            // Search Bar
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundColor(deskSecondaryText)
-                TextField("搜索 CD 专辑、艺术家…", text: $rackSearchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(deskPrimaryText)
-                    .focused($isRackSearchFocused)
-                if !rackSearchQuery.isEmpty {
-                    Button(action: { rackSearchQuery = "" }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(deskSecondaryText)
-                    }
-                    .buttonStyle(.plain)
+        Button("切换皮肤外观 (⌘⇧T)") {
+            if store.isHardwarePeripheralHidden {
+                withAnimation(.easeInOut(duration: 0.20)) {
+                    store.isHardwarePeripheralHidden = false
                 }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(deskControlSurface)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(deskBorderColor, lineWidth: 0.7))
-            .cornerRadius(8)
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-
-            HStack {
-                Text("CD 收藏碟架（\(filteredAlbums.count)）")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(deskSecondaryText)
-                Spacer()
-                Button("换碟演示") {
-                    triggerAlbumDiscSwap()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    store.librarySkinPopoverToggleToken &+= 1
                 }
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(accentColor)
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 14)
-
-            if filteredAlbums.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "opticaldisc")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundColor(deskSecondaryText.opacity(0.45))
-                    Text(store.albums.isEmpty ? "曲库尚无专辑" : "未找到匹配的 CD 专辑")
-                        .font(.system(size: 12))
-                        .foregroundColor(deskSecondaryText)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(showsIndicators: false) {
-                    LazyVGrid(
-                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                        spacing: 12
-                    ) {
-                        ForEach(filteredAlbums) { album in
-                            let isCurrent = store.currentTrack?.album == album.album
-                            Button(action: {
-                                store.playAlbum(album, triggerTapeSwap: true)
-                            }) {
-                                VStack(spacing: 7) {
-                                    // Miniature Circular CD Disc Card
-                                    ZStack {
-                                        AsyncArtworkView(
-                                            artworkKey: album.sampleArtworkKey,
-                                            localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
-                                            size: 96,
-                                            cornerRadius: 48
-                                        )
-                                        .clipShape(CDDiscAnnulusShape(holeRatio: 0.165))
-
-                                        // Subtle iridescent sheen + clear acrylic clamping hub
-                                        CDDiscAnnulusShape(holeRatio: 0.165)
-                                            .fill(
-                                                AngularGradient(
-                                                    colors: [
-                                                        Color.white.opacity(0.14),
-                                                        Color.cyan.opacity(0.08),
-                                                        Color.clear,
-                                                        Color.pink.opacity(0.08),
-                                                        Color.white.opacity(0.14)
-                                                    ],
-                                                    center: .center
-                                                )
-                                            )
-                                            .frame(width: 96, height: 96)
-
-                                        Circle()
-                                            .strokeBorder(Color.white.opacity(0.45), lineWidth: 5)
-                                            .frame(width: 28, height: 28)
-
-                                        Circle()
-                                            .strokeBorder(isCurrent ? accentColor : Color.white.opacity(0.32), lineWidth: isCurrent ? 2.0 : 0.9)
-                                            .frame(width: 96, height: 96)
-                                    }
-                                    .shadow(
-                                        color: isCurrent ? accentColor.opacity(0.36) : Color.black.opacity(isDarkDesk ? 0.42 : 0.16),
-                                        radius: isCurrent ? 9 : 6,
-                                        y: 3
-                                    )
-
-                                    VStack(spacing: 2) {
-                                        Text(album.album)
-                                            .font(.system(size: 11.5, weight: .bold))
-                                            .foregroundColor(deskPrimaryText)
-                                            .lineLimit(1)
-                                        Text(album.albumArtist)
-                                            .font(.system(size: 10))
-                                            .foregroundColor(deskSecondaryText)
-                                            .lineLimit(1)
-                                        HStack(spacing: 4) {
-                                            Text("\(album.trackCount) 首")
-                                                .font(.system(size: 9, design: .monospaced))
-                                                .foregroundColor(deskSecondaryText.opacity(0.85))
-                                            if let hr = album.hiResBadge {
-                                                Text(hr)
-                                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                                    .foregroundColor(accentColor)
-                                            }
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .padding(.horizontal, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(isCurrent ? accentColor.opacity(isDarkDesk ? 0.16 : 0.11) : deskControlSurface)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(isCurrent ? accentColor.opacity(0.65) : deskBorderColor, lineWidth: isCurrent ? 1.2 : 0.7)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 14)
-                }
+                store.librarySkinPopoverToggleToken &+= 1
             }
+        }
+
+        Button("迷你 CD 机模式 (⌘⇧M)") {
+            store.onToggleMiniPlayer?()
+        }
+
+        Divider()
+
+        Button(isCalibrationMode ? "退出坐标校准 (⌥⌘D)" : "坐标校准模式 (⌥⌘D)") {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isCalibrationMode.toggle()
+            }
+        }
+
+        Button("导入自定义底图…") {
+            importCustomPlateInteractive()
+        }
+
+        Divider()
+
+        Button("关闭窗口") {
+            store.onCloseMainWindow?()
+        }
+    }
+
+    private func importCustomPlateInteractive() {
+        if let url = SkinPlateAssetLoader.shared.importPlateInteractive(targetBaseName: style.plateAssetName) {
+            reloadPlate(force: true)
+            store.showTemporaryBanner("已加载自定义底图：\(url.lastPathComponent)")
         }
     }
 
@@ -1160,6 +842,7 @@ private struct CDHardwareSandwichStage: View {
     let isCalibrationMode: Bool
     @Binding var selectedCalibrationID: String?
     @Binding var cursorNormalized: CGPoint?
+    let onToggleLibrary: () -> Void
 
     private var effectiveAspectRatio: CGFloat {
         if let img = plateImage, img.size.height > 1 {
@@ -1185,6 +868,34 @@ private struct CDHardwareSandwichStage: View {
     }
 
     var body: some View {
+        if style == .muji {
+            VStack(spacing: 0) {
+                plateSandwichBody
+                    .zIndex(1)
+
+                if isCalibrationMode {
+                    Color.clear
+                        .frame(height: 70)
+                        .allowsHitTesting(false)
+                } else {
+                    MUJIElasticPullCordView(
+                        cordRestLength: 44,
+                        zoneHeight: 72,
+                        isPlaying: store.playbackState == .playing
+                    ) {
+                        store.togglePlayPause()
+                    }
+                    .padding(.top, -2)
+                    .zIndex(20)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        } else {
+            plateSandwichBody
+        }
+    }
+
+    private var plateSandwichBody: some View {
         Color.clear
             .aspectRatio(effectiveAspectRatio, contentMode: .fit)
             .overlay {
@@ -1208,11 +919,17 @@ private struct CDHardwareSandwichStage: View {
                             }
                         }
                         .shadow(
-                            color: Color.black.opacity(style.isDarkDesk ? 0.58 : 0.24),
-                            radius: style == .muji ? 22 : 26,
-                            y: style == .muji ? 14 : 14
+                            color: Color.black.opacity(style.isDarkDesk ? 0.38 : 0.20),
+                            radius: 14,
+                            x: 0,
+                            y: 8
                         )
-                        .allowsHitTesting(false)
+                        .shadow(
+                            color: Color.black.opacity(style.isDarkDesk ? 0.18 : 0.10),
+                            radius: 3.5,
+                            x: 0,
+                            y: 2
+                        )
                         .zIndex(0)
 
                         // ====================================================
@@ -1255,9 +972,6 @@ private struct CDHardwareSandwichStage: View {
         let ledPx = mujiLayout.statusLEDCenter.denormalized(in: plateSize)
         let ledDiameter = max(4.5, plateSize.width * mujiLayout.statusLEDRadius * 2.0)
 
-        let restLen = max(48, min(86, plateSize.height * 0.155))
-        let cordCanvasH = restLen + MUJIElasticPullCordView.extraStretchAllowance
-
         // 2A) Exposed Spinning Album CD with 3-Phase Lift-Slide Swap (elevates above spindle while lifted!)
         SpinningAlbumCDView(
             artwork: displayedArtwork,
@@ -1289,7 +1003,7 @@ private struct CDHardwareSandwichStage: View {
             .allowsHitTesting(false)
             .zIndex(3)
 
-        // 2C) Minimalist Status Power LED at top-right (0.939, 0.055)
+        // 2C) Minimalist Status Power LED at top-right (0.936, 0.058)
         CDStatusLEDView(
             isActive: store.playbackState == .playing,
             isStandby: store.currentTrack != nil,
@@ -1300,19 +1014,18 @@ private struct CDHardwareSandwichStage: View {
         .allowsHitTesting(false)
         .zIndex(5)
 
-        // 3A) Dynamic Elastic Pull-Cord Hanging Directly Below Bottom-Center of MUJI Square Casing!
+        // 3A) Double-click exposed CD disc to unfold/collapse the attached Library bay
         if !isCalibrationMode {
-            MUJIElasticPullCordView(
-                cordRestLength: restLen,
-                isPlaying: store.playbackState == .playing
-            ) {
-                store.togglePlayPause()
-            }
-            .position(
-                x: plateSize.width * 0.500,
-                y: (plateSize.height - 2) + cordCanvasH * 0.5
+            let isLibraryVisible = !store.isHardwarePeripheralHidden && store.isHardwareLibraryExpanded
+            CDLidTapTarget(
+                tooltip: isLibraryVisible ? "双击碟面 · 收起曲库" : "双击碟面 · 展开曲库选碟",
+                isCircle: true,
+                onSingleTap: nil,
+                onDoubleTap: onToggleLibrary
             )
-            .zIndex(12)
+            .frame(width: discDiameter, height: discDiameter)
+            .position(discCenterPx)
+            .zIndex(9)
         }
     }
 
@@ -1382,15 +1095,23 @@ private struct CDHardwareSandwichStage: View {
 
         // 3B) Clickable Circular Disc-Bay Window Toggle + Open Latch + 5 Crescent Key Hotspots
         if !isCalibrationMode {
-            // Clicking frosted window (or exposed disc bay) smoothly flips the lid open/closed
+            // Clicking frosted window flips lid open/closed; double-clicking toggles Library cleanly
             CDLidTapTarget(
-                tooltip: isDiscmanLidOpen ? "合上磨砂顶盖" : "翻开磨砂顶盖 · 检视高清碟面",
-                isCircle: true
-            ) {
-                withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
-                    isDiscmanLidOpen.toggle()
+                tooltip: isDiscmanLidOpen ? "单击合上顶盖 · 双击切换曲库" : "单击翻开顶盖 · 双击切换曲库",
+                isCircle: true,
+                onSingleTap: {
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
+                        isDiscmanLidOpen.toggle()
+                    }
+                },
+                onDoubleTap: {
+                    let nextExpanded = store.isHardwarePeripheralHidden ? true : !store.isHardwareLibraryExpanded
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
+                        isDiscmanLidOpen = nextExpanded
+                    }
+                    onToggleLibrary()
                 }
-            }
+            )
             .frame(width: lidDiameter, height: lidDiameter)
             .position(discCenterPx)
             .zIndex(9)
@@ -1518,16 +1239,24 @@ private struct CDHardwareSandwichStage: View {
         .allowsHitTesting(false)
         .zIndex(8)
 
-        // 3B) Clickable Smoked Lid Bay + OPEN/CLOSE + 5 Bottom Mechanical Key Hotspots
+        // 3B) Clickable Smoked Lid Bay (single-click lid, double-click library) + OPEN/CLOSE + 5 Bottom Keys
         if !isCalibrationMode {
             CDLidTapTarget(
-                tooltip: isCD100LidOpen ? "合上熏黑亚克力顶盖" : "翻开熏黑亚克力顶盖",
-                isCircle: false
-            ) {
-                withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
-                    isCD100LidOpen.toggle()
+                tooltip: isCD100LidOpen ? "单击合上顶盖 · 双击切换曲库" : "单击翻开顶盖 · 双击切换曲库",
+                isCircle: false,
+                onSingleTap: {
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
+                        isCD100LidOpen.toggle()
+                    }
+                },
+                onDoubleTap: {
+                    let nextExpanded = store.isHardwarePeripheralHidden ? true : !store.isHardwareLibraryExpanded
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
+                        isCD100LidOpen = nextExpanded
+                    }
+                    onToggleLibrary()
                 }
-            }
+            )
             .frame(width: bayFrame.width, height: bayFrame.height)
             .position(bayFrame.centerPoint)
             .zIndex(9)
@@ -1712,7 +1441,7 @@ private final class CDRotationStateTracker {
     }
 }
 
-private struct CDDiscAnnulusShape: Shape {
+struct CDDiscAnnulusShape: Shape {
     let holeRatio: CGFloat
 
     func path(in rect: CGRect) -> Path {
@@ -2009,191 +1738,315 @@ private struct CDStatusLEDView: View {
 }
 
 private struct MUJIElasticPullCordView: View {
-    static let extraStretchAllowance: CGFloat = 66
+    static let extraStretchAllowance: CGFloat = 68
 
     let cordRestLength: CGFloat
+    let zoneHeight: CGFloat
     let isPlaying: Bool
     let onPullToggle: () -> Void
 
     @State private var pullY: CGFloat = 0.0
     @State private var pullX: CGFloat = 0.0
     @State private var isHovered: Bool = false
-    @State private var isCursorPushed: Bool = false
+    @State private var isPulling: Bool = false
     @State private var crossedThreshold: Bool = false
+
+    private let hitWidth: CGFloat = 88
 
     var body: some View {
         let totalLen = cordRestLength + max(0, pullY)
-        let canvasW: CGFloat = 68
+        let canvasW: CGFloat = hitWidth
         let canvasH: CGFloat = cordRestLength + Self.extraStretchAllowance
 
-        ZStack(alignment: .top) {
-            // Flexible 3-layer shaded matte white MUJI power cord + wall shadow
-            Canvas { ctx, size in
-                let start = CGPoint(x: size.width * 0.5, y: 0)
-                let end = CGPoint(x: size.width * 0.5 + pullX, y: totalLen)
-                let ctrl = CGPoint(x: size.width * 0.5 + pullX * 0.28, y: totalLen * 0.52)
-
-                var shadowPath = Path()
-                shadowPath.move(to: CGPoint(x: start.x + 3.5, y: start.y + 1))
-                shadowPath.addQuadCurve(
-                    to: CGPoint(x: end.x + 4.5, y: end.y + 2),
-                    control: CGPoint(x: ctrl.x + 4.0, y: ctrl.y + 1.5)
-                )
-                ctx.stroke(
-                    shadowPath,
-                    with: .color(Color.black.opacity(0.14)),
-                    style: StrokeStyle(lineWidth: 5.2, lineCap: .round)
-                )
-
-                var cordPath = Path()
-                cordPath.move(to: start)
-                cordPath.addQuadCurve(to: end, control: ctrl)
-
-                // Outer subtle matte contour
-                ctx.stroke(
-                    cordPath,
-                    with: .color(Color(hex: "#c9c6be")),
-                    style: StrokeStyle(lineWidth: 5.4, lineCap: .round)
-                )
-                // Core MUJI off-white matte power cord
-                ctx.stroke(
-                    cordPath,
-                    with: .color(Color(hex: "#f7f6f2")),
-                    style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
-                )
-                // Subtle top-left specular thread highlight
-                var hiPath = Path()
-                hiPath.move(to: CGPoint(x: start.x - 0.8, y: start.y))
-                hiPath.addQuadCurve(
-                    to: CGPoint(x: end.x - 0.8, y: end.y),
-                    control: CGPoint(x: ctrl.x - 0.8, y: ctrl.y)
-                )
-                ctx.stroke(
-                    hiPath,
-                    with: .color(Color.white.opacity(0.85)),
-                    style: StrokeStyle(lineWidth: 1.1, lineCap: .round)
-                )
-            }
-            .frame(width: canvasW, height: canvasH)
-            .allowsHitTesting(false)
-
-            // Strain-relief grommet at exit from bottom of MUJI casing
-            RoundedRectangle(cornerRadius: 2.5)
-                .fill(
-                    LinearGradient(
-                        colors: [Color(hex: "#e5e3dc"), Color(hex: "#f8f7f3"), Color(hex: "#d2cfc6")],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .frame(width: 9, height: 10)
-                .overlay(RoundedRectangle(cornerRadius: 2.5).stroke(Color.black.opacity(0.12), lineWidth: 0.6))
-                .allowsHitTesting(false)
-
-            // Tactile Cylindrical Pull Weight / Switch Handle at cord tip
-            ZStack {
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(hex: "#ffffff"), Color(hex: "#f1efe9"), Color(hex: "#dcd9d0")],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .overlay(
-                        Capsule()
-                            .stroke(isHovered ? Color(hex: "#d97706").opacity(0.75) : Color.black.opacity(0.14), lineWidth: isHovered ? 1.2 : 0.7)
-                    )
-                    .frame(width: 11, height: 22)
-                    .shadow(color: .black.opacity(0.18), radius: 3, x: 1.5, y: 2)
-
-                // Subtle micro indicator dot showing playing state
-                Circle()
-                    .fill(isPlaying ? Color(hex: "#22c55e") : Color(hex: "#94a3b8").opacity(0.55))
-                    .frame(width: 3.5, height: 3.5)
-            }
-            .offset(x: pullX, y: totalLen - 6)
-            .allowsHitTesting(false)
-
-            // Crisp hover tooltip hugging the pull-cord tip
-            if isHovered {
-                Text(isPlaying ? "拉动电源线 · 暂停" : "拉动电源线 · 播放")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(Color.black.opacity(0.84)))
-                    .shadow(color: .black.opacity(0.32), radius: 4, y: 2)
-                    .offset(x: pullX, y: totalLen + 22)
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
-            }
-        }
-        .frame(width: canvasW, height: canvasH, alignment: .top)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
-                isHovered = hovering
-            }
-            if hovering && !isCursorPushed {
-                NSCursor.pointingHand.push()
-                isCursorPushed = true
-            } else if !hovering && isCursorPushed {
-                NSCursor.pop()
-                isCursorPushed = false
-            }
-        }
-        .onDisappear {
-            if isCursorPushed {
-                NSCursor.pop()
-                isCursorPushed = false
-            }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { val in
-                    let dy = max(0, val.translation.height)
-                    // Smooth rubber-band damping
-                    let dampedY = min(54, dy * 0.65)
-                    let dampedX = max(-18, min(18, val.translation.width * 0.28))
-                    pullY = dampedY
-                    pullX = dampedX
-                    if !crossedThreshold && dampedY >= 15 {
-                        crossedThreshold = true
-                        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-                    }
+        // Interactive AppKit hit-catcher sits 100% INSIDE the VStack layout zone above microControlDock,
+        // returning mouseDownCanMoveWindow = false so pulling never drags the borderless window.
+        // Visual cord + handle + tooltip render in an unclipped top-aligned overlay so stretching smoothly
+        // extends downward past the resting zone without clipping.
+        MUJIPullCordMouseCatcher(
+            onHoverChanged: { hovering in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHovered = hovering
                 }
-                .onEnded { val in
-                    let isQuickTap = hypot(val.translation.width, val.translation.height) < 10
-                    let shouldToggle = isQuickTap || crossedThreshold
-                    crossedThreshold = false
+            },
+            onDragChanged: { dx, dy in
+                isPulling = true
+                let dampedY = min(54, max(0, dy) * 0.65)
+                let dampedX = max(-18, min(18, dx * 0.28))
+                pullY = dampedY
+                pullX = dampedX
+                if !crossedThreshold && dampedY >= 14 {
+                    crossedThreshold = true
+                    NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+                }
+            },
+            onDragEnded: { dx, dy in
+                isPulling = false
+                let isQuickTap = hypot(dx, dy) < 8
+                let shouldToggle = isQuickTap || crossedThreshold
+                crossedThreshold = false
 
-                    if isQuickTap {
-                        // Crisp tug down then bouncy spring return!
-                        withAnimation(.easeOut(duration: 0.09)) {
-                            pullY = 22
-                            pullX = 0
-                        }
-                        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-                        onPullToggle()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.48)) {
-                                pullY = 0
-                                pullX = 0
-                            }
-                        }
-                    } else {
+                if isQuickTap {
+                    // Crisp downward tug + bouncy spring return on single click
+                    withAnimation(.easeOut(duration: 0.09)) {
+                        pullY = 22
+                        pullX = 0
+                    }
+                    NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+                    onPullToggle()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.48)) {
                             pullY = 0
                             pullX = 0
                         }
-                        if shouldToggle {
-                            onPullToggle()
-                        }
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.48)) {
+                        pullY = 0
+                        pullX = 0
+                    }
+                    if shouldToggle {
+                        onPullToggle()
                     }
                 }
+            }
         )
+        .frame(width: hitWidth, height: zoneHeight)
+        .overlay(alignment: .top) {
+            ZStack(alignment: .top) {
+                // Flexible 3-layer shaded matte white MUJI power cord + wall shadow
+                Canvas { ctx, size in
+                    let start = CGPoint(x: size.width * 0.5, y: 0)
+                    let end = CGPoint(x: size.width * 0.5 + pullX, y: totalLen)
+                    let ctrl = CGPoint(x: size.width * 0.5 + pullX * 0.28, y: totalLen * 0.52)
+
+                    var shadowPath = Path()
+                    shadowPath.move(to: CGPoint(x: start.x + 3.5, y: start.y + 1))
+                    shadowPath.addQuadCurve(
+                        to: CGPoint(x: end.x + 4.5, y: end.y + 2),
+                        control: CGPoint(x: ctrl.x + 4.0, y: ctrl.y + 1.5)
+                    )
+                    ctx.stroke(
+                        shadowPath,
+                        with: .color(Color.black.opacity(0.14)),
+                        style: StrokeStyle(lineWidth: 5.2, lineCap: .round)
+                    )
+
+                    var cordPath = Path()
+                    cordPath.move(to: start)
+                    cordPath.addQuadCurve(to: end, control: ctrl)
+
+                    // Outer subtle matte contour
+                    ctx.stroke(
+                        cordPath,
+                        with: .color(Color(hex: "#c9c6be")),
+                        style: StrokeStyle(lineWidth: 5.4, lineCap: .round)
+                    )
+                    // Core MUJI off-white matte power cord
+                    ctx.stroke(
+                        cordPath,
+                        with: .color(Color(hex: "#f7f6f2")),
+                        style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
+                    )
+                    // Subtle top-left specular thread highlight
+                    var hiPath = Path()
+                    hiPath.move(to: CGPoint(x: start.x - 0.8, y: start.y))
+                    hiPath.addQuadCurve(
+                        to: CGPoint(x: end.x - 0.8, y: end.y),
+                        control: CGPoint(x: ctrl.x - 0.8, y: ctrl.y)
+                    )
+                    ctx.stroke(
+                        hiPath,
+                        with: .color(Color.white.opacity(0.85)),
+                        style: StrokeStyle(lineWidth: 1.1, lineCap: .round)
+                    )
+                }
+                .frame(width: canvasW, height: canvasH)
+
+                // Strain-relief grommet at exit from bottom of MUJI casing
+                RoundedRectangle(cornerRadius: 2.5)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#e5e3dc"), Color(hex: "#f8f7f3"), Color(hex: "#d2cfc6")],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: 9, height: 10)
+                    .overlay(RoundedRectangle(cornerRadius: 2.5).stroke(Color.black.opacity(0.12), lineWidth: 0.6))
+
+                // Tactile Cylindrical Pull Weight / Switch Handle at cord tip
+                let highlightActive = isHovered || isPulling || crossedThreshold
+                ZStack {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(hex: "#ffffff"), Color(hex: "#f1efe9"), Color(hex: "#dcd9d0")],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    crossedThreshold
+                                        ? Color(hex: "#d97706")
+                                        : (highlightActive ? Color(hex: "#d97706").opacity(0.75) : Color.black.opacity(0.14)),
+                                    lineWidth: crossedThreshold ? 1.6 : (highlightActive ? 1.2 : 0.7)
+                                )
+                        )
+                        .frame(width: 11, height: 22)
+                        .shadow(
+                            color: crossedThreshold ? Color(hex: "#d97706").opacity(0.35) : .black.opacity(0.18),
+                            radius: crossedThreshold ? 5 : 3,
+                            x: 1.5,
+                            y: 2
+                        )
+
+                    // Subtle micro indicator dot showing playing state
+                    Circle()
+                        .fill(isPlaying ? Color(hex: "#22c55e") : Color(hex: "#94a3b8").opacity(0.55))
+                        .frame(width: 3.5, height: 3.5)
+                }
+                .scaleEffect(isPulling ? 1.06 : (isHovered ? 1.03 : 1.0))
+                .offset(x: pullX, y: totalLen - 6)
+
+                // Crisp hover/pull tooltip beside the cord handle
+                if isHovered || isPulling {
+                    let tipText: String = {
+                        if crossedThreshold {
+                            return isPlaying ? "松开 · 暂停播放" : "松开 · 开始播放"
+                        }
+                        return isPlaying ? "下拉或点击 · 暂停" : "下拉或点击 · 播放"
+                    }()
+                    Text(tipText)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(Color.black.opacity(0.84)))
+                        .shadow(color: .black.opacity(0.32), radius: 4, y: 2)
+                        .offset(x: pullX + 76, y: totalLen - 4)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+            }
+            .frame(width: canvasW, height: canvasH, alignment: .top)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Dedicated AppKit mouse/drag catcher for the MUJI pull-cord:
+/// blocks `NSWindow.isMovableByWindowBackground`, accepts first-mouse clicks,
+/// and tracks screen-space drag deltas smoothly even if the pointer stretches past the cord bounds.
+private struct MUJIPullCordMouseCatcher: NSViewRepresentable {
+    let onHoverChanged: (Bool) -> Void
+    let onDragChanged: (CGFloat, CGFloat) -> Void
+    let onDragEnded: (CGFloat, CGFloat) -> Void
+
+    func makeNSView(context: Context) -> MUJIPullCordNSView {
+        let view = MUJIPullCordNSView()
+        view.onHoverChanged = onHoverChanged
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+        return view
+    }
+
+    func updateNSView(_ nsView: MUJIPullCordNSView, context: Context) {
+        nsView.onHoverChanged = onHoverChanged
+        nsView.onDragChanged = onDragChanged
+        nsView.onDragEnded = onDragEnded
+    }
+}
+
+private final class MUJIPullCordNSView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    var onDragChanged: ((CGFloat, CGFloat) -> Void)?
+    var onDragEnded: ((CGFloat, CGFloat) -> Void)?
+
+    private var hoverArea: NSTrackingArea?
+    private var isDragging = false
+    private var isMouseInside = false
+    private var dragStartScreen: NSPoint = .zero
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var isOpaque: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil && isDragging {
+            isDragging = false
+            isMouseInside = false
+            onHoverChanged?(false)
+        }
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: isDragging ? .closedHand : .openHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isMouseInside = true
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isMouseInside = false
+        if !isDragging {
+            onHoverChanged?(false)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        dragStartScreen = NSEvent.mouseLocation
+        window?.invalidateCursorRects(for: self)
+        NSCursor.closedHand.set()
+        onDragChanged?(0, 0)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - dragStartScreen.x
+        let dy = dragStartScreen.y - current.y // AppKit screen Y is upward; pulling down yields dy > 0
+        onDragChanged?(dx, dy)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        let current = NSEvent.mouseLocation
+        let dx = current.x - dragStartScreen.x
+        let dy = dragStartScreen.y - current.y
+        window?.invalidateCursorRects(for: self)
+        let localPt = convert(event.locationInWindow, from: nil)
+        let inside = bounds.contains(localPt)
+        isMouseInside = inside
+        if inside {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
+            onHoverChanged?(false)
+        }
+        onDragEnded?(dx, dy)
     }
 }
 
@@ -2276,24 +2129,28 @@ private struct DiscmanFrostedFlipLid: View {
                 .strokeBorder(Color.white.opacity(0.30), lineWidth: max(1.0, d * 0.008))
                 .frame(width: d * 0.29, height: d * 0.29)
 
-            // Outer brushed metallic bezel ring + white-lavender frosted rim
+            // Outer brushed metallic bezel ring + recessed perimeter seam (seats flush in Discman circular bevel)
             Circle()
                 .strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(0.76),
-                            Color(hex: "#cbd5e1").opacity(0.55),
-                            Color(hex: "#475569").opacity(0.60),
-                            Color.white.opacity(0.45)
+                            Color.white.opacity(0.78),
+                            Color(hex: "#cbd5e1").opacity(0.54),
+                            Color(hex: "#475569").opacity(0.62),
+                            Color.white.opacity(0.42)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: max(2.2, d * 0.014)
+                    lineWidth: max(1.8, d * 0.012)
                 )
+                .padding(0.7)
+
+            Circle()
+                .strokeBorder(Color.black.opacity(0.44), lineWidth: 0.9)
         }
         .frame(width: d, height: d)
-        .shadow(color: Color.black.opacity(0.28), radius: 6, y: 3)
+        .shadow(color: Color.black.opacity(0.22), radius: 2.5, x: 0, y: 1.2)
     }
 }
 
@@ -2302,7 +2159,7 @@ private struct CD100SmokedAcrylicLid: View {
     let discRelativeCenter: CGPoint
 
     var body: some View {
-        let cr = max(4, min(size.width, size.height) * 0.035)
+        let cr = max(2.5, min(size.width, size.height) * 0.018)
         let shape = RoundedRectangle(cornerRadius: cr, style: .continuous)
         let puckD = min(size.width, size.height) * 0.24
 
@@ -2310,15 +2167,15 @@ private struct CD100SmokedAcrylicLid: View {
             // Translucent frosted smoked acrylic glass
             shape
                 .fill(.ultraThinMaterial)
-                .opacity(0.56)
+                .opacity(0.54)
 
             shape
                 .fill(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.07, green: 0.09, blue: 0.11).opacity(0.50),
-                            Color(red: 0.12, green: 0.14, blue: 0.17).opacity(0.38),
-                            Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.54)
+                            Color(red: 0.07, green: 0.09, blue: 0.11).opacity(0.48),
+                            Color(red: 0.12, green: 0.14, blue: 0.17).opacity(0.36),
+                            Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.52)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
@@ -2361,28 +2218,50 @@ private struct CD100SmokedAcrylicLid: View {
                     y: size.height * discRelativeCenter.y
                 )
 
-            // Brushed aluminum perimeter lid trim
+            // Top metallic hinge catch hairline aligned with the 1982 aluminum lid bar
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [Color.white.opacity(0.52), Color(hex: "#cbd5e1").opacity(0.28), Color.clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 2.2)
+                Spacer(minLength: 0)
+            }
+            .clipShape(shape)
+
+            // Brushed aluminum chamfered perimeter lid trim + crisp outer gasket seam
             shape
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.58), Color(hex: "#94a3b8").opacity(0.42), Color.black.opacity(0.55)],
+                        colors: [
+                            Color.white.opacity(0.68),
+                            Color(hex: "#cbd5e1").opacity(0.46),
+                            Color(hex: "#475569").opacity(0.54)
+                        ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 2.0
+                    lineWidth: 1.5
                 )
+                .padding(0.75)
+
+            shape
+                .strokeBorder(Color.black.opacity(0.46), lineWidth: 0.85)
         }
-        .shadow(color: Color.black.opacity(0.28), radius: 5, y: 2)
+        .shadow(color: Color.black.opacity(0.22), radius: 2.5, x: 0, y: 1.2)
     }
 }
 
 private struct CDLidTapTarget: View {
     let tooltip: String
     let isCircle: Bool
-    let action: () -> Void
+    let onSingleTap: (() -> Void)?
+    let onDoubleTap: (() -> Void)?
 
     @State private var isHovered: Bool = false
     @State private var isCursorPushed: Bool = false
+    @State private var lastTapTime: CFAbsoluteTime = 0
 
     var body: some View {
         Group {
@@ -2396,7 +2275,16 @@ private struct CDLidTapTarget: View {
                     .contentShape(Rectangle())
             }
         }
-        .onTapGesture { action() }
+        .onTapGesture {
+            let now = CFAbsoluteTimeGetCurrent()
+            if onDoubleTap != nil, lastTapTime > 0, (now - lastTapTime) <= NSEvent.doubleClickInterval {
+                lastTapTime = 0
+                onDoubleTap?()
+            } else {
+                lastTapTime = now
+                onSingleTap?()
+            }
+        }
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.14)) {
                 isHovered = hovering
@@ -2482,8 +2370,9 @@ private struct DiscmanLiveLCDView: View {
     var body: some View {
         GeometryReader { geo in
             let h = geo.size.height
-            let fontSize = max(8.5, min(14.5, h * 0.44))
-            let smallFont = max(6.5, min(10.5, h * 0.30))
+            let w = geo.size.width
+            let fontSize = max(7.0, min(13.5, min(h * 0.38, w * 0.072)))
+            let smallFont = max(5.8, min(9.5, min(h * 0.27, w * 0.054)))
             let trkNum = store.queueIndex >= 0 ? (store.queueIndex + 1) : max(1, store.currentTrack?.trackNumber ?? 1)
             let stateSymbol: String = {
                 switch store.playbackState {
@@ -2507,41 +2396,56 @@ private struct DiscmanLiveLCDView: View {
                     endPoint: .bottom
                 )
 
-                HStack(spacing: max(4, geo.size.width * 0.025)) {
-                    HStack(spacing: 3) {
+                HStack(spacing: max(2.5, w * 0.02)) {
+                    HStack(spacing: 2) {
                         Text(stateSymbol)
                             .font(.system(size: smallFont, weight: .black))
+                            .lineLimit(1)
+                            .fixedSize()
                         Text(String(format: "TRK %02d", min(99, trkNum)))
                             .font(.system(size: fontSize, weight: .heavy, design: .monospaced))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
                     }
                     .foregroundColor(ink)
+                    .layoutPriority(1)
 
-                    Spacer(minLength: 2)
+                    Spacer(minLength: 1)
 
                     Text(formatCDClock(clock.currentTime))
-                        .font(.system(size: fontSize * 1.06, weight: .black, design: .monospaced))
+                        .font(.system(size: fontSize * 1.04, weight: .black, design: .monospaced))
                         .foregroundColor(ink)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                        .layoutPriority(2)
 
-                    Spacer(minLength: 2)
+                    Spacer(minLength: 1)
 
                     VStack(alignment: .trailing, spacing: 0.5) {
                         Text(specStr)
                             .font(.system(size: smallFont, weight: .heavy, design: .monospaced))
                             .foregroundColor(ink.opacity(0.90))
-                        HStack(spacing: 3) {
-                            if store.isShuffled {
-                                Text("SHF")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                        if store.isShuffled || store.repeatMode != .off {
+                            HStack(spacing: 2.5) {
+                                if store.isShuffled {
+                                    Text("SHF")
+                                }
+                                if store.repeatMode != .off {
+                                    Text(store.repeatMode == .one ? "REP1" : "REP")
+                                }
                             }
-                            if store.repeatMode != .off {
-                                Text(store.repeatMode == .one ? "REP1" : "REP")
-                            }
+                            .font(.system(size: max(5.0, smallFont * 0.74), weight: .bold, design: .monospaced))
+                            .foregroundColor(ink.opacity(0.75))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
                         }
-                        .font(.system(size: max(5.5, smallFont * 0.72), weight: .bold, design: .monospaced))
-                        .foregroundColor(ink.opacity(0.75))
                     }
+                    .layoutPriority(1)
                 }
-                .padding(.horizontal, max(6, geo.size.width * 0.045))
+                .padding(.horizontal, max(4.5, w * 0.036))
 
                 // Recessed LCD glass inset shadow & diagonal sheen
                 LinearGradient(
@@ -2566,6 +2470,7 @@ private struct CD100LEDMatrixDisplayView: View {
     @ObservedObject var clock: PlaybackClockStore
 
     @State private var hoveredTrackIndex: Int?
+    @State private var isCursorPushed: Bool = false
 
     var body: some View {
         let queueTracks = store.playQueue.isEmpty ? Array(store.tracks.prefix(15)) : store.playQueue
@@ -2714,18 +2619,24 @@ private struct CD100LEDMatrixDisplayView: View {
                             .disabled(!isAvailable)
                             .onHover { hovering in
                                 hoveredTrackIndex = hovering ? idx : (hoveredTrackIndex == idx ? nil : hoveredTrackIndex)
-                                if isAvailable {
-                                    if hovering {
-                                        NSCursor.pointingHand.push()
-                                    } else {
-                                        NSCursor.pop()
-                                    }
+                                if hovering && isAvailable && !isCursorPushed {
+                                    NSCursor.pointingHand.push()
+                                    isCursorPushed = true
+                                } else if !hovering && isCursorPushed {
+                                    NSCursor.pop()
+                                    isCursorPushed = false
                                 }
                             }
                             .help(isAvailable ? String(format: "跳至第 %02d 首：%@", idx + 1, queueTracks[idx].title) : "空轨位 \(idx + 1)")
                         }
                     }
                     .frame(maxHeight: .infinity)
+                    .onDisappear {
+                        if isCursorPushed {
+                            NSCursor.pop()
+                            isCursorPushed = false
+                        }
+                    }
                 }
                 .padding(.horizontal, max(8, w * 0.022))
                 .padding(.vertical, max(5, h * 0.11))
@@ -2773,8 +2684,10 @@ private struct CDLiveScrubberView: View {
 
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
-                let fillW = w * displayFrac
                 let knobD: CGFloat = (isHovered || isDragging) ? 10.5 : 7.5
+                let travel = max(1, w - knobD)
+                let knobX = displayFrac * travel
+                let fillW: CGFloat = displayFrac <= 0.001 ? 0 : (displayFrac >= 0.999 ? w : knobX + knobD * 0.5)
 
                 ZStack(alignment: .leading) {
                     Capsule()
@@ -2790,30 +2703,30 @@ private struct CDLiveScrubberView: View {
                         .overlay(Circle().stroke(accent.opacity(0.65), lineWidth: 0.8))
                         .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
                         .frame(width: knobD, height: knobD)
-                        .offset(x: max(0, min(w - knobD, fillW - knobD * 0.5)))
+                        .offset(x: knobX)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { val in
+                .overlay(
+                    NonWindowDraggableHorizontalSliderOverlay(
+                        inset: knobD * 0.5,
+                        onHoverChanged: { isHovered = $0 },
+                        onChange: { ratio in
                             guard clock.duration > 0 else { return }
                             isDragging = true
-                            dragFraction = max(0, min(1, Double(val.location.x / w)))
-                        }
-                        .onEnded { val in
+                            dragFraction = ratio
+                        },
+                        onEnded: { ratio in
                             guard clock.duration > 0 else {
                                 isDragging = false
                                 return
                             }
-                            let finalFrac = max(0, min(1, Double(val.location.x / w)))
                             isDragging = false
-                            onSeek(finalFrac * clock.duration)
+                            onSeek(ratio * clock.duration)
                         }
+                    )
                 )
             }
             .frame(height: 16)
-            .onHover { isHovered = $0 }
 
             Text(formatCDClock(clock.duration))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -2828,6 +2741,7 @@ private struct CDCompactVolumeControl: View {
     let volume: Float
     let accent: Color
     let secondaryText: Color
+    var sliderWidth: CGFloat = 56
     let onToggleMute: () -> Void
     let onChangeVolume: (Float) -> Void
 
@@ -2857,8 +2771,10 @@ private struct CDCompactVolumeControl: View {
 
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
-                let fillW = w * clamped
                 let knobD: CGFloat = isHovered ? 10 : 8
+                let travel = max(1, w - knobD)
+                let knobX = clamped * travel
+                let fillW: CGFloat = clamped <= 0.001 ? 0 : (clamped >= 0.999 ? w : knobX + knobD * 0.5)
 
                 ZStack(alignment: .leading) {
                     Capsule()
@@ -2871,20 +2787,21 @@ private struct CDCompactVolumeControl: View {
                         .fill(Color.white)
                         .shadow(color: .black.opacity(0.3), radius: 1.8, y: 0.8)
                         .frame(width: knobD, height: knobD)
-                        .offset(x: max(0, min(w - knobD, fillW - knobD * 0.5)))
+                        .offset(x: knobX)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { val in
-                            let ratio = max(0, min(1, val.location.x / w))
+                .overlay(
+                    NonWindowDraggableHorizontalSliderOverlay(
+                        inset: knobD * 0.5,
+                        toolTip: "调节系统音量 \(pct)%",
+                        onHoverChanged: { isHovered = $0 },
+                        onChange: { ratio in
                             onChangeVolume(Float(ratio))
                         }
+                    )
                 )
             }
-            .frame(width: 56, height: 18)
-            .onHover { isHovered = $0 }
+            .frame(width: sliderWidth, height: 18)
             .help("调节系统音量 \(pct)%")
         }
     }
@@ -3017,8 +2934,8 @@ private struct DiscmanFallbackPlateView: View {
                         )
                     )
                     .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 1.5))
-                    .frame(width: w * 0.805, height: w * 0.805)
-                    .position(x: w * 0.498, y: h * 0.438)
+                    .frame(width: w * 0.802, height: w * 0.802)
+                    .position(x: w * 0.495, y: h * 0.431)
 
                 // Right-edge OPEN slide latch
                 RoundedRectangle(cornerRadius: 4)
@@ -3029,8 +2946,8 @@ private struct DiscmanFallbackPlateView: View {
                 // Lower LCD housing frame
                 RoundedRectangle(cornerRadius: 5)
                     .fill(Color(hex: "#11161f"))
-                    .frame(width: w * 0.37, height: h * 0.076)
-                    .position(x: w * 0.500, y: h * 0.824)
+                    .frame(width: w * 0.39, height: h * 0.076)
+                    .position(x: w * 0.500, y: h * 0.829)
 
                 // 5 Crescent key silhouettes
                 ForEach(
@@ -3082,10 +2999,10 @@ private struct CD100FallbackPlateView: View {
                     )
 
                 // Left recessed top-loading optical bay
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: 4)
                     .fill(Color(hex: "#161920"))
-                    .frame(width: w * 0.436, height: h * 0.562)
-                    .position(x: w * 0.282, y: h * 0.337)
+                    .frame(width: w * 0.432, height: h * 0.564)
+                    .position(x: w * 0.283, y: h * 0.334)
 
                 // Right engraved model plate & OPEN/CLOSE mechanical key
                 VStack(alignment: .trailing, spacing: 4) {
@@ -3106,22 +3023,22 @@ private struct CD100FallbackPlateView: View {
                             .font(.system(size: max(6.5, w * 0.011), weight: .bold, design: .monospaced))
                             .foregroundColor(Color(hex: "#1e293b"))
                     )
-                    .frame(width: w * 0.122, height: h * 0.066)
-                    .position(x: w * 0.873, y: h * 0.515)
+                    .frame(width: w * 0.121, height: h * 0.064)
+                    .position(x: w * 0.8705, y: h * 0.512)
 
                 // Middle recessed 15-LED black bezel strip
                 RoundedRectangle(cornerRadius: 4)
                     .fill(Color(hex: "#090c0a"))
-                    .frame(width: w * 0.870, height: h * 0.138)
-                    .position(x: w * 0.501, y: h * 0.747)
+                    .frame(width: w * 0.865, height: h * 0.133)
+                    .position(x: w * 0.4995, y: h * 0.7435)
 
                 // 5 Bottom silver mechanical buttons
                 let keys: [(String, CGRect)] = [
-                    ("PLAY / PAUSE", CGRect(x: 0.064, y: 0.876, width: 0.160, height: 0.068)),
-                    ("PREV", CGRect(x: 0.314, y: 0.876, width: 0.158, height: 0.068)),
-                    ("NEXT", CGRect(x: 0.506, y: 0.876, width: 0.120, height: 0.068)),
-                    ("FAV", CGRect(x: 0.660, y: 0.876, width: 0.120, height: 0.068)),
-                    ("REPEAT", CGRect(x: 0.814, y: 0.876, width: 0.120, height: 0.068))
+                    ("PLAY / PAUSE", CGRect(x: 0.066, y: 0.878, width: 0.159, height: 0.064)),
+                    ("PREV", CGRect(x: 0.314, y: 0.878, width: 0.159, height: 0.064)),
+                    ("NEXT", CGRect(x: 0.505, y: 0.878, width: 0.120, height: 0.064)),
+                    ("FAV", CGRect(x: 0.658, y: 0.878, width: 0.120, height: 0.064)),
+                    ("REPEAT", CGRect(x: 0.811, y: 0.878, width: 0.120, height: 0.064))
                 ]
                 ForEach(keys, id: \.0) { label, norm in
                     let r = norm.denormalized(in: CGSize(width: w, height: h))
@@ -3346,15 +3263,15 @@ private struct CDMiniProgressHairline: View {
                     .frame(width: geo.size.width * frac, height: h)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .contentShape(Rectangle())
-            .onHover { isHovered = $0 }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        guard geo.size.width > 0, clock.duration > 0 else { return }
-                        let ratio = max(0, min(1, Double(val.location.x / geo.size.width)))
+            .overlay(
+                NonWindowDraggableHorizontalSliderOverlay(
+                    inset: 0,
+                    onHoverChanged: { isHovered = $0 },
+                    onChange: { ratio in
+                        guard clock.duration > 0 else { return }
                         onSeek(ratio * clock.duration)
                     }
+                )
             )
         }
         .frame(height: 6)

@@ -77,6 +77,7 @@ public struct RightSidePanelView: View {
 public struct PlayQueueDrawerView: View {
     @ObservedObject var store: TapeAmpStore
     public let palette: SkinPalette
+    public var compactHeader: Bool = false
 
     private enum Mode: Int {
         case queue = 0
@@ -85,22 +86,42 @@ public struct PlayQueueDrawerView: View {
 
     @State private var mode: Mode = .queue
 
+    public init(store: TapeAmpStore, palette: SkinPalette, compactHeader: Bool = false) {
+        self.store = store
+        self.palette = palette
+        self.compactHeader = compactHeader
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Picker("", selection: $mode) {
-                    Text("当前队列 (\(store.playQueue.count))").tag(Mode.queue)
-                    Text("播放历史 (\(store.playHistory.count))").tag(Mode.history)
+                if palette.material.isHardware {
+                    HardwareTactileSegmentedControl(
+                        options: [
+                            ("队列 (\(store.playQueue.count))", Mode.queue),
+                            ("历史 (\(store.playHistory.count))", Mode.history)
+                        ],
+                        selection: $mode,
+                        palette: palette,
+                        compactHeight: compactHeader ? 18 : 20
+                    )
+                } else {
+                    Picker("", selection: $mode) {
+                        Text("当前队列 (\(store.playQueue.count))").tag(Mode.queue)
+                        Text("播放历史 (\(store.playHistory.count))").tag(Mode.history)
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
+
+                Spacer(minLength: 2)
 
                 if mode == .queue && !store.playQueue.isEmpty {
                     Button("清空") {
                         store.playQueue = []
                         store.queueIndex = -1
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5, weight: .medium))
                     .buttonStyle(.plain)
                     .foregroundColor(palette.secondaryText)
                 } else if mode == .history && !store.playHistory.isEmpty {
@@ -108,15 +129,18 @@ public struct PlayQueueDrawerView: View {
                         store.showImmersiveView = false
                         store.destination = .playHistory
                         store.reloadTracksForCurrentDestination()
+                        if store.activeSkin.isSingleWindowHardware && !store.isHardwareLibraryExpanded {
+                            store.isHardwareLibraryExpanded = true
+                        }
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .buttonStyle(.plain)
                     .foregroundColor(palette.accent)
                     .help("查看完整历史播放")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, compactHeader ? 4 : 7)
 
             if mode == .queue {
                 queueListBody
@@ -143,25 +167,27 @@ public struct PlayQueueDrawerView: View {
                 LazyVStack(spacing: 3) {
                     ForEach(Array(store.playQueue.enumerated()), id: \.offset) { idx, t in
                         let isCur = idx == store.queueIndex
+                        let activeText = (isCur && palette.isLCDMonochrome) ? palette.invertedHighlightText : (isCur ? palette.accent : palette.primaryText)
+                        let activeSub = (isCur && palette.isLCDMonochrome) ? palette.invertedHighlightText.opacity(0.8) : palette.secondaryText
                         HStack(spacing: 9) {
                             Text(isCur ? "♫" : "\(idx + 1)")
                                 .font(.system(size: 10.5, weight: isCur ? .bold : .regular, design: .monospaced))
-                                .foregroundColor(isCur ? palette.accent : palette.secondaryText.opacity(0.6))
+                                .foregroundColor(isCur ? activeText : palette.secondaryText.opacity(0.65))
                                 .frame(width: 22, alignment: .trailing)
                             AsyncArtworkView(
                                 artworkKey: t.artworkKey,
                                 localAudioPath: t.originType == .local ? t.filePath : nil,
-                                size: 32,
-                                cornerRadius: 6
+                                size: compactHeader ? 26 : 32,
+                                cornerRadius: 5
                             )
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(t.title)
-                                    .font(.system(size: 12, weight: isCur ? .semibold : .regular))
-                                    .foregroundColor(isCur ? palette.accent : palette.primaryText)
+                                    .font(.system(size: compactHeader ? 11.5 : 12, weight: isCur ? .bold : .regular))
+                                    .foregroundColor(activeText)
                                     .lineLimit(1)
                                 Text(t.artist)
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(palette.secondaryText)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(activeSub)
                                     .lineLimit(1)
                             }
                             Spacer()
@@ -172,9 +198,16 @@ public struct PlayQueueDrawerView: View {
                                     .help(store.isTrackPrefixCached(t) ? "已预缓本地" : "远端音源")
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, compactHeader ? 4 : 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(
+                                    isCur
+                                        ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent.opacity(0.14))
+                                        : Color.clear
+                                )
+                        )
                         .contentShape(Rectangle())
                         .onTapGesture {
                             store.queueIndex = idx
@@ -255,12 +288,14 @@ public struct SyncedLyricsView: View {
     @ObservedObject var clock: PlaybackClockStore
     public let palette: SkinPalette
     public var immersive: Bool = false
+    public var compactDualBay: Bool = false
 
-    public init(store: TapeAmpStore, palette: SkinPalette, immersive: Bool = false) {
+    public init(store: TapeAmpStore, palette: SkinPalette, immersive: Bool = false, compactDualBay: Bool = false) {
         self.store = store
         self.clock = store.clock
         self.palette = palette
         self.immersive = immersive
+        self.compactDualBay = compactDualBay
     }
 
     public var body: some View {
@@ -268,23 +303,34 @@ public struct SyncedLyricsView: View {
             // Controls bar
             if !immersive {
                 HStack(spacing: 6) {
-                    Picker("", selection: $store.chineseScriptMode) {
-                        ForEach(EncodingFixer.ChineseScriptMode.allCases, id: \.self) { m in
-                            Text(m.rawValue).tag(m)
+                    if palette.material.isHardware {
+                        HardwareTactileSegmentedControl(
+                            options: EncodingFixer.ChineseScriptMode.allCases.map { ($0.rawValue, $0) },
+                            selection: $store.chineseScriptMode,
+                            palette: palette,
+                            compactHeight: compactDualBay ? 16 : 19
+                        )
+                    } else {
+                        Picker("", selection: $store.chineseScriptMode) {
+                            ForEach(EncodingFixer.ChineseScriptMode.allCases, id: \.self) { m in
+                                Text(m.rawValue).tag(m)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .frame(width: 120)
+                        .controlSize(.mini)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 120)
-                    .controlSize(.mini)
 
                     Spacer()
 
                     Button("-0.5s") { store.lyricOffsetSeconds -= 0.5 }
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .buttonStyle(.borderless)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.secondaryText)
+                        .buttonStyle(.plain)
                     Button("+0.5s") { store.lyricOffsetSeconds += 0.5 }
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .buttonStyle(.borderless)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.secondaryText)
+                        .buttonStyle(.plain)
 
                     Menu {
                         Button("在线搜词（仅保存曲库）") {
@@ -298,67 +344,85 @@ public struct SyncedLyricsView: View {
                         Toggle("顶部菜单栏歌词", isOn: $store.showMenuBarLyrics)
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 11))
                             .foregroundColor(palette.secondaryText)
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, compactDualBay ? 3 : 5)
             }
 
             if store.parsedLyrics.lines.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 26))
-                        .foregroundColor(immersive ? .white.opacity(0.4) : palette.secondaryText.opacity(0.5))
+                VStack(spacing: compactDualBay ? 4 : 8) {
+                    if !compactDualBay {
+                        Image(systemName: "music.note.list")
+                            .font(.system(size: 22))
+                            .foregroundColor(immersive ? .white.opacity(0.4) : palette.secondaryText.opacity(0.55))
+                    }
                     Text(store.currentTrack == nil ? "选择一首歌曲开始聆听" : "暂无歌词")
-                        .font(.system(size: 13))
+                        .font(.system(size: compactDualBay ? 11.5 : 12.5, weight: .medium))
                         .foregroundColor(immersive ? .white.opacity(0.65) : palette.secondaryText)
                     if store.currentTrack != nil {
                         Button("在线匹配歌词") {
                             Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.cardSurface)
+                        .cornerRadius(5)
+                        .buttonStyle(.plain)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: immersive ? .leading : .center, spacing: immersive ? 18 : 11) {
-                            Spacer().frame(height: immersive ? 36 : 30)
+                        LazyVStack(alignment: immersive ? .leading : .center, spacing: immersive ? 18 : (compactDualBay ? 5 : 9)) {
+                            Spacer().frame(height: immersive ? 36 : (compactDualBay ? 8 : 20))
                             ForEach(Array(store.parsedLyrics.lines.enumerated()), id: \.element.id) { idx, line in
                                 let isActive = (idx == clock.activeLyricIndex)
-                                VStack(alignment: immersive ? .leading : .center, spacing: 3) {
+                                let useInvertedLCD = !immersive && palette.isLCDMonochrome && isActive
+                                VStack(alignment: immersive ? .leading : .center, spacing: compactDualBay ? 1 : 2.5) {
                                     Text(line.text)
                                         .font(.system(
-                                            size: immersive ? (isActive ? 25 : 19) : (isActive ? 14.5 : 12.5),
-                                            weight: isActive ? .bold : .regular
+                                            size: immersive ? (isActive ? 25 : 19) : (compactDualBay ? (isActive ? 12.5 : 11) : (isActive ? 14 : 12)),
+                                            weight: isActive ? .bold : .medium
                                         ))
                                         .foregroundColor(
-                                            isActive
-                                                ? (immersive ? .white : palette.accent)
-                                                : (immersive ? .white.opacity(0.45) : palette.secondaryText.opacity(0.68))
+                                            useInvertedLCD
+                                                ? palette.invertedHighlightText
+                                                : (isActive
+                                                    ? (immersive ? .white : palette.accent)
+                                                    : (immersive ? .white.opacity(0.45) : palette.primaryText.opacity(palette.isLCDMonochrome ? 0.78 : 0.62)))
                                         )
                                         .multilineTextAlignment(immersive ? .leading : .center)
-                                        .scaleEffect(isActive ? 1.03 : 1.0, anchor: immersive ? .leading : .center)
-                                        .animation(.easeOut(duration: 0.22), value: isActive)
 
                                     if let trans = line.translation, !trans.isEmpty {
                                         Text(trans)
-                                            .font(.system(size: immersive ? 14.5 : 11))
+                                            .font(.system(size: immersive ? 14.5 : (compactDualBay ? 9.5 : 10.5)))
                                             .foregroundColor(
-                                                isActive
-                                                    ? (immersive ? .white.opacity(0.82) : palette.primaryText.opacity(0.85))
-                                                    : (immersive ? .white.opacity(0.35) : palette.secondaryText.opacity(0.5))
+                                                useInvertedLCD
+                                                    ? palette.invertedHighlightText.opacity(0.86)
+                                                    : (isActive
+                                                        ? (immersive ? .white.opacity(0.82) : palette.primaryText.opacity(0.85))
+                                                        : (immersive ? .white.opacity(0.35) : palette.secondaryText.opacity(0.70)))
                                             )
                                             .multilineTextAlignment(immersive ? .leading : .center)
                                     }
                                 }
-                                .frame(maxWidth: .infinity, alignment: immersive ? .leading : .center)
-                                .padding(.horizontal, immersive ? 4 : 14)
+                                .padding(.horizontal, useInvertedLCD ? 9 : 4)
+                                .padding(.vertical, useInvertedLCD ? 3.5 : 1)
+                                .frame(maxWidth: useInvertedLCD ? .infinity : .infinity, alignment: immersive ? .leading : .center)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                        .fill(useInvertedLCD ? palette.invertedHighlightBg : Color.clear)
+                                )
+                                .padding(.horizontal, immersive ? 4 : 10)
                                 .id(idx)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -367,12 +431,12 @@ public struct SyncedLyricsView: View {
                                     }
                                 }
                             }
-                            Spacer().frame(height: immersive ? 160 : 80)
+                            Spacer().frame(height: immersive ? 160 : (compactDualBay ? 24 : 60))
                         }
                     }
                     .onChange(of: clock.activeLyricIndex) { _, newIdx in
                         if let i = newIdx {
-                            withAnimation(.easeInOut(duration: 0.32)) {
+                            withAnimation(.easeInOut(duration: 0.28)) {
                                 proxy.scrollTo(i, anchor: .center)
                             }
                         }
@@ -393,7 +457,8 @@ public struct ImmersiveNowPlayingView: View {
 
     private var darkPanelPalette: SkinPalette {
         SkinPalette.resolve(
-            skin: .liquidDark,
+            skin: .liquidGlass,
+            colorScheme: .dark,
             ambientPrimary: store.ambientPrimaryColor,
             ambientAccent: store.ambientAccentColor
         )
@@ -446,6 +511,23 @@ public struct ImmersiveNowPlayingView: View {
                                     .cornerRadius(6)
                             }
 
+                            Button(action: { store.showSkinPopover.toggle() }) {
+                                Image(systemName: "paintpalette")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(store.showSkinPopover ? palette.accent : .white.opacity(0.82))
+                                    .frame(width: 30, height: 28)
+                                    .background(store.showSkinPopover ? palette.accent.opacity(0.22) : Color.white.opacity(0.10))
+                                    .cornerRadius(8)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("切换皮肤外观 (⌘⇧T)")
+                            .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
+                                SkinSwitcherPopoverView(store: store, palette: darkPanelPalette) {
+                                    store.showSkinPopover = false
+                                }
+                            }
+
                             Menu {
                                 Picker("歌词字形", selection: $store.chineseScriptMode) {
                                     ForEach(EncodingFixer.ChineseScriptMode.allCases, id: \.self) { m in
@@ -466,6 +548,12 @@ public struct ImmersiveNowPlayingView: View {
                                 }
                                 Button("在线匹配歌词并写入文件") {
                                     Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: true) }
+                                }
+                                if let cur = store.currentTrack {
+                                    Divider()
+                                    Button("标签与在线刮削...") {
+                                        store.openBatchTagStudio(for: [cur])
+                                    }
                                 }
                                 Divider()
                                 Toggle("顶部菜单栏歌词", isOn: $store.showMenuBarLyrics)
@@ -512,14 +600,15 @@ public struct ImmersiveNowPlayingView: View {
                             // Right: Track Header + Full Synced Lyrics
                             VStack(alignment: .leading, spacing: 14) {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(store.currentTrack?.title ?? "TapeAmp")
+                                    Text(store.currentTrack?.title ?? "尚未播放歌曲")
                                         .font(.system(size: 26, weight: .bold))
                                         .foregroundColor(.white)
                                         .lineLimit(1)
-                                    Text([store.currentTrack?.artist, store.currentTrack?.album]
+                                    let subtitle = [store.currentTrack?.artist, store.currentTrack?.album]
                                         .compactMap { $0 }
                                         .filter { !$0.isEmpty }
-                                        .joined(separator: " · "))
+                                        .joined(separator: " · ")
+                                    Text(subtitle.isEmpty ? "点击左上角返回曲库选择歌曲" : subtitle)
                                         .font(.system(size: 14))
                                         .foregroundColor(.white.opacity(0.68))
                                         .lineLimit(1)
@@ -598,24 +687,30 @@ public struct ImmersiveNowPlayingView: View {
                         .buttonStyle(.plain)
                         .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
 
-                        if let commentsPlugin = store.primaryCommentsPlugin {
-                            let isCommentsOpen = store.activeRightPanel == .comments(commentsPlugin.id)
-                            Button(action: {
+                        let isCommentsOpen: Bool = {
+                            if case .comments = store.activeRightPanel { return true }
+                            return false
+                        }()
+                        Button(action: {
+                            if let commentsPlugin = store.primaryCommentsPlugin {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     store.toggleCommentsPanel(pluginId: commentsPlugin.id)
                                 }
-                            }) {
-                                Image(systemName: isCommentsOpen ? "bubble.left.fill" : "bubble.left")
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(isCommentsOpen ? palette.accent : .white.opacity(0.72))
-                                    .frame(width: 26, height: 26)
-                                    .background(isCommentsOpen ? palette.accent.opacity(0.18) : Color.clear)
-                                    .cornerRadius(6)
-                                    .contentShape(Rectangle())
+                            } else {
+                                store.showPluginManagerSheet = true
+                                store.showTemporaryBanner("请在插件中心启用评论插件")
                             }
-                            .buttonStyle(.plain)
-                            .help("歌曲热评")
+                        }) {
+                            Image(systemName: isCommentsOpen ? "bubble.left.fill" : "bubble.left")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(isCommentsOpen ? palette.accent : .white.opacity(0.72))
+                                .frame(width: 26, height: 26)
+                                .background(isCommentsOpen ? palette.accent.opacity(0.18) : Color.clear)
+                                .cornerRadius(6)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .help("歌曲热评")
                     }
                 }
                 .frame(minWidth: 230, maxWidth: 300, alignment: .leading)
@@ -705,7 +800,8 @@ public struct ImmersiveNowPlayingView: View {
                     DockVolumeControlView(
                         volume: Binding(get: { store.volume }, set: { store.setVolume($0) }),
                         accent: palette.accent,
-                        secondaryText: .white.opacity(0.7)
+                        secondaryText: .white.opacity(0.7),
+                        onToggleMute: { store.toggleMute() }
                     )
 
                     DesktopLyricsBadgeButton(

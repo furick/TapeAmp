@@ -5,14 +5,24 @@ import TapeAmpSources
 import TapeAmpLibrary
 
 // ============================================================================
-// Standalone macOS Native Library Manager Window (⌘L)
-// - 100% Decoupled from Player Skins (always crisp macOS native Light / Dark / System)
-// - Calm 3-Group Sidebar (音乐库 / 文件与音源 / 歌单) + Roon Focus Filter + Multi-Select
-// - 44px Slim Bottom Status Bar with Draggable Hairline + "播放端 · <Skin>" Capsule
+// Unified Skin-Themed Library Workspace View (`⌘L`)
+// - `.modernMainWindow`: Full QQ-Music-style window for Liquid Glass / Ambient Glow
+//   (whole-window skinning + 64px QQ dock + right Comments/Queue drawer + in-window Immersive Lyrics)
+// - `.attachedHardwareWing`: Collapsible skin-themed Library Wing attached cleanly beside the
+//   6 live Hardware Skins (CD100 / MUJI / Discman / Walkman / HiFi VU / GBC / GBP / DMG-01)
+//   with ZERO duplicate bottom transport bar!
+// - `.winampStandalone`: Authentic Winamp-styled Media Library window (`ML`, zero duplicate dock)
 // ============================================================================
+
+public enum LibraryPresentationMode: Sendable, Equatable {
+    case modernMainWindow
+    case attachedHardwareWing
+    case winampStandalone
+}
 
 public struct LibraryWindowView: View {
     @ObservedObject var store: TapeAmpStore
+    public let presentation: LibraryPresentationMode
     @Environment(\.colorScheme) private var systemColorScheme
 
     @State private var selectedAlbum: AlbumSummary?
@@ -20,16 +30,39 @@ public struct LibraryWindowView: View {
     @State private var showSkinPopover: Bool = false
     @FocusState private var isSearchFocused: Bool
 
-    public init(store: TapeAmpStore) {
+    public init(store: TapeAmpStore, presentation: LibraryPresentationMode = .modernMainWindow) {
         self.store = store
+        self.presentation = presentation
     }
 
     private var effectiveColorScheme: ColorScheme {
-        store.libraryAppearance.colorScheme ?? systemColorScheme
+        store.resolvedColorScheme(systemScheme: systemColorScheme)
     }
 
     private var palette: SkinPalette {
-        LibraryPalette.resolve(for: effectiveColorScheme)
+        SkinPalette.resolve(
+            skin: store.activeSkin,
+            colorScheme: effectiveColorScheme,
+            walkmanColorway: store.walkmanColorway,
+            cdPlayerStyle: store.cdPlayerStyle,
+            ambientPrimary: store.ambientPrimaryColor,
+            ambientAccent: store.ambientAccentColor,
+            custom: store.customTheme
+        )
+    }
+
+    private var sidebarHeaderTitle: String {
+        switch store.activeSkin {
+        case .liquidGlass: return "TapeAmp"
+        case .ambientGlow: return "TapeAmp · 封面流光"
+        case .hifiStudio: return "HI-FI 曲库"
+        case .cassetteDeck: return "WALKMAN 磁带库"
+        case .cdPlayer: return "CD 唱片库"
+        case .gbcAtomicPurple: return "GBC 卡带库"
+        case .gbPocketGreen: return "GB POCKET 曲库"
+        case .gbDMG01: return "DMG-01 曲库"
+        case .winampClassic: return "WINAMP · ML"
+        }
     }
 
     private var currentVisibleTracks: [TrackRecord] {
@@ -45,26 +78,69 @@ public struct LibraryWindowView: View {
         }
     }
 
-    public var body: some View {
-        ZStack {
-            if palette.useVibrancy {
-                VisualEffectBackground(material: .underWindowBackground, blendingMode: .behindWindow)
-                    .ignoresSafeArea()
-            } else {
-                palette.windowBackground.ignoresSafeArea()
+    @ViewBuilder
+    private var mainWindowBackdrop: some View {
+        if presentation == .attachedHardwareWing {
+            // Option C: Let the parent HardwareRecessedScreenWell (DMG olive LCD / Pocket FSTN / VFD / Brushed Aluminum) shine straight through!
+            Color.clear
+        } else if store.activeSkin == .ambientGlow && store.customTheme == nil {
+            LinearGradient(
+                colors: [
+                    store.ambientPrimaryColor.opacity(0.76),
+                    Color(red: 0.055, green: 0.062, blue: 0.088),
+                    store.ambientAccentColor.opacity(0.24)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+        } else if store.activeSkin == .hifiStudio && store.customTheme == nil {
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.125, green: 0.135, blue: 0.160),
+                        Color(red: 0.082, green: 0.090, blue: 0.112),
+                        Color(red: 0.066, green: 0.072, blue: 0.090)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                Canvas { ctx, size in
+                    for y in stride(from: 2.0, to: size.height, by: 3.0) {
+                        var p = Path()
+                        p.move(to: CGPoint(x: 0, y: y))
+                        p.addLine(to: CGPoint(x: size.width, y: y))
+                        ctx.stroke(p, with: .color(Color.white.opacity(Int(y) % 6 == 0 ? 0.024 : 0.010)), lineWidth: 0.7)
+                    }
+                }
+                .allowsHitTesting(false)
             }
+            .ignoresSafeArea()
+        } else if palette.useVibrancy {
+            VisualEffectBackground(material: .underWindowBackground, blendingMode: .behindWindow)
+                .ignoresSafeArea()
+        } else {
+            palette.windowBackground.ignoresSafeArea()
+        }
+    }
+
+    public var body: some View {
+        let baseContent = ZStack {
+            mainWindowBackdrop
 
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     sidebarView
-                        .frame(width: 218)
+                        .frame(width: presentation == .attachedHardwareWing ? 168 : (presentation == .winampStandalone ? 192 : 218))
 
                     Rectangle()
                         .fill(palette.border)
                         .frame(width: 1)
 
                     VStack(spacing: 0) {
-                        topHeaderView
+                        if presentation != .attachedHardwareWing {
+                            topHeaderView
+                        }
 
                         if (store.destination == .albums || store.destination == .allTracks) && selectedAlbum == nil {
                             genreAndFocusStrip
@@ -83,28 +159,58 @@ public struct LibraryWindowView: View {
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                     .clipped()
+
+                    // QQ-Music-style Right Slide-Over Drawer (modern main window only; hardware skins have their own side drawers)
+                    if presentation == .modernMainWindow, let panel = store.activeRightPanel {
+                        Rectangle()
+                            .fill(palette.border)
+                            .frame(width: 1)
+                        RightSidePanelView(store: store, mode: panel, palette: palette)
+                            .frame(width: 318)
+                            .transition(.move(edge: .trailing))
+                    }
                 }
 
-                // 44px Slim Bottom Status Bar (Independent from Skinned Player Dock!)
-                LibrarySlimStatusBar(
-                    store: store,
-                    palette: palette,
-                    showSkinPopover: $showSkinPopover
-                )
+                // Unified QQ-Music-Style Bottom Player Dock (ONLY in modern main window — zero duplicate dock next to Hardware or Winamp decks!)
+                if presentation == .modernMainWindow {
+                    LibrarySlimStatusBar(
+                        store: store,
+                        palette: palette,
+                        showSkinPopover: $showSkinPopover
+                    )
+                }
+            }
+
+            // In-Window Immersive Playback Stage for Modern Skins (click bottom-left cover to enter!)
+            if presentation == .modernMainWindow && store.showImmersiveView {
+                ImmersiveNowPlayingView(store: store, palette: palette)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(20)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(keyboardShortcutsLayer)
-        .preferredColorScheme(store.libraryAppearance.colorScheme)
-        .modifier(TapeAmpGlobalModalsModifier(store: store))
         .onChange(of: store.searchFocusToken) { _, _ in
-            if NSApp.keyWindow?.title == "TapeAmp 曲库" {
+            if !(presentation == .modernMainWindow && store.showImmersiveView) {
                 isSearchFocused = true
             }
         }
         .onChange(of: store.librarySkinPopoverToggleToken) { _, _ in
-            showSkinPopover.toggle()
+            guard presentation == .modernMainWindow else { return }
+            if store.showImmersiveView {
+                store.showSkinPopover.toggle()
+            } else {
+                showSkinPopover.toggle()
+            }
             store.showFilterPopover = false
+        }
+
+        if presentation == .winampStandalone {
+            baseContent
+                .preferredColorScheme(.dark)
+                .modifier(TapeAmpGlobalModalsModifier(store: store))
+        } else {
+            baseContent
         }
     }
 
@@ -113,17 +219,30 @@ public struct LibraryWindowView: View {
     private var keyboardShortcutsLayer: some View {
         Group {
             Button("") {
-                if showSkinPopover || store.showFilterPopover {
+                if showSkinPopover || store.showFilterPopover || store.showSkinPopover {
                     showSkinPopover = false
+                    store.showSkinPopover = false
                     store.showFilterPopover = false
-                } else {
+                } else if presentation == .modernMainWindow && store.activeRightPanel != nil {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.closeRightPanel()
+                    }
+                } else if presentation == .modernMainWindow && store.showImmersiveView {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        store.showImmersiveView = false
+                    }
+                } else if !store.selectedTrackIDs.isEmpty {
                     store.clearTrackSelection()
+                } else if presentation == .attachedHardwareWing && store.isHardwareLibraryExpanded {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        store.isHardwareLibraryExpanded = false
+                    }
                 }
             }
             .keyboardShortcut(.escape, modifiers: [])
 
             Button("") {
-                if !isSearchFocused {
+                if !isSearchFocused && !(presentation == .modernMainWindow && store.showImmersiveView) {
                     _ = store.playSingleSelectedTrackIfAny(in: currentVisibleTracks)
                 }
             }
@@ -138,14 +257,24 @@ public struct LibraryWindowView: View {
 
     private var sidebarView: some View {
         VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                Text("TapeAmp 曲库")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(palette.secondaryText.opacity(0.8))
+            HStack(spacing: 6) {
+                if presentation == .attachedHardwareWing {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 6, height: 6)
+                } else {
+                    Spacer()
+                }
+                Text(sidebarHeaderTitle)
+                    .font(.system(size: presentation == .winampStandalone ? 11 : 12, weight: .bold, design: presentation == .winampStandalone ? .monospaced : .default))
+                    .foregroundColor(presentation == .attachedHardwareWing || presentation == .winampStandalone ? palette.accent : palette.secondaryText.opacity(0.85))
+                    .lineLimit(1)
+                if presentation == .attachedHardwareWing {
+                    Spacer()
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 26)
+            .padding(.horizontal, presentation == .attachedHardwareWing ? 12 : 16)
+            .padding(.top, presentation == .attachedHardwareWing ? 14 : 26)
             .padding(.bottom, 10)
 
             ScrollView(showsIndicators: false) {
@@ -316,18 +445,20 @@ public struct LibraryWindowView: View {
                 }
                 .padding(12)
             } else {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
                     let srcCount = max(1, store.watchedFolders.count) + store.remoteSources.count
                     Text("\(srcCount) 音源就绪")
                         .font(.system(size: 10.5))
                         .foregroundColor(palette.secondaryText)
-                    Spacer()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
                     Button(action: { store.showAudioSettingsSheet = true }) {
                         Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundColor(store.isEQEnabled ? palette.accent : palette.secondaryText.opacity(0.8))
-                            .frame(width: 22, height: 22)
+                            .frame(width: 18, height: 18)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -335,15 +466,15 @@ public struct LibraryWindowView: View {
 
                     Button(action: { store.showPluginManagerSheet = true }) {
                         Image(systemName: "puzzlepiece.extension")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundColor(palette.secondaryText.opacity(0.8))
-                            .frame(width: 22, height: 22)
+                            .frame(width: 18, height: 18)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("插件中心")
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, presentation == .attachedHardwareWing ? 10 : 14)
                 .padding(.vertical, 10)
             }
         }
@@ -422,6 +553,7 @@ public struct LibraryWindowView: View {
                         }
                         Text(activeSourceScopeShortLabel)
                             .font(.system(size: 11.5, weight: store.libraryFilter.hasActiveFilters ? .semibold : .medium))
+                            .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9, weight: .semibold))
                     }
@@ -430,6 +562,7 @@ public struct LibraryWindowView: View {
                     .background(store.libraryFilter.hasActiveFilters ? palette.accent.opacity(0.16) : palette.cardSurface)
                     .foregroundColor(store.libraryFilter.hasActiveFilters ? palette.accent : palette.primaryText)
                     .cornerRadius(8)
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $store.showFilterPopover, arrowEdge: .bottom) {
@@ -467,7 +600,7 @@ public struct LibraryWindowView: View {
             .padding(.vertical, 5.5)
             .background(palette.cardSurface)
             .cornerRadius(16)
-            .frame(width: 204)
+            .frame(width: presentation == .attachedHardwareWing ? 156 : 204)
 
             // Quick Add Local Folder & Batch Tag Actions
             Button(action: { store.pickAndImportLocalFolder() }) {
@@ -482,71 +615,73 @@ public struct LibraryWindowView: View {
             .buttonStyle(.plain)
             .help("添加本地音乐文件夹")
 
-            Button(action: openBatchTagForCurrentContext) {
-                Image(systemName: "tag")
-                    .font(.system(size: 12.5))
+            if presentation == .modernMainWindow {
+                // Skin Switcher Popover (⌘⇧T)
+                Button(action: {
+                    showSkinPopover.toggle()
+                    store.showFilterPopover = false
+                }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "paintpalette")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(showSkinPopover ? palette.accent : palette.secondaryText)
+                        Text(store.activeSkin.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(showSkinPopover ? palette.accent : palette.primaryText)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(showSkinPopover ? palette.accent.opacity(0.16) : palette.cardSurface)
+                    .cornerRadius(7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("切换皮肤外观 (⌘⇧T)")
+                .popover(isPresented: $showSkinPopover, arrowEdge: .bottom) {
+                    SkinSwitcherPopoverView(store: store, palette: palette) {
+                        showSkinPopover = false
+                    }
+                }
+
+                Button(action: { store.onToggleMiniPlayer?() }) {
+                    Image(systemName: "pip")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(palette.secondaryText)
+                        .frame(width: 28, height: 28)
+                        .background(palette.cardSurface)
+                        .cornerRadius(7)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("切换极简迷你模式 (⌘⇧M)")
+            } else if presentation == .attachedHardwareWing {
+                // Fold hardware library wing back cleanly into the compact hardware deck
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        store.isHardwareLibraryExpanded = false
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.right.to.line")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("收起")
+                            .font(.system(size: 11, weight: .medium))
+                    }
                     .foregroundColor(palette.secondaryText)
-                    .frame(width: 28, height: 28)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5.5)
                     .background(palette.cardSurface)
                     .cornerRadius(7)
                     .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(store.selectedTrackIDs.isEmpty && currentVisibleTracks.isEmpty)
-            .help("批量标签与在线刮削")
-
-            // Native Library Appearance Switcher (跟随系统 / 浅色 / 深色)
-            Menu {
-                ForEach(LibraryAppearanceMode.allCases) { mode in
-                    Button {
-                        store.libraryAppearance = mode
-                    } label: {
-                        if store.libraryAppearance == mode {
-                            Label(mode.rawValue, systemImage: "checkmark")
-                        } else {
-                            Text(mode.rawValue)
-                        }
-                    }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: appearanceIconName)
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(store.libraryAppearance.rawValue)
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .foregroundColor(palette.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5.5)
-                .background(palette.cardSurface)
-                .cornerRadius(7)
+                .buttonStyle(.plain)
+                .help("折叠收起曲库面板 (⌘L)")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("曲库窗口外观（独立于播放端皮肤）")
         }
-        .padding(.horizontal, 24)
-        .frame(height: 54)
+        .padding(.horizontal, presentation == .attachedHardwareWing ? 16 : 24)
+        .frame(height: presentation == .attachedHardwareWing ? 48 : 54)
         .overlay(Rectangle().fill(palette.border).frame(height: 1), alignment: .bottom)
-    }
-
-    private var appearanceIconName: String {
-        switch store.libraryAppearance {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max"
-        case .dark: return "moon"
-        }
-    }
-
-    private func openBatchTagForCurrentContext() {
-        if !store.selectedTrackIDs.isEmpty {
-            store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
-        } else {
-            let batch = Array(currentVisibleTracks.prefix(100))
-            guard !batch.isEmpty else { return }
-            store.openBatchTagStudio(for: batch)
-        }
     }
 
     // MARK: - Genre & Active Focus Sub-Strip
@@ -612,22 +747,28 @@ public struct LibraryWindowView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                if presentation != .attachedHardwareWing && store.destination == .allTracks && !currentVisibleTracks.isEmpty {
+                    SongPageScrapeButton(store: store, tracks: currentVisibleTracks)
+                }
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 10)
+        .padding(.horizontal, presentation == .attachedHardwareWing ? 12 : 24)
+        .padding(.top, presentation == .attachedHardwareWing ? 7 : 10)
         .padding(.bottom, 4)
     }
 
     private func genrePill(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let activeBG = palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent
+        let activeFG = palette.isLCDMonochrome ? palette.invertedHighlightText : Color.white
+        return Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 4.5)
-                .background(isActive ? palette.accent : palette.cardSurface)
-                .foregroundColor(isActive ? .white : palette.secondaryText)
-                .cornerRadius(14)
+                .font(.system(size: presentation == .attachedHardwareWing ? 10.5 : 11.5, weight: isActive ? .bold : .regular))
+                .padding(.horizontal, presentation == .attachedHardwareWing ? 8.5 : 11)
+                .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
+                .background(isActive ? activeBG : palette.cardSurface)
+                .foregroundColor(isActive ? activeFG : palette.secondaryText)
+                .cornerRadius(12)
         }
         .buttonStyle(.plain)
     }
@@ -636,6 +777,7 @@ public struct LibraryWindowView: View {
 
     @ViewBuilder
     private var centerContentView: some View {
+        let compactTables = (presentation == .attachedHardwareWing)
         switch store.destination {
         case .allTracks:
             let list = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -644,18 +786,50 @@ public struct LibraryWindowView: View {
             if list.isEmpty && store.watchedFolders.isEmpty && store.remoteSources.isEmpty {
                 emptyOnboardingLibraryView
             } else {
-                TrackListTableView(store: store, tracks: list, palette: palette)
+                TrackListTableView(store: store, tracks: list, palette: palette, compact: compactTables)
             }
         case .albums:
-            AlbumWallView(store: store, palette: palette, selectedAlbum: $selectedAlbum)
+            AlbumWallView(store: store, palette: palette, selectedAlbum: $selectedAlbum, compact: compactTables)
         case .artists:
-            ArtistBrowserView(store: store, palette: palette, selectedArtist: $selectedArtist)
+            ArtistBrowserView(store: store, palette: palette, selectedArtist: $selectedArtist, compact: compactTables)
         case .favorites:
-            TrackListTableView(store: store, tracks: store.tracks, palette: palette)
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(hex: "#f43f5e"))
+                    Text("红心收藏 · \(store.tracks.count) 首")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(palette.secondaryText)
+
+                    Spacer()
+
+                    if !store.tracks.isEmpty {
+                        Button(action: {
+                            if let first = store.tracks.first {
+                                store.playTrack(first, inQueue: store.tracks)
+                            }
+                        }) {
+                            Label("播放全部", systemImage: "play.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .controlSize(.small)
+
+                        SongPageScrapeButton(store: store, tracks: store.tracks)
+                    }
+                }
+                .padding(.horizontal, compactTables ? 16 : 24)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+                TrackListTableView(store: store, tracks: store.tracks, palette: palette, compact: compactTables)
+            }
         case .playHistory:
-            PlayHistoryView(store: store, palette: palette)
+            PlayHistoryView(store: store, palette: palette, compact: compactTables)
         case .localFolder(let path):
-            LocalFolderBrowserView(store: store, rootFolderPath: path, palette: palette)
+            LocalFolderBrowserView(store: store, rootFolderPath: path, palette: palette, compact: compactTables)
         case .remoteSource(let sid):
             if let src = store.remoteSources.first(where: { $0.id == sid }) {
                 RemoteSourceBrowserView(store: store, sourceConfig: src, palette: palette)
@@ -672,10 +846,10 @@ public struct LibraryWindowView: View {
             }
         case .playlist(let pid):
             let pl = store.playlists.first(where: { $0.id == pid })
-            PlaylistDetailView(store: store, playlist: pl, smartPlaylist: nil, tracks: store.tracks, palette: palette)
+            PlaylistDetailView(store: store, playlist: pl, smartPlaylist: nil, tracks: store.tracks, palette: palette, compact: compactTables)
         case .smartPlaylist(let spid):
             let sp = store.smartPlaylists.first(where: { $0.id == spid })
-            PlaylistDetailView(store: store, playlist: nil, smartPlaylist: sp, tracks: store.tracks, palette: palette)
+            PlaylistDetailView(store: store, playlist: nil, smartPlaylist: sp, tracks: store.tracks, palette: palette, compact: compactTables)
         }
     }
 
@@ -793,7 +967,11 @@ public struct LibraryWindowView: View {
 }
 
 // ============================================================================
-// 44px Slim Bottom Status Bar for Standalone Library Window
+// Unified QQ-Music-Style 64px Bottom Player Dock
+// - Left: Clickable Album Cover (expands in-window Immersive View or focuses Hardware Deck)
+//         + Title/Artist + Heart + Comments (💬)
+// - Center: Time + Shuffle / Prev / Play-Pause / Next / Repeat + Duration
+// - Right: EQ Pill + Volume + Desktop Lyrics ([词]) + Play Queue (≡)
 // ============================================================================
 
 public struct LibrarySlimStatusBar: View {
@@ -801,20 +979,31 @@ public struct LibrarySlimStatusBar: View {
     public let palette: SkinPalette
     @Binding public var showSkinPopover: Bool
 
+    @State private var isCoverHovered: Bool = false
+
     public init(store: TapeAmpStore, palette: SkinPalette, showSkinPopover: Binding<Bool>) {
         self.store = store
         self.palette = palette
         self._showSkinPopover = showSkinPopover
     }
 
+    private var isModernSingleWindow: Bool {
+        store.activeSkin.isModernDeck || store.customTheme != nil
+    }
+
+    private var isCommentsOpen: Bool {
+        if case .comments = store.activeRightPanel { return true }
+        return false
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            // Top-edge 2.5px draggable progress hairline (isolated clock observer)
+            // Top-edge draggable progress hairline (isolated clock observer)
             DockScrubberBar(
                 clock: store.clock,
                 accent: palette.accent,
                 border: palette.border,
-                height: 5,
+                height: 6,
                 restingThickness: 2.5,
                 hoveredThickness: 4.5
             ) { targetSec in
@@ -822,66 +1011,116 @@ public struct LibrarySlimStatusBar: View {
             }
 
             HStack(spacing: 14) {
-                // Left: 32px Cover + Title/Artist/Spec (click focuses Skinned Player!) + Heart
-                HStack(spacing: 9) {
-                    Button(action: { store.onFocusPlayerWindow?() }) {
-                        HStack(spacing: 9) {
-                            Group {
-                                if let img = store.currentArtworkImage {
-                                    Image(nsImage: img)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fill)
-                                } else {
-                                    palette.cardSurface
-                                        .overlay(
-                                            Image(systemName: "music.note")
-                                                .font(.system(size: 12))
-                                                .foregroundColor(palette.secondaryText)
-                                        )
-                                }
+                // Left: Clickable 42px Album Cover + Title/Artist + Heart + Comments
+                HStack(spacing: 10) {
+                    Button(action: handleCoverTap) {
+                        ZStack {
+                            if let img = store.currentArtworkImage {
+                                Image(nsImage: img)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                            } else {
+                                palette.cardSurface
+                                    .overlay(
+                                        Image(systemName: "music.note")
+                                            .font(.system(size: 16))
+                                            .foregroundColor(palette.secondaryText)
+                                    )
                             }
-                            .frame(width: 32, height: 32)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(store.currentTrack?.title ?? "TapeAmp")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(palette.primaryText)
-                                    .lineLimit(1)
-                                Text(store.currentTrack.map { "\($0.artist) · \($0.specBadge)" } ?? "双击曲目开始播放")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(palette.secondaryText)
-                                    .lineLimit(1)
+                            if isCoverHovered {
+                                Color.black.opacity(0.46)
+                                Image(systemName: isModernSingleWindow ? "arrow.up.left.and.arrow.down.right" : "arrow.up.forward.app")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
                             }
                         }
-                        .contentShape(Rectangle())
+                        .frame(width: 42, height: 42)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(palette.border, lineWidth: 0.8)
+                        )
                     }
                     .buttonStyle(.plain)
-                    .help("聚焦到当前播放端窗口 (⌘1)")
+                    .onHover { isCoverHovered = $0 }
+                    .help(isModernSingleWindow ? "展开沉浸式歌曲播放页" : "显示当前硬件皮肤播放窗 (⌘1)")
 
-                    if let track = store.currentTrack {
-                        Button(action: { store.toggleFavorite(for: track) }) {
-                            Image(systemName: track.isFavorite ? "heart.fill" : "heart")
-                                .font(.system(size: 12))
-                                .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : palette.secondaryText)
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(store.currentTrack?.title ?? "TapeAmp")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(palette.primaryText)
+                                .lineLimit(1)
+
+                            if let track = store.currentTrack, !track.specBadge.isEmpty {
+                                Text(track.specBadge)
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(track.isHiRes ? Color(hex: "#f59e0b") : palette.secondaryText)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(palette.cardSurface)
+                                    .cornerRadius(4)
+                                    .lineLimit(1)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
+
+                        HStack(spacing: 8) {
+                            Text(store.currentTrack?.artist ?? "双击曲目开始播放")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.secondaryText)
+                                .lineLimit(1)
+
+                            if let track = store.currentTrack {
+                                Button(action: { store.toggleFavorite(for: track) }) {
+                                    Image(systemName: track.isFavorite ? "heart.fill" : "heart")
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : palette.secondaryText)
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
+                            }
+
+                            Button(action: handleCommentsTap) {
+                                Image(systemName: isCommentsOpen ? "bubble.left.fill" : "bubble.left")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(isCommentsOpen ? palette.accent : palette.secondaryText)
+                                    .frame(width: 22, height: 22)
+                                    .background(isCommentsOpen ? palette.accent.opacity(0.16) : Color.clear)
+                                    .cornerRadius(5)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("歌曲评论")
+                        }
                     }
                 }
-                .frame(minWidth: 210, maxWidth: 320, alignment: .leading)
+                .frame(minWidth: 230, maxWidth: 340, alignment: .leading)
 
                 Spacer(minLength: 8)
 
-                // Center: Prev / Play-Pause / Next
-                HStack(spacing: 12) {
+                // Center: Elapsed + Shuffle / Prev / Play-Pause / Next / Repeat + Duration
+                HStack(spacing: 11) {
+                    DockTimeReadout(clock: store.clock, showDuration: false, color: palette.secondaryText)
+                        .frame(width: 36, alignment: .trailing)
+
+                    Button(action: { store.isShuffled.toggle() }) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(store.isShuffled ? palette.accent : palette.secondaryText)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.isShuffled ? "关闭随机播放" : "开启随机播放")
+
                     Button(action: { store.playPreviousTrack() }) {
                         Image(systemName: "backward.fill")
-                            .font(.system(size: 13))
+                            .font(.system(size: 14))
                             .foregroundColor(palette.primaryText)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 26, height: 26)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -889,7 +1128,7 @@ public struct LibrarySlimStatusBar: View {
 
                     Button(action: { store.togglePlayPause() }) {
                         Image(systemName: store.playbackState == .playing ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 26))
+                            .font(.system(size: 34))
                             .foregroundColor(palette.accent)
                             .contentShape(Circle())
                     }
@@ -898,71 +1137,93 @@ public struct LibrarySlimStatusBar: View {
 
                     Button(action: { store.playNextTrack() }) {
                         Image(systemName: "forward.fill")
-                            .font(.system(size: 13))
+                            .font(.system(size: 14))
                             .foregroundColor(palette.primaryText)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 26, height: 26)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("下一曲")
+
+                    Button(action: { store.cycleRepeatMode() }) {
+                        Image(systemName: store.repeatMode.icon)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(store.repeatMode == .off ? palette.secondaryText : palette.accent)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("循环模式：\(store.repeatMode.rawValue)")
+
+                    DockTimeReadout(clock: store.clock, showDuration: true, color: palette.secondaryText)
+                        .frame(width: 36, alignment: .leading)
                 }
 
                 Spacer(minLength: 8)
 
-                // Right: Prominent「播放端 · <Skin>」Capsule + Skin Switcher Popover (⌘⇧T)
-                HStack(spacing: 8) {
-                    Button(action: { store.onFocusPlayerWindow?() }) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(store.activeSkin.swatchColor)
-                                .frame(width: 7, height: 7)
-                            Text("播放端 · \(store.activeSkin.rawValue)")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(palette.primaryText)
-                                .lineLimit(1)
-                            Image(systemName: "arrow.up.forward.app")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(palette.accent)
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(palette.accent.opacity(0.13))
-                        .overlay(
-                            Capsule()
-                                .stroke(palette.accent.opacity(0.42), lineWidth: 1)
-                        )
-                        .clipShape(Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("显示并聚焦独立皮肤播放端窗口 (⌘1)")
+                // Right: EQ Pill + Volume + [词] Desktop Lyrics + ☰ Play Queue
+                HStack(spacing: 10) {
+                    CompactEQPillButton(store: store, accent: palette.accent, isLight: palette.isLight)
 
+                    DockVolumeControlView(
+                        volume: Binding(get: { store.volume }, set: { store.setVolume($0) }),
+                        accent: palette.accent,
+                        secondaryText: palette.secondaryText,
+                        sliderWidth: 74,
+                        onToggleMute: { store.toggleMute() }
+                    )
+
+                    DesktopLyricsBadgeButton(
+                        store: store,
+                        accent: palette.accent,
+                        secondaryText: palette.secondaryText
+                    )
+
+                    let isQueueOpen = store.activeRightPanel == .queue
                     Button(action: {
-                        showSkinPopover.toggle()
-                        store.showFilterPopover = false
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            store.toggleQueuePanel()
+                        }
                     }) {
-                        Image(systemName: "paintpalette")
-                            .font(.system(size: 13))
-                            .foregroundColor(showSkinPopover ? palette.accent : palette.secondaryText)
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13.5, weight: isQueueOpen ? .bold : .medium))
+                            .foregroundColor(isQueueOpen ? palette.accent : palette.secondaryText)
                             .frame(width: 28, height: 26)
-                            .background(showSkinPopover ? palette.accent.opacity(0.16) : palette.cardSurface)
-                            .cornerRadius(7)
+                            .background(isQueueOpen ? palette.accent.opacity(0.16) : Color.clear)
+                            .cornerRadius(6)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("切换播放端皮肤外观 (⌘⇧T)")
-                    .popover(isPresented: $showSkinPopover, arrowEdge: .top) {
-                        SkinSwitcherPopoverView(store: store, palette: palette) {
-                            showSkinPopover = false
-                        }
-                    }
+                    .help("播放列表与历史")
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 16)
-            .frame(height: 39)
+            .frame(height: 58)
         }
-        .frame(height: 44)
+        .frame(height: 64)
         .background(palette.dockBackground)
+    }
+
+    private func handleCoverTap() {
+        if isModernSingleWindow {
+            withAnimation(.easeInOut(duration: 0.24)) {
+                store.showImmersiveView = true
+            }
+        } else {
+            store.onFocusPlayerWindow?()
+        }
+    }
+
+    private func handleCommentsTap() {
+        if let commentsPlugin = store.primaryCommentsPlugin {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                store.toggleCommentsPanel(pluginId: commentsPlugin.id)
+            }
+        } else {
+            store.showPluginManagerSheet = true
+            store.showTemporaryBanner("请在插件中心启用评论插件")
+        }
     }
 }
 
@@ -979,37 +1240,43 @@ private struct LibrarySidebarRowButton: View {
     @State private var isHovered = false
 
     var body: some View {
+        let useLCDInvert = active && palette.isLCDMonochrome
+        let textFG: Color = useLCDInvert ? palette.invertedHighlightText : (active ? palette.primaryText : palette.secondaryText)
+        let icoFG: Color = useLCDInvert ? palette.invertedHighlightText : (iconColor ?? (active ? palette.accent : palette.secondaryText))
+        let badgeFG: Color = useLCDInvert ? palette.invertedHighlightText.opacity(0.9) : (active ? palette.accent : palette.secondaryText.opacity(0.72))
+
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if let dot = statusDotColor {
                     Circle()
                         .fill(dot)
                         .frame(width: 5.5, height: 5.5)
                 }
                 Image(systemName: icon)
-                    .font(.system(size: 12))
-                    .foregroundColor(iconColor ?? (active ? palette.accent : palette.secondaryText))
-                    .frame(width: 16)
+                    .font(.system(size: 11))
+                    .foregroundColor(icoFG)
+                    .frame(width: 13)
                 Text(title)
-                    .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                    .foregroundColor(active ? palette.primaryText : palette.secondaryText)
+                    .font(.system(size: 12, weight: active ? .bold : .medium))
+                    .foregroundColor(textFG)
                     .lineLimit(1)
-                Spacer(minLength: 4)
+                Spacer(minLength: 3)
                 if let badge, badge != "0" {
                     Text(badge)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(active ? palette.accent : palette.secondaryText.opacity(0.65))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(badgeFG)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: palette.isLCDMonochrome ? 5 : 8, style: .continuous)
                     .fill(
-                        active
-                            ? palette.accent.opacity(0.18)
-                            : (isHovered ? palette.cardSurface : Color.white.opacity(0.001))
+                        useLCDInvert
+                            ? palette.invertedHighlightBg
+                            : (active ? palette.accent.opacity(0.18) : (isHovered ? palette.cardSurface : Color.white.opacity(0.001)))
                     )
             )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
