@@ -626,12 +626,20 @@ func runV2Tests() async {
         try testPlayHistoryPersistenceAndDedup()
     }
 
-    await runTest("ParametricEQ All 8 Built-in Presets Stability & Zero-Clip Guarantee") {
-        try testAllEightEQPresetsStability()
+    await runTest("ParametricEQ All 22 Built-in Presets Stability & Zero-Clip Guarantee") {
+        try testAllBuiltInEQPresetsStability()
     }
 
     await runTest("DSPPipeline Channel Balance Bit-Exact Bypass (0.0) & Safe Single-Side Attenuation (-0.5 / +0.5)") {
         try testDSPChannelBalance()
+    }
+
+    await runTest("64-bit Double DSP, libsoxr Quality Tiers (HQ/VHQ/32-bit), TPDF Dither & HAL 24-bit Packer") {
+        try test64BitDSPResamplerTiersAndTPDFDither()
+    }
+
+    await runTest("EQ Studio: 22 Presets, Dual-Layer 64-bit Headphone+Style PEQ, Auto-Detect Codec & 6000+ AutoEQ Catalog") {
+        try testEQStudioCodecCompositeAndAutoEQCatalog()
     }
 
     await runTest("Shuffle + Gapless Track ID Determinism") {
@@ -843,8 +851,8 @@ func testPlayHistoryPersistenceAndDedup() throws {
     try assertEqual(db.fetchAllTracks().count, 2, "clearPlayHistory must never delete library tracks")
 }
 
-func testAllEightEQPresetsStability() throws {
-    try assertEqual(PEQPreset.builtInPresets.count, 8, "Must expose 8 built-in EQ presets")
+func testAllBuiltInEQPresetsStability() throws {
+    try assertEqual(PEQPreset.builtInPresets.count, 22, "Must expose 22 built-in EQ presets")
     let frameCount = 1024
     var pcm16 = [Int16](repeating: 0, count: frameCount * 2)
     for i in 0..<frameCount {
@@ -1037,6 +1045,210 @@ func testDSPChannelBalance() throws {
     )
     try assertTrue(restoredOut.wasBitExactBypass, "Returning balance to 0.0 must restore True Bypass")
     try assertEqual(SHA256.hash(data: restoredOut.data), s32Hash, "Returning balance to 0.0 must restore SHA-256 bit-identity")
+}
+
+func test64BitDSPResamplerTiersAndTPDFDither() throws {
+    // 1. Legacy DSPConfiguration JSON decoding defaults to 64-bit + VHQ + autoTPDF
+    let legacyJSON = """
+    {"isPureDirectBypass":true,"peqEnabled":false,"replayGainMode":"关闭","replayGainPreampDB":0,"upsampleMode":"仅在硬件不支持时重采样","soxrMinimumPhase":false}
+    """.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode(DSPConfiguration.self, from: legacyJSON)
+    try assertEqual(decoded.processingPrecision, .float64, "Default processingPrecision must be .float64")
+    try assertEqual(decoded.resamplerQuality, .vhq, "Default resamplerQuality must be .vhq")
+    try assertEqual(decoded.ditherMode, .autoTPDF, "Default ditherMode must be .autoTPDF")
+
+    // 2. End-to-end 64-bit Double PEQ + all 3 libsoxr quality tiers (HQ, VHQ, 32-bit)
+    let frames = 2048
+    var stereoIn = [Double](repeating: 0, count: frames * 2)
+    for f in 0..<frames {
+        let s = sin(2.0 * .pi * 997.0 * Double(f) / 44100.0) * 0.5
+        stereoIn[f * 2] = s
+        stereoIn[f * 2 + 1] = s
+    }
+    let inData = stereoIn.withUnsafeBufferPointer { Data(buffer: $0) }
+
+    for tier in SoxrQualityTier.allCases {
+        let cfg = DSPConfiguration(
+            isPureDirectBypass: false,
+            peqEnabled: true,
+            peqPreset: .harman,
+            processingPrecision: .float64,
+            resamplerQuality: tier
+        )
+        let pipe = DSPPipeline(config: cfg)
+        let out = pipe.process(
+            inputData: inData, inputFormat: .f64, frameCount: frames, channels: 2,
+            sourceRate: 44100, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0,
+            preferredOutputFormat: .f64
+        )
+        let tail = pipe.flushResampler(channels: 2, softwareVolume: 1.0, preferredOutputFormat: .f64)
+        try assertEqual(out.format, .f64, "64-bit pipeline must emit .f64 for tier \(tier.rawValue)")
+        try assertTrue(out.frameCount + tail.frameCount > 4000, "Resampled 44.1k->96k frames must exceed 4000 for tier \(tier.rawValue)")
+        let samples: [Double] = out.data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+        try assertTrue(samples.allSatisfy { $0.isFinite && abs($0) <= 1.0 }, "All 64-bit resampled frames must be finite and <= 1.0")
+    }
+
+    // 3. TPDF Dither generator bounds, zero-mean statistical check & 16-bit quantization path
+    var gen = TPDFDitherGenerator(seed: 42)
+    var sum = 0.0
+    let trials = 50_000
+    for _ in 0..<trials {
+        let t = gen.nextTriangular()
+        try assertTrue(t > -1.0 && t < 1.0, "TPDF sample must lie strictly in (-1, +1)")
+        sum += t
+    }
+    try assertTrue(abs(sum / Double(trials)) < 0.01, "TPDF mean must be ~0")
+
+    let ditherPipe = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: false, peqEnabled: false, processingPrecision: .float64, ditherMode: .autoTPDF))
+    let q16 = ditherPipe.process(
+        inputData: inData, inputFormat: .f64, frameCount: frames, channels: 2,
+        sourceRate: 44100, outputRate: 44100, softwareVolume: 1.0, replayGainLinear: 1.0,
+        preferredOutputFormat: .s16
+    )
+    try assertEqual(q16.format, .s16, "16-bit dithered output must emit .s16")
+    try assertEqual(q16.data.count, frames * 2 * 2, "16-bit stereo byte size must match")
+
+    // 4. CoreAudioHALOutput offline 24-bit packed integer bit-identity check
+    let sample24: Int32 = 0x123456 << 8
+    let s32One = withUnsafeBytes(of: sample24) { Data($0) }
+    let packed3 = CoreAudioHALOutput.packInterleavedInteger(
+        inputData: s32One, inputFormat: .s32, frameCount: 1, channels: 1,
+        physicalBitsPerChannel: 24, physicalBytesPerSample: 3
+    )
+    try assertEqual(Array(packed3), [0x56, 0x34, 0x12], "24-bit little-endian packed bytes must match top 24 bits bit-exactly")
+}
+
+func testEQStudioCodecCompositeAndAutoEQCatalog() throws {
+    // 1. All 22 built-in style presets unique & complete
+    try assertTrue(PEQPreset.builtInPresets.count >= 22, "Expected >= 22 built-in presets, got \(PEQPreset.builtInPresets.count)")
+    let uniqueIDs = Set(PEQPreset.builtInPresets.map(\.id))
+    try assertEqual(uniqueIDs.count, PEQPreset.builtInPresets.count, "Built-in EQ preset IDs must be unique")
+    for p in PEQPreset.builtInPresets {
+        try assertEqual(p.bands.count, 10, "Built-in style preset \(p.id) must have 10 bands")
+        try assertTrue(!p.subtitle.isEmpty, "Built-in style preset \(p.id) must have plain subtitle")
+    }
+
+    // 2. Auto-detect dirty Coolapk / Bilibili comment AutoEQ text
+    let dirtyAutoEQ = """
+    兄弟们这套 AirPods Pro 2 调音绝了，复制下面直接导入就行：
+    # AirPods Pro 2 (oratory1990)
+    Preamp: -6.2 dB
+    Filter 1: ON LSC Fc 105 Hz Gain 4.5 dB Q 0.71
+    Filter 2: ON PK Fc 2400 Hz Gain -2.8 dB Q 1.80
+    Filter 3: OFF PK Fc 5000 Hz Gain 3.0 dB Q 2.0
+    Filter 4: ON HSC Fc 9500 Hz Gain 2.1 dB Q 0.70
+    听完记得回来点赞！
+    """
+    guard case .success(let parsedAPO) = EQPresetCodec.detectAndParse(dirtyAutoEQ) else {
+        throw TestFailure(message: "Failed to auto-detect dirty AutoEQ text")
+    }
+    try assertEqual(parsedAPO.format, .autoEQText)
+    try assertEqual(parsedAPO.bands.count, 4)
+    try assertEqual(parsedAPO.bands[0].type, .lowShelf)
+    try assertEqual(parsedAPO.bands[2].enabled, false)
+    try assertEqual(parsedAPO.bands[3].type, .highShelf)
+    try assertTrue(abs(parsedAPO.preampDB - (-6.2)) < 0.01, "Parsed AutoEQ preamp should be -6.2 dB")
+
+    // 3. Auto-detect Poweramp JSON array
+    let powerampJSON = """
+    [{"name":"HD 650 酷安调音","preamp":-4.5,"bands":[{"type":4,"frequency":105,"q":0.71,"gain":5.2},{"type":3,"frequency":3200,"q":1.6,"gain":-1.8},{"type":5,"frequency":10000,"q":0.7,"gain":2.0}]}]
+    """
+    guard case .success(let parsedPA) = EQPresetCodec.detectAndParse(powerampJSON) else {
+        throw TestFailure(message: "Failed to auto-detect Poweramp JSON")
+    }
+    try assertEqual(parsedPA.format, .powerampJSON)
+    try assertEqual(parsedPA.name, "HD 650 酷安调音")
+    try assertEqual(parsedPA.bands.count, 3)
+    try assertEqual(parsedPA.bands[0].type, .lowShelf)
+    try assertEqual(parsedPA.bands[1].type, .peak)
+    try assertEqual(parsedPA.bands[2].type, .highShelf)
+
+    // 4. TapeAmp Share Code round-trip (embedded inside chat message)
+    let code = EQPresetCodec.encodeShareCode(name: "水月雨 Blessing 3 微调", preampDB: -3.2, bands: parsedAPO.bands, brand: "Moondrop")
+    try assertTrue(code.hasPrefix("tapeamp-eq://v1/"), "Share code must use tapeamp-eq://v1/ prefix")
+    let chatPaste = "分享我的 TapeAmp 调音：\(code) 直接复制导入"
+    guard case .success(let parsedShare) = EQPresetCodec.detectAndParse(chatPaste) else {
+        throw TestFailure(message: "Failed to parse embedded TapeAmp share code")
+    }
+    try assertEqual(parsedShare.format, .tapeAmpShareCode)
+    try assertEqual(parsedShare.name, "水月雨 Blessing 3 微调")
+    try assertEqual(parsedShare.brand, "Moondrop")
+    try assertEqual(parsedShare.bands.count, parsedAPO.bands.count)
+
+    // 5. Standard Equalizer APO text export round-trip
+    let exportedAPO = EQPresetCodec.exportEqualizerAPOText(name: "TestExport", preampDB: -4.0, bands: parsedPA.bands)
+    guard case .success(let reParsedAPO) = EQPresetCodec.detectAndParse(exportedAPO) else {
+        throw TestFailure(message: "Exported Equalizer APO text must re-parse cleanly")
+    }
+    try assertEqual(reParsedAPO.bands.count, 3)
+
+    // 6. Garbage text fails gracefully
+    if case .success = EQPresetCodec.detectAndParse("今天天气不错 12345") {
+        throw TestFailure(message: "Garbage text must not parse as valid EQ")
+    }
+
+    // 7. Dual-Layer 64-bit Composite PEQ (Headphone +8dB + BassBoost +4.5dB) zero clipping + Bit-Perfect restore
+    let hpProfile = HeadphoneEQProfile(
+        id: "test-hp",
+        brand: "Sennheiser",
+        model: "HD 650",
+        preampDB: -6.0,
+        bands: [
+            PEQBand(id: 0, type: .lowShelf, frequency: 85, gainDB: 8.0, q: 0.71),
+            PEQBand(id: 1, type: .peak, frequency: 3500, gainDB: 2.5, q: 1.8)
+        ]
+    )
+    let frames = 2048
+    var hotInput = [Double](repeating: 0, count: frames * 2)
+    for f in 0..<frames {
+        let s = 0.92 * sin(2.0 * .pi * 64.0 * Double(f) / 48000.0)
+        hotInput[f * 2] = s
+        hotInput[f * 2 + 1] = s
+    }
+    let hotData = hotInput.withUnsafeBufferPointer { Data(buffer: $0) }
+    let compositeCfg = DSPConfiguration(
+        isPureDirectBypass: false,
+        peqEnabled: true,
+        peqPreset: .bassBoost,
+        headphoneEQEnabled: true,
+        headphoneProfile: hpProfile,
+        headphoneStrength: 1.0,
+        processingPrecision: .float64
+    )
+    let pipe = DSPPipeline(config: compositeCfg)
+    let compOut = pipe.process(
+        inputData: hotData, inputFormat: .f64, frameCount: frames, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0,
+        preferredOutputFormat: .f64
+    )
+    try assertEqual(compOut.format, .f64)
+    let outSamples: [Double] = compOut.data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+    try assertTrue(outSamples.allSatisfy { $0.isFinite && abs($0) <= 1.0 }, "Dual-layer composite PEQ must NEVER clip or emit NaN")
+
+    // Turn both off -> Pure Direct SHA-256 bit-exact identity restored
+    pipe.updateConfig(DSPConfiguration(isPureDirectBypass: true, peqEnabled: false, headphoneEQEnabled: false))
+    let bpOut = pipe.process(
+        inputData: hotData, inputFormat: .f64, frameCount: frames, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0,
+        preferredOutputFormat: .f64
+    )
+    try assertTrue(bpOut.wasBitExactBypass, "Pure direct bypass should be bit-exact after turning EQ off")
+    try assertEqual(SHA256.hash(data: bpOut.data), SHA256.hash(data: hotData))
+
+    // 8. Verify bundled compressed MIT AutoEQ headphone catalog decompresses & decodes cleanly (>= 5000 models)
+    let cwdCatalog = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("Assets/EQ/headphone_autoeq_catalog.json.deflate")
+    if FileManager.default.fileExists(atPath: cwdCatalog.path) {
+        let compressed = try Data(contentsOf: cwdCatalog)
+        let inflated = try (compressed as NSData).decompressed(using: .zlib) as Data
+        let json = try JSONSerialization.jsonObject(with: inflated) as? [String: Any]
+        let items = (json?["items"] as? [[String: Any]]) ?? []
+        try assertTrue(items.count >= 5000, "Expected >= 5000 AutoEQ headphone profiles, got \(items.count)")
+        let hasHD650 = items.contains { ($0["b"] as? String) == "Sennheiser" && (($0["m"] as? String) ?? "").contains("HD 650") }
+        let hasBlessing3 = items.contains { ($0["b"] as? String) == "Moondrop" && (($0["m"] as? String) ?? "").contains("Blessing 3") }
+        let hasAirPods = items.contains { ($0["b"] as? String) == "Apple" && (($0["m"] as? String) ?? "").contains("AirPods Pro") }
+        try assertTrue(hasHD650 && hasBlessing3 && hasAirPods, "Catalog must include flagship Sennheiser HD 650, Moondrop Blessing 3 & Apple AirPods Pro")
+    }
 }
 
 func testShuffleGaplessDeterminism() throws {

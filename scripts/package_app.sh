@@ -32,6 +32,10 @@ if [[ -d "$PROJECT_DIR/Assets/Skins" ]]; then
     mkdir -p "$RESOURCES_DIR/Skins"
     find "$PROJECT_DIR/Assets/Skins" -maxdepth 1 \( -name '*.png' -o -name '*.webp' -o -name '*.jpg' \) -exec cp {} "$RESOURCES_DIR/Skins/" \;
 fi
+if [[ -d "$PROJECT_DIR/Assets/EQ" ]]; then
+    mkdir -p "$RESOURCES_DIR/EQ"
+    cp -R "$PROJECT_DIR/Assets/EQ/"* "$RESOURCES_DIR/EQ/"
+fi
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

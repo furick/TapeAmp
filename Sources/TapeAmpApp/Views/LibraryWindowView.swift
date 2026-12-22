@@ -102,28 +102,16 @@ public struct LibraryWindowView: View {
                 isSearchFocused = true
             }
         }
+        .onChange(of: store.librarySkinPopoverToggleToken) { _, _ in
+            showSkinPopover.toggle()
+            store.showFilterPopover = false
+        }
     }
 
-    // MARK: - Keyboard Shortcuts (⌘F, Return, Esc, ⌘⇧T, ⌘⇧M)
+    // MARK: - Window-Local Keyboard Shortcuts (Return, Esc; global ⌘F/⌘⇧T/⌘⇧M/⌘L owned by NSMenu)
 
     private var keyboardShortcutsLayer: some View {
         Group {
-            Button("") {
-                isSearchFocused = true
-            }
-            .keyboardShortcut("f", modifiers: [.command])
-
-            Button("") {
-                showSkinPopover.toggle()
-                store.showFilterPopover = false
-            }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
-
-            Button("") {
-                store.onToggleMiniPlayer?()
-            }
-            .keyboardShortcut("m", modifiers: [.command, .shift])
-
             Button("") {
                 if showSkinPopover || store.showFilterPopover {
                     showSkinPopover = false

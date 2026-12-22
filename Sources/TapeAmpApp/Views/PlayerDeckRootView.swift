@@ -77,37 +77,21 @@ public struct PlayerDeckRootView: View {
     }
 
     private var playerKeyboardShortcuts: some View {
-        Group {
-            Button("") {
-                store.onToggleLibraryWindow?()
-            }
-            .keyboardShortcut("l", modifiers: [.command])
-
-            Button("") {
-                store.showSkinPopover.toggle()
-            }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
-
-            Button("") {
-                store.onToggleMiniPlayer?()
-            }
-            .keyboardShortcut("m", modifiers: [.command, .shift])
-
-            Button("") {
-                if store.showSkinPopover {
-                    store.showSkinPopover = false
-                } else if store.activeRightPanel != nil {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        store.closeRightPanel()
-                    }
-                } else if store.showImmersiveView {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        store.showImmersiveView = false
-                    }
+        // Global shortcuts (⌘L, ⌘⇧T, ⌘⇧M, ⌘1, ⌘,, ⌘F) are owned centrally by NSMenu to prevent double-firing.
+        Button("") {
+            if store.showSkinPopover {
+                store.showSkinPopover = false
+            } else if store.activeRightPanel != nil {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    store.closeRightPanel()
+                }
+            } else if store.showImmersiveView {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    store.showImmersiveView = false
                 }
             }
-            .keyboardShortcut(.escape, modifiers: [])
         }
+        .keyboardShortcut(.escape, modifiers: [])
         .opacity(0)
         .frame(width: 0, height: 0)
         .allowsHitTesting(false)

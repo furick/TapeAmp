@@ -895,7 +895,7 @@ public final class WalkmanBay3DNSView: NSView {
             applyPaletteColors(palette)
         }
         stickerCoverLayer.contents = artwork?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        titleTextLayer.string = title.isEmpty ? "TapeAmp 无损母带" : title
+        titleTextLayer.string = title.isEmpty ? "TapeAmp 无损音频" : title
         subtitleTextLayer.string = subtitle
         specTextLayer.string = spec
         CATransaction.commit()
@@ -1343,17 +1343,6 @@ public struct WalkmanFullWindowView: View {
                     .transition(.move(edge: .trailing))
             }
         }
-        .background(
-            Button("") {
-                showCollectorPane = true
-                rightTab = .rack
-                isRackSearchFocused = true
-            }
-            .keyboardShortcut("f", modifiers: [.command])
-            .opacity(0)
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-        )
         .onChange(of: store.searchFocusToken) { _, _ in
             if NSApp.keyWindow?.title != "TapeAmp 曲库" {
                 showCollectorPane = true
@@ -2299,7 +2288,7 @@ private struct WalkmanLiveBayAndLCDSection: View {
                 palette: store.currentDominantPalette,
                 trackTitle: store.currentTrack?.title ?? "等待装入无损磁带",
                 subtitle: store.currentTrack.map { "\($0.artist) · \($0.album)" } ?? "点击右侧磁带架装入专辑",
-                specLine: store.currentTrack.map { "无损母带 · \($0.specBadge)" } ?? "TAPEAMP LOSSLESS",
+                specLine: store.currentTrack.map { $0.specBadge } ?? "TAPEAMP LOSSLESS",
                 progress: clock.duration > 0 ? clock.currentTime / clock.duration : 0.35,
                 isPlaying: store.playbackState == .playing,
                 isDoorOpen: store.isWalkmanDoorOpen,

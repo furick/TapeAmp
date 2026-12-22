@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import TapeAmpAudio
 import TapeAmpSources
 import TapeAmpLibrary
@@ -64,6 +65,7 @@ public final class TapeAmpStore: ObservableObject {
     public let pluginHost: PluginHost
     public let batchTagEngine: BatchTagEngine
     public let audioEngine: TapeAmpAudioEngine
+    public let eqRepository: EQPresetRepository
     public let remoteController: InlineRemoteController
     public let clock = PlaybackClockStore()
 
@@ -117,6 +119,12 @@ public final class TapeAmpStore: ObservableObject {
     }
     @Published public var fullMemoryPreload: Bool = false
     @Published public var streamCacheLimitGB: Double = 2.0
+    @Published public var autoSwitchEQByDevice: Bool = true {
+        didSet {
+            UserDefaults.standard.set(autoSwitchEQByDevice, forKey: "com.tapeamp.autoSwitchEQByDevice")
+        }
+    }
+    private var lastAutoSwitchedDeviceUID: String?
 
     // Unified Library Published State
     @Published public var destination: SidebarDestination = .allTracks {
@@ -157,6 +165,7 @@ public final class TapeAmpStore: ObservableObject {
             showSkinPopover = false
             updateMeterActivation()
             onSkinChanged?(activeSkin)
+            ensureAlbumsLoadedForRackSkinIfNeeded()
         }
     }
     @Published public var appIconStyle: AppIconStyle = .industrialDark {
@@ -256,6 +265,7 @@ public final class TapeAmpStore: ObservableObject {
         didSet { updateMeterActivation() }
     }
     @Published public var showSkinPopover: Bool = false
+    @Published public var librarySkinPopoverToggleToken: Int = 0
     @Published public var showFilterPopover: Bool = false
     @Published public var batchStudioTracks: [TrackRecord]?
     @Published public var addToPlaylistTrackIDs: [String]?
@@ -342,6 +352,7 @@ public final class TapeAmpStore: ObservableObject {
         self.pluginHost = PluginHost(database: database)
         self.batchTagEngine = BatchTagEngine(database: database, artworkCache: effectiveArtworkCache)
         self.audioEngine = TapeAmpAudioEngine()
+        self.eqRepository = EQPresetRepository(dataDirectory: resolvedDataDir)
 
         var actionBridge: ((RemoteMediaAction) -> Void)?
         self.remoteController = InlineRemoteController(
@@ -372,6 +383,15 @@ public final class TapeAmpStore: ObservableObject {
         if let rawIcon = UserDefaults.standard.string(forKey: "com.tapeamp.appIconStyle"),
            let icon = AppIconStyle(rawValue: rawIcon) {
             self.appIconStyle = icon
+        }
+        if UserDefaults.standard.object(forKey: "com.tapeamp.autoSwitchEQByDevice") != nil {
+            self.autoSwitchEQByDevice = UserDefaults.standard.bool(forKey: "com.tapeamp.autoSwitchEQByDevice")
+        }
+        if let rawDSP = UserDefaults.standard.data(forKey: "com.tapeamp.dspConfig"),
+           let restoredDSP = try? JSONDecoder().decode(DSPConfiguration.self, from: rawDSP) {
+            self.dspConfig = restoredDSP
+            self.channelBalance = restoredDSP.channelBalance
+            self.audioEngine.updateDSPConfig(restoredDSP)
         }
 
         self.remoteManager.registerCloudPluginFactory { [pluginHost, streamCache] cfg in
@@ -419,6 +439,10 @@ public final class TapeAmpStore: ObservableObject {
                 self.outputDevices = devices
                 if let dev = self.audioEngine.resolveOutputDevice() {
                     self.audioEngine.deviceManager.startMonitoring(activeDeviceID: dev.id)
+                    if self.selectedDeviceUID == nil || !devices.contains(where: { $0.uid == self.selectedDeviceUID }) {
+                        self.selectedDeviceUID = dev.uid
+                    }
+                    self.applyDeviceEQBindingIfNeeded(for: dev)
                 }
                 self.volume = self.audioEngine.syncVolumeFromHardware()
             }
@@ -528,8 +552,13 @@ public final class TapeAmpStore: ObservableObject {
 
     // MARK: - Memory & Energy Lifecycle Guard (20–35 MB Background Target + 0 Hz Occlusion Stop!)
 
+    private var activeSkinUsesAlbumRack: Bool {
+        activeSkin == .cassetteDeck || activeSkin == .cdPlayer || activeSkin.isHandheld
+    }
+
     /// Graded Level 1 Release: called when ONLY the standalone Library window closes while the Player window remains open.
     /// Releases heavy library arrays and thumbnail cache WITHOUT stopping player meters or clearing `currentArtworkImage`.
+    /// Preserves lightweight `albums` metadata (~250 KB) whenever the active player skin displays a Cassette/CD/Cartridge Rack.
     public func releaseLibraryViewMemory() {
         isLibraryWindowVisible = false
         libraryRefreshGeneration &+= 1
@@ -537,13 +566,32 @@ public final class TapeAmpStore: ObservableObject {
         artworkCache.purgeMemory()
         tracks = []
         allFilteredTracks = []
-        albums = []
+        if !(isPlayerWindowVisible && activeSkinUsesAlbumRack) {
+            albums = []
+        }
         artists = []
         playHistory = []
         folderTrees = []
         lastLoadedTracksKey = ""
         selectedTrackIDs.removeAll()
         lastSelectedTrackID = nil
+    }
+
+    /// Lightly hydrates ONLY `albums` off-main-thread when switching into a hardware rack skin after Library was closed.
+    public func ensureAlbumsLoadedForRackSkinIfNeeded() {
+        guard isPlayerWindowVisible, activeSkinUsesAlbumRack, albums.isEmpty, stats.totalTracks > 0 else { return }
+        let db = self.database
+        let filter = self.libraryFilter
+        let gen = self.libraryRefreshGeneration
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let loadedAlbums = db.fetchAlbums(filter: filter)
+            await MainActor.run { [weak self] in
+                guard let self, self.libraryRefreshGeneration == gen else { return }
+                if self.albums.isEmpty {
+                    self.albums = loadedAlbums
+                }
+            }
+        }
     }
 
     /// Hydrates the standalone Library window when opened or focused.
@@ -562,6 +610,7 @@ public final class TapeAmpStore: ObservableObject {
         audioEngine.meterEngine.isEnabled = false
         artworkCache.purgeMemory()
         SkinPlateAssetLoader.shared.clearCache()
+        eqRepository.purgeCatalogMemory()
         streamCache.purgeMemoryCache()
         pluginHost.unloadIdleContexts(olderThan: 0)
         currentArtworkImage = nil
@@ -1330,6 +1379,7 @@ public final class TapeAmpStore: ObservableObject {
         // Start hardware volume & unplug monitoring immediately at app launch (even before pressing Play!)
         if let dev = audioEngine.resolveOutputDevice() {
             audioEngine.deviceManager.startMonitoring(activeDeviceID: dev.id)
+            applyDeviceEQBindingIfNeeded(for: dev, showBanner: false)
         }
     }
 
@@ -1338,8 +1388,15 @@ public final class TapeAmpStore: ObservableObject {
         audioEngine.selectOutputDevice(uid: uid)
         if let dev = audioEngine.resolveOutputDevice() {
             audioEngine.deviceManager.startMonitoring(activeDeviceID: dev.id)
+            applyDeviceEQBindingIfNeeded(for: dev)
         }
         volume = audioEngine.syncVolumeFromHardware()
+    }
+
+    private func persistDSPConfig() {
+        if let data = try? JSONEncoder().encode(dspConfig) {
+            UserDefaults.standard.set(data, forKey: "com.tapeamp.dspConfig")
+        }
     }
 
     public func applyDSPConfig() {
@@ -1351,6 +1408,7 @@ public final class TapeAmpStore: ObservableObject {
             channelBalance = clamped
         }
         audioEngine.updateDSPConfig(dspConfig)
+        persistDSPConfig()
     }
 
     public func setChannelBalance(_ value: Float) {
@@ -1362,42 +1420,100 @@ public final class TapeAmpStore: ObservableObject {
             dspConfig.channelBalance = clamped
         }
         audioEngine.updateDSPConfig(dspConfig)
+        persistDSPConfig()
+    }
+
+    public var isStyleEQEnabled: Bool {
+        !dspConfig.isPureDirectBypass && dspConfig.peqEnabled
+    }
+
+    public var isHeadphoneEQActive: Bool {
+        !dspConfig.isPureDirectBypass
+            && dspConfig.headphoneEQEnabled
+            && dspConfig.headphoneProfile != nil
+            && dspConfig.headphoneStrength > 0.001
     }
 
     public var isEQEnabled: Bool {
-        !dspConfig.isPureDirectBypass
+        isStyleEQEnabled || isHeadphoneEQActive
+    }
+
+    public func syncPureDirectBypassState() {
+        let hasHeadphone = dspConfig.headphoneEQEnabled
+            && dspConfig.headphoneProfile != nil
+            && dspConfig.headphoneStrength > 0.001
+        let needsDSP = dspConfig.peqEnabled
+            || hasHeadphone
+            || dspConfig.replayGainMode != .off
+            || dspConfig.upsampleMode != .autoOnly
+        dspConfig.isPureDirectBypass = !needsDSP
+        applyDSPConfig()
     }
 
     public var matchedEQPreset: PEQPreset? {
-        guard dspConfig.peqPreset.bands.count == 10 else { return nil }
-        return PEQPreset.builtInPresets.first { preset in
+        let all = PEQPreset.builtInPresets + eqRepository.customPresets + eqRepository.allCommunityStylePresets
+        return all.first { preset in
             guard preset.bands.count == dspConfig.peqPreset.bands.count else { return false }
             return zip(preset.bands, dspConfig.peqPreset.bands).allSatisfy {
-                abs($0.gainDB - $1.gainDB) < 0.05
+                abs($0.frequency - $1.frequency) < 0.5 && abs($0.gainDB - $1.gainDB) < 0.05
             }
         }
     }
 
     public var activeEQShortLabel: String {
-        matchedEQPreset?.shortName ?? "自定义"
+        let styleShort = matchedEQPreset?.shortName ?? dspConfig.peqPreset.shortName
+        if isHeadphoneEQActive, let hp = dspConfig.headphoneProfile {
+            let hpShort = hp.model.count <= 10 ? hp.model : String(hp.model.prefix(10))
+            if isStyleEQEnabled && dspConfig.peqPreset.id != "flat" {
+                return "\(hpShort)+\(styleShort)"
+            }
+            return hpShort
+        }
+        return styleShort
     }
 
     public func setEQEnabled(_ enabled: Bool, showBanner: Bool = false) {
-        dspConfig.isPureDirectBypass = !enabled
-        if enabled {
-            dspConfig.peqEnabled = true
-        }
-        audioEngine.updateDSPConfig(dspConfig)
+        dspConfig.peqEnabled = enabled
+        syncPureDirectBypassState()
         if showBanner {
-            showTemporaryBanner(enabled ? "均衡器已开启 · \(activeEQShortLabel)" : "均衡器已关闭")
+            showTemporaryBanner(enabled ? "声音均衡已开启 · \(activeEQShortLabel)" : "声音均衡已关闭")
         }
+    }
+
+    public func setHeadphoneEQEnabled(_ enabled: Bool) {
+        dspConfig.headphoneEQEnabled = enabled
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
+    }
+
+    public func selectHeadphoneProfile(_ profile: HeadphoneEQProfile) {
+        dspConfig.headphoneProfile = profile
+        dspConfig.headphoneEQEnabled = true
+        if dspConfig.headphoneStrength < 0.05 {
+            dspConfig.headphoneStrength = 1.0
+        }
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
+    }
+
+    public func clearHeadphoneProfile() {
+        dspConfig.headphoneProfile = nil
+        dspConfig.headphoneEQEnabled = false
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
+    }
+
+    public func setHeadphoneStrength(_ strength: Double) {
+        dspConfig.headphoneStrength = DSPConfiguration.clampStrength(strength)
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
     }
 
     public func selectEQPreset(_ preset: PEQPreset) {
         dspConfig.peqPreset = preset
         dspConfig.peqEnabled = true
-        dspConfig.isPureDirectBypass = false
-        audioEngine.updateDSPConfig(dspConfig)
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
     }
 
     public func updateEQBandGain(index: Int, gainDB: Double, autoPreamp: Bool = true) {
@@ -1414,11 +1530,13 @@ public final class TapeAmpStore: ObservableObject {
             id: matched?.id ?? "custom",
             name: matched?.name ?? "自定义均衡",
             preampDB: autoPreamp ? (matched?.preampDB ?? computedPreamp) : computedPreamp,
-            bands: updatedBands
+            bands: updatedBands,
+            category: matched?.category ?? .custom,
+            subtitle: matched?.subtitle ?? "手动微调参数"
         )
         dspConfig.peqEnabled = true
-        dspConfig.isPureDirectBypass = false
-        audioEngine.updateDSPConfig(dspConfig)
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
     }
 
     public func updateEQPreampDB(_ db: Double) {
@@ -1427,20 +1545,157 @@ public final class TapeAmpStore: ObservableObject {
             id: dspConfig.peqPreset.id,
             name: dspConfig.peqPreset.name,
             preampDB: clamped,
-            bands: dspConfig.peqPreset.bands
+            bands: dspConfig.peqPreset.bands,
+            category: dspConfig.peqPreset.category,
+            subtitle: dspConfig.peqPreset.subtitle,
+            source: dspConfig.peqPreset.source
         )
         dspConfig.peqEnabled = true
-        dspConfig.isPureDirectBypass = false
-        audioEngine.updateDSPConfig(dspConfig)
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
     }
 
     public func resetEQToFlat() {
         dspConfig.peqPreset = .flat
-        audioEngine.updateDSPConfig(dspConfig)
+        syncPureDirectBypassState()
+        autoUpdateBoundDeviceIfNeeded()
+    }
+
+    public func saveCurrentStyleAsCustomPreset(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let preset = PEQPreset(
+            id: "custom-\(UUID().uuidString.prefix(8))",
+            name: trimmed,
+            preampDB: dspConfig.peqPreset.preampDB,
+            bands: dspConfig.peqPreset.bands,
+            category: .custom,
+            subtitle: "自建 \(dspConfig.peqPreset.bands.count) 段均衡",
+            source: "本地自建"
+        )
+        eqRepository.saveCustomPreset(preset)
+        dspConfig.peqPreset = preset
+        dspConfig.peqEnabled = true
+        syncPureDirectBypassState()
+        showTemporaryBanner("已保存预设「\(trimmed)」")
+    }
+
+    public func activeOutputDevice() -> AudioOutputDevice? {
+        if let uid = selectedDeviceUID, let hit = outputDevices.first(where: { $0.uid == uid }) {
+            return hit
+        }
+        return audioEngine.resolveOutputDevice()
+    }
+
+    public var isCurrentDeviceEQBound: Bool {
+        guard let dev = activeOutputDevice() else { return false }
+        return eqRepository.binding(forDeviceUID: dev.uid) != nil
+    }
+
+    public func bindCurrentEQToActiveDevice() {
+        guard let dev = activeOutputDevice() else { return }
+        let binding = DeviceEQBinding(
+            deviceUID: dev.uid,
+            deviceName: dev.name,
+            headphoneEQEnabled: dspConfig.headphoneEQEnabled,
+            headphoneProfile: dspConfig.headphoneProfile,
+            headphoneStrength: dspConfig.headphoneStrength,
+            peqEnabled: dspConfig.peqEnabled,
+            peqPreset: dspConfig.peqPreset
+        )
+        eqRepository.saveDeviceBinding(binding)
+        lastAutoSwitchedDeviceUID = dev.uid
+        showTemporaryBanner("已为「\(dev.name)」记住当前均衡配置")
+    }
+
+    public func unbindCurrentDeviceEQ() {
+        guard let dev = activeOutputDevice() else { return }
+        eqRepository.removeDeviceBinding(forDeviceUID: dev.uid)
+        showTemporaryBanner("已取消「\(dev.name)」的自动均衡记忆")
+    }
+
+    private func autoUpdateBoundDeviceIfNeeded() {
+        guard let dev = activeOutputDevice(), eqRepository.binding(forDeviceUID: dev.uid) != nil else { return }
+        let binding = DeviceEQBinding(
+            deviceUID: dev.uid,
+            deviceName: dev.name,
+            headphoneEQEnabled: dspConfig.headphoneEQEnabled,
+            headphoneProfile: dspConfig.headphoneProfile,
+            headphoneStrength: dspConfig.headphoneStrength,
+            peqEnabled: dspConfig.peqEnabled,
+            peqPreset: dspConfig.peqPreset
+        )
+        eqRepository.saveDeviceBinding(binding)
+    }
+
+    private func applyDeviceEQBindingIfNeeded(for device: AudioOutputDevice, showBanner: Bool = true) {
+        guard autoSwitchEQByDevice else { return }
+        guard lastAutoSwitchedDeviceUID != device.uid else { return }
+        lastAutoSwitchedDeviceUID = device.uid
+        guard let binding = eqRepository.binding(forDeviceUID: device.uid) else { return }
+        dspConfig.headphoneEQEnabled = binding.headphoneEQEnabled
+        dspConfig.headphoneProfile = binding.headphoneProfile
+        dspConfig.headphoneStrength = binding.headphoneStrength
+        dspConfig.peqEnabled = binding.peqEnabled
+        dspConfig.peqPreset = binding.peqPreset
+        syncPureDirectBypassState()
+        if showBanner {
+            showTemporaryBanner("已自动切换「\(device.name)」均衡配置")
+        }
+    }
+
+    /// Exports active EQ (composite or active layer) as a single-line TapeAmp share code onto the clipboard.
+    public func copyCurrentEQShareCode() {
+        let (name, brand, preamp, bands) = currentExportableEQSnapshot()
+        let code = EQPresetCodec.encodeShareCode(name: name, preampDB: preamp, bands: bands, brand: brand)
+        guard !code.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+        showTemporaryBanner("已复制 TapeAmp 分享码")
+    }
+
+    /// Exports active EQ as standard AutoEQ / Equalizer APO `.txt` via native save panel.
+    public func exportCurrentEQAsAutoEQFile() {
+        let (name, _, preamp, bands) = currentExportableEQSnapshot()
+        let text = EQPresetCodec.exportEqualizerAPOText(name: name, preampDB: preamp, bands: bands)
+        let panel = NSSavePanel()
+        panel.title = "导出 AutoEQ / Equalizer APO 参数文件"
+        panel.allowedContentTypes = [.plainText]
+        let safeFile = name.replacingOccurrences(of: "/", with: "-")
+        panel.nameFieldStringValue = "\(safeFile.isEmpty ? "TapeAmp_EQ" : safeFile) ParametricEQ.txt"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                showTemporaryBanner("已导出至 \(url.lastPathComponent)")
+            } catch {
+                showTemporaryBanner("导出失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func currentExportableEQSnapshot() -> (name: String, brand: String?, preamp: Double, bands: [PEQBand]) {
+        if isHeadphoneEQActive && !isStyleEQEnabled, let hp = dspConfig.headphoneProfile {
+            return (hp.displayName, hp.brand, hp.scaledPreampDB(strength: dspConfig.headphoneStrength), hp.scaledBands(strength: dspConfig.headphoneStrength))
+        }
+        if isHeadphoneEQActive && isStyleEQEnabled, let hp = dspConfig.headphoneProfile {
+            let combined = hp.scaledBands(strength: dspConfig.headphoneStrength) + dspConfig.peqPreset.bands
+            let preamp = hp.scaledPreampDB(strength: dspConfig.headphoneStrength) + dspConfig.peqPreset.preampDB
+            return ("\(hp.displayName) + \(dspConfig.peqPreset.name)", hp.brand, preamp, combined)
+        }
+        return (dspConfig.peqPreset.name, nil, dspConfig.peqPreset.preampDB, dspConfig.peqPreset.bands)
     }
 
     public func togglePureDirectBypass() {
-        setEQEnabled(dspConfig.isPureDirectBypass, showBanner: true)
+        if isEQEnabled {
+            dspConfig.peqEnabled = false
+            dspConfig.headphoneEQEnabled = false
+            syncPureDirectBypassState()
+            showTemporaryBanner("均衡器已关闭")
+        } else {
+            dspConfig.peqEnabled = true
+            syncPureDirectBypassState()
+            showTemporaryBanner("声音均衡已开启 · \(activeEQShortLabel)")
+        }
     }
 
     public func applyMemoryPreloadSetting() {

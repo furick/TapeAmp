@@ -447,10 +447,12 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 replayGainLinear: rgLinear
             )
 
-            let outputSampleFormat: AudioSampleFormat = bitExactPath ? stream.format.sampleFormat : .f32
+            let dspInitialCfg = dspPipeline.config
+            let initialNonBypassFormat: AudioSampleFormat = (dspInitialCfg.processingPrecision == .float64) ? .f64 : .f32
+            let outputSampleFormat: AudioSampleFormat = bitExactPath ? stream.format.sampleFormat : initialNonBypassFormat
 
             // Configure & start CoreAudio HAL (skip restart if already running identical format for true gapless!)
-            let activeHAL: CoreAudioHALOutput.ActiveOutputConfig
+            var activeHAL: CoreAudioHALOutput.ActiveOutputConfig
             if let existing = halOutput.activeConfig,
                existing.deviceID == device.id,
                abs(existing.sampleRate - Double(targetRate)) < 1.0,
@@ -549,9 +551,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     continue
                 }
 
-                // Keep ring buffer comfortably lean (~0.25s) so real-time EQ adjustments take effect within ~250ms!
+                // Keep ring buffer comfortably lean (~0.25s, strictly capped <= 1 MB for high-rate Float64 streams!)
                 let liveBytesPerSec = max(1, Int(activeHAL.sampleRate)) * stream.format.channels * currentHALFormat.bytesPerSample
-                let targetLeadBytes = max(49152, liveBytesPerSec / 4)
+                let targetLeadBytes = min(1_048_576, max(49152, liveBytesPerSec / 4))
                 if halOutput.ringBufferAvailableRead >= targetLeadBytes || halOutput.ringBufferAvailableWrite < max(65536, chunkFrames * 8) {
                     usleep(8_000)
                     continue
@@ -629,6 +631,15 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     albumDB: activeTrack.replayGainAlbumDB,
                     peak: activeTrack.replayGainPeak
                 )
+                let liveDSPConfig = dspPipeline.config
+                let preferredNonBypassFormat: AudioSampleFormat
+                if !activeHAL.physicalIsFloat && activeHAL.physicalBitsPerChannel == 16 {
+                    preferredNonBypassFormat = .s16
+                } else if liveDSPConfig.processingPrecision == .float64 {
+                    preferredNonBypassFormat = .f64
+                } else {
+                    preferredNonBypassFormat = .f32
+                }
                 let processed = dspPipeline.process(
                     inputData: chunkData,
                     inputFormat: chunkFormat,
@@ -637,27 +648,49 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     sourceRate: sourceRate,
                     outputRate: Int(activeHAL.sampleRate),
                     softwareVolume: liveSwVol,
-                    replayGainLinear: liveRG
+                    replayGainLinear: liveRG,
+                    preferredOutputFormat: preferredNonBypassFormat
                 )
 
-                // CRITICAL: If toggling Pure Direct <-> EQ or Channel Balance switched output format (.s16 <-> .f32),
+                // CRITICAL: If toggling Pure Direct <-> EQ or Precision switched output format (.s16 <-> .f64/.f32),
                 // atomically flush & switch CoreAudio HAL inputFormat so ZERO byte-misalignment clipping can ever occur!
                 if processed.format != currentHALFormat {
                     halOutput.switchInputFormatSafely(processed.format)
                     currentHALFormat = processed.format
                 }
 
-                // Refresh live signalPath snapshot whenever DSP config (e.g. PEQ / Pure Direct / Channel Balance) changes mid-track
-                let liveDSPConfig = dspPipeline.config
+                // Refresh live HAL sample rate & signalPath whenever DSP config changes mid-track
                 if liveDSPConfig != lastSignalPathDSPConfig {
                     lastSignalPathDSPConfig = liveDSPConfig
+                    let desiredLiveRate = dspPipeline.targetSampleRate(
+                        sourceRate: sourceRate,
+                        deviceSupportedRates: device.supportedSampleRates,
+                        autoSampleRate: profile.autoSampleRate,
+                        currentDeviceRate: deviceManager.currentNominalSampleRate(device.id),
+                        isDoP: stream.useDoP
+                    )
                     let liveBitExact = dspPipeline.isBitExactPassThrough(
                         sourceFormat: stream.format.sampleFormat,
                         sourceRate: sourceRate,
-                        outputRate: Int(activeHAL.sampleRate),
+                        outputRate: desiredLiveRate,
                         softwareVolume: liveSwVol,
                         replayGainLinear: liveRG
                     )
+                    if abs(Double(desiredLiveRate) - activeHAL.sampleRate) >= 1.0 {
+                        let targetFmt: AudioSampleFormat = liveBitExact ? stream.format.sampleFormat : preferredNonBypassFormat
+                        dspPipeline.reset()
+                        if let updatedHAL = try? halOutput.configureAndStart(
+                            device: device,
+                            profile: profile,
+                            targetSampleRate: Double(desiredLiveRate),
+                            inputFormat: targetFmt,
+                            channels: stream.format.channels,
+                            allowIntegerMode: liveBitExact
+                        ) {
+                            activeHAL = updatedHAL
+                            currentHALFormat = updatedHAL.inputFormat
+                        }
+                    }
                     signalPath = buildSignalPath(
                         track: activeTrack,
                         format: stream.format,
@@ -693,7 +726,11 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 // Compute elapsed time & emit throttled UI progress (~10Hz)
-                let elapsed = currentElapsedSeconds(stream: stream, activeRate: activeHAL.sampleRate)
+                let elapsed = currentElapsedSeconds(
+                    stream: stream,
+                    activeRate: activeHAL.sampleRate,
+                    halBytesPerSample: currentHALFormat.bytesPerSample
+                )
                 let now = CFAbsoluteTimeGetCurrent()
                 if now - lastUIEmit >= 0.1 {
                     lastUIEmit = now
@@ -967,9 +1004,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
     }
 
-    private func currentElapsedSeconds(stream: OpenedStream, activeRate: Double) -> Double {
+    private func currentElapsedSeconds(stream: OpenedStream, activeRate: Double, halBytesPerSample: Int) -> Double {
         let bufferedSeconds = Double(halOutput.ringBufferAvailableRead)
-            / Double(max(1, Int(activeRate) * stream.format.channels * stream.format.sampleFormat.bytesPerSample))
+            / Double(max(1, Int(activeRate) * stream.format.channels * max(1, halBytesPerSample)))
         let rawSeconds: Double
         if stream.preloadedPCM != nil {
             let stride = max(1, stream.format.channels * stream.format.sampleFormat.bytesPerSample)
@@ -1016,8 +1053,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             ),
             SignalPathStep(
                 id: "buffer",
-                title: isFullPreload ? "整轨内存预加载" : "有界流式缓冲 (~6MB 低内存)",
-                detail: isFullPreload ? "全轨驻留 RAM · 0 磁盘抖动" : "无锁 SPSC 环 + 真无缝预读",
+                title: isFullPreload ? "整轨内存预加载" : "流式缓冲",
+                detail: isFullPreload ? "音频已预加载至内存" : "环形缓冲 + 曲间无缝预读",
                 purity: .bitPerfect
             )
         ]
@@ -1032,26 +1069,37 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         } else if bitExactPath {
             steps.append(SignalPathStep(
                 id: "dsp",
-                title: "纯音直通 (True Bypass)",
-                detail: "0 浮点运算 · 原始比特零干预",
+                title: "直通模式 (Bypass)",
+                detail: "原始 PCM 数据直接输出",
                 purity: .bitPerfect
             ))
         } else {
             var dspParts: [String] = []
             let cfg = dspPipeline.config
-            if !cfg.isPureDirectBypass && cfg.peqEnabled { dspParts.append("10段 PEQ") }
+            dspParts.append(cfg.processingPrecision.shortTag)
+            if !cfg.isPureDirectBypass && cfg.headphoneEQEnabled, let hp = cfg.headphoneProfile, cfg.headphoneStrength > 0.001 {
+                let pct = Int((cfg.headphoneStrength * 100.0).rounded())
+                dspParts.append("耳机校准 \(hp.displayName) (\(pct)%)")
+            }
+            if !cfg.isPureDirectBypass && cfg.peqEnabled { dspParts.append("10段 EQ") }
             if !cfg.isPureDirectBypass && cfg.replayGainMode != .off { dspParts.append("ReplayGain") }
             if abs(cfg.channelBalance) >= 0.0001 {
                 let pct = Int((abs(cfg.channelBalance) * 100.0).rounded())
                 let side = cfg.channelBalance < 0 ? "L" : "R"
                 dspParts.append("声道平衡 \(side)\(pct)%")
             }
-            if !rateMatched { dspParts.append("libsoxr VHQ -> \(Int(hal.sampleRate))Hz") }
+            if !rateMatched {
+                let phase = cfg.soxrMinimumPhase ? "最小相位" : "线性相位"
+                dspParts.append("libsoxr \(cfg.resamplerQuality.shortTag) (\(phase)) -> \(Int(hal.sampleRate))Hz")
+            }
             if abs(softwareVol - 1.0) > 0.001 { dspParts.append("软件音量 \(Int(softwareVol * 100))%") }
+            if !hal.physicalIsFloat && hal.physicalBitsPerChannel == 16 && cfg.ditherMode == .autoTPDF {
+                dspParts.append("TPDF 抖动")
+            }
             steps.append(SignalPathStep(
                 id: "dsp",
                 title: "DSP / 重采样处理",
-                detail: dspParts.isEmpty ? "32-bit 浮点通道" : dspParts.joined(separator: " + "),
+                detail: dspParts.joined(separator: " · "),
                 purity: .resampled
             ))
         }

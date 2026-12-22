@@ -1917,10 +1917,10 @@ public struct WinampEqualizerModuleView: View {
                     VStack(spacing: 8) {
                         // Top Control Strip: [ON] [AUTO] + Black-Glass Spline Graph + [PRESETS]
                         HStack(spacing: 6) {
-                            WinampLEDKeycap(title: "ON", isOn: store.isEQEnabled, width: 42, height: 22) {
-                                store.setEQEnabled(!store.isEQEnabled)
+                            WinampLEDKeycap(title: "ON", isOn: store.isStyleEQEnabled, width: 42, height: 22) {
+                                store.setEQEnabled(!store.isStyleEQEnabled)
                             }
-                            .help("开关均衡器")
+                            .help("开关 10 段均衡器")
 
                             WinampLEDKeycap(title: "AUTO", isOn: dockState.autoEQHeadroom, width: 52, height: 22) {
                                 dockState.autoEQHeadroom.toggle()
@@ -1935,18 +1935,34 @@ public struct WinampEqualizerModuleView: View {
                             .frame(height: 28)
 
                             Menu {
-                                ForEach(PEQPreset.builtInPresets) { p in
-                                    Button {
-                                        store.selectEQPreset(p)
-                                    } label: {
-                                        if store.isEQEnabled && store.matchedEQPreset?.id == p.id {
-                                            Label(p.name, systemImage: "checkmark")
-                                        } else {
-                                            Text(p.name)
+                                ForEach([PEQPresetCategory.reference, .genre, .tuning], id: \.self) { cat in
+                                    Menu(cat.rawValue) {
+                                        ForEach(PEQPreset.builtInPresets(in: cat)) { p in
+                                            Button {
+                                                store.selectEQPreset(p)
+                                            } label: {
+                                                if store.isStyleEQEnabled && store.matchedEQPreset?.id == p.id {
+                                                    Label(p.name, systemImage: "checkmark")
+                                                } else {
+                                                    Text(p.name)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !store.eqRepository.customPresets.isEmpty {
+                                    Menu("我的预设") {
+                                        ForEach(store.eqRepository.customPresets) { p in
+                                            Button(p.name) {
+                                                store.selectEQPreset(p)
+                                            }
                                         }
                                     }
                                 }
                                 Divider()
+                                Button("耳机适配与高级均衡…") {
+                                    store.showAudioSettingsSheet = true
+                                }
                                 Button("重置平直 (0 dB)") {
                                     store.resetEQToFlat()
                                 }
@@ -1998,15 +2014,16 @@ public struct WinampEqualizerModuleView: View {
                             .frame(width: 34, height: 84)
                             .padding(.horizontal, 2)
 
-                            // 10 Authentic Winamp Vertical Band Sliders
+                            // 10 Authentic Winamp Vertical Band Sliders (safely capped to 10 bands)
                             HStack(spacing: 4) {
-                                ForEach(store.dspConfig.peqPreset.bands.indices, id: \.self) { idx in
+                                let sliderCount = min(10, store.dspConfig.peqPreset.bands.count)
+                                ForEach(0..<sliderCount, id: \.self) { idx in
                                     let band = store.dspConfig.peqPreset.bands[idx]
                                     let freqLabel = band.frequency >= 1000 ? "\(Int(band.frequency / 1000))K" : "\(Int(band.frequency))"
                                     WinampVerticalEQSlider(
                                         gainDB: band.gainDB,
                                         label: freqLabel,
-                                        isEQEnabled: store.isEQEnabled,
+                                        isEQEnabled: store.isStyleEQEnabled,
                                         onChange: { newGain in
                                             store.updateEQBandGain(index: idx, gainDB: newGain, autoPreamp: dockState.autoEQHeadroom)
                                         },

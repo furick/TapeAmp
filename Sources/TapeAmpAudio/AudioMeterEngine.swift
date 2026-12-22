@@ -150,6 +150,14 @@ public final class AudioMeterEngine: @unchecked Sendable {
                     left[i] = l
                     right[i] = r
                 }
+            case .f64:
+                let ptr = raw.bindMemory(to: Double.self)
+                for i in 0..<sampleCount {
+                    let l = Float(ptr[i * channels])
+                    let r = channels > 1 ? Float(ptr[i * channels + 1]) : l
+                    left[i] = l
+                    right[i] = r
+                }
             case .dop24:
                 return
             }

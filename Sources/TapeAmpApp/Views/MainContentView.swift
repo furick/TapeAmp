@@ -176,7 +176,7 @@ public struct CreatePlaylistSheet: View {
             }
             .pickerStyle(.segmented)
 
-            TextField(isSmart ? "例如：深夜爵士无损" : "例如：私藏华语母带", text: $name)
+            TextField(isSmart ? "例如：深夜爵士无损" : "例如：深夜华语精选", text: $name)
                 .textFieldStyle(.roundedBorder)
 
             if isSmart {

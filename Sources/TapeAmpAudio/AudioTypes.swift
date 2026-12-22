@@ -6,12 +6,14 @@ public enum AudioSampleFormat: String, Codable, Sendable, Equatable {
     case s16     // Interleaved signed 16-bit integer
     case s32     // Interleaved signed 32-bit integer (24-bit sources left-aligned in top 24 bits)
     case f32     // Interleaved 32-bit IEEE float
+    case f64     // Interleaved 64-bit IEEE double (end-to-end 64-bit DSP path)
     case dop24   // DSD-over-PCM 24-bit frames packed in Int32 top 24 bits with 0x05/0xFA markers
 
     public var bytesPerSample: Int {
         switch self {
         case .s16: return 2
         case .s32, .f32, .dop24: return 4
+        case .f64: return 8
         }
     }
 }
@@ -183,7 +185,7 @@ public struct DeviceAudioProfile: Codable, Sendable, Equatable {
 }
 
 public enum SignalPathPurity: String, Sendable, Equatable {
-    case bitPerfect = "比特完美直出"
+    case bitPerfect = "原样直出"
     case highQuality = "高解析直通"
     case resampled = "重采样 / DSP 处理"
 }
@@ -250,6 +252,37 @@ public enum SoxrUpsampleMode: String, Codable, Sendable, CaseIterable {
     case twoX = "2x 整数倍升频"
     case fourX = "4x 整数倍升频"
     case maxDAC = "升频至 DAC 最高采样率"
+}
+
+public enum DSPProcessingPrecision: String, Codable, Sendable, CaseIterable {
+    case float64 = "64-bit 双精度"
+    case float32 = "32-bit 浮点"
+
+    public var shortTag: String {
+        switch self {
+        case .float64: return "64-bit"
+        case .float32: return "32-bit"
+        }
+    }
+}
+
+public enum SoxrQualityTier: String, Codable, Sendable, CaseIterable {
+    case hq = "标准 (HQ)"
+    case vhq = "高精度 (VHQ)"
+    case ultra32 = "最高 (32-bit)"
+
+    public var shortTag: String {
+        switch self {
+        case .hq: return "HQ"
+        case .vhq: return "VHQ"
+        case .ultra32: return "32-bit"
+        }
+    }
+}
+
+public enum DitherMode: String, Codable, Sendable, CaseIterable {
+    case autoTPDF = "自动 (TPDF)"
+    case off = "关闭"
 }
 
 /// Describes a playable track (either local file or remote AudioByteSource) with optional CUE bounds.

@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import TapeAmpAudio
 import TapeAmpSources
 import TapeAmpLibrary
@@ -782,16 +784,50 @@ public struct AddRemoteSourceSheet: View {
 }
 
 // ============================================================================
-// 3. Intuitive「均衡器 (EQ) 与声音设置」Sheet (Mainstream EQ + Collapsed Audiophile Specs)
+// 3. Restrained 3-Tab EQ Studio & Audio Settings Sheet
+//    Tabs: 声音风格 (22 Presets + 10-Band) | 耳机适配 (Offline AutoEQ) | 导入与社区
 // ============================================================================
+
+private enum EQStudioTab: String, CaseIterable {
+    case style = "声音风格"
+    case headphone = "耳机适配"
+    case community = "导入与社区"
+}
 
 public struct AudioSettingsAndSignalPathSheet: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject private var eqRepo: EQPresetRepository
     @Environment(\.dismiss) private var dismiss
+
+    @State private var activeTab: EQStudioTab = .style
+    @State private var selectedStyleCategory: PEQPresetCategory = .reference
+    @State private var showSavePresetPopover: Bool = false
+    @State private var newPresetName: String = ""
+
+    // Headphone AutoEQ tab state
+    @State private var headphoneSearch: String = ""
+    @State private var selectedBrandFilter: String? = nil
+    @State private var showHeadphoneBandDetails: Bool = false
+
+    // Import & Community tab state
+    @State private var importRawText: String = ""
+    @State private var importPreview: ParsedEQImport? = nil
+    @State private var importCustomName: String = ""
+    @State private var importError: String? = nil
+    @State private var isImportDropTargeted: Bool = false
+    @State private var newSourceName: String = ""
+    @State private var newSourceURL: String = ""
+    @State private var refreshingSourceID: String? = nil
+
     @State private var showAdvancedAudiophile: Bool = false
 
+    public init(store: TapeAmpStore) {
+        self.store = store
+        self._eqRepo = ObservedObject(wrappedValue: store.eqRepository)
+    }
+
     private var activeDevice: AudioOutputDevice? {
-        store.outputDevices.first(where: { $0.uid == store.selectedDeviceUID })
+        store.activeOutputDevice()
     }
 
     private var isFlatBands: Bool {
@@ -806,7 +842,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
     }
 
     public var body: some View {
-        let eqOn = store.isEQEnabled
+        let anyEQOn = store.isEQEnabled
 
         VStack(spacing: 0) {
             // Top Clean Header
@@ -814,7 +850,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(eqOn ? Color.accentColor : .secondary)
+                        .foregroundColor(anyEQOn ? Color.accentColor : .secondary)
                     Text("均衡器 (EQ) 与声音设置")
                         .font(.system(size: 16, weight: .bold))
                 }
@@ -837,62 +873,51 @@ public struct AudioSettingsAndSignalPathSheet: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // 1. Intuitive 10-Band EQ Module Card (Always Visible!)
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .center, spacing: 10) {
-                            Toggle(isOn: Binding(
-                                get: { store.isEQEnabled },
-                                set: { store.setEQEnabled($0) }
-                            )) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("开启均衡器 (10 段 EQ)")
-                                        .font(.system(size: 13.5, weight: .bold))
-                                    Text(eqOn
-                                         ? "当前预设：\(store.matchedEQPreset?.name ?? "自定义均衡")"
-                                         : "已关闭")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(eqOn ? Color.accentColor : .secondary)
+                VStack(alignment: .leading, spacing: 14) {
+                    // 1. Unified 3-Tab EQ Studio Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        // Top Live Dual-Layer Curve + Active Status Bar
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Picker("", selection: $activeTab) {
+                                    ForEach(EQStudioTab.allCases, id: \.self) { tab in
+                                        Text(tab.rawValue).tag(tab)
+                                    }
                                 }
-                            }
-                            .toggleStyle(.switch)
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 264)
 
-                            Spacer()
+                                Spacer()
 
-                            Button("重置平直") {
-                                store.resetEQToFlat()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(isFlatBands)
-                        }
-
-                        // 8 Built-in Music Style Presets (Clean 4x2 Grid)
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4),
-                            spacing: 8
-                        ) {
-                            ForEach(PEQPreset.builtInPresets) { p in
-                                let active = eqOn && store.matchedEQPreset?.id == p.id
-                                Button(action: { store.selectEQPreset(p) }) {
-                                    Text(p.name)
-                                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .padding(.horizontal, 6)
-                                        .background(active ? Color.accentColor : Color.secondary.opacity(0.12))
-                                        .foregroundColor(active ? .white : .primary)
-                                        .cornerRadius(8)
+                                Button(action: { store.copyCurrentEQShareCode() }) {
+                                    Label("复制分享码", systemImage: "doc.on.doc")
+                                        .font(.system(size: 11, weight: .medium))
                                 }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!anyEQOn)
+                                .help("复制单行 TapeAmp 分享码")
 
-                        // Live 10-Band Frequency Response Curve
-                        PEQResponseCurveCanvas(preset: store.dspConfig.peqPreset, isEnabled: eqOn)
-                            .frame(height: 98)
+                                Button(action: { store.exportCurrentEQAsAutoEQFile() }) {
+                                    Label("导出 .txt", systemImage: "square.and.arrow.up")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!anyEQOn)
+                                .help("导出为通用 AutoEQ / Equalizer APO (.txt) 文件")
+                            }
+
+                            // Dual-Layer Real-Time Frequency Response Graph
+                            PEQResponseCurveCanvas(
+                                stylePreset: store.dspConfig.peqPreset,
+                                styleEnabled: store.isStyleEQEnabled,
+                                headphoneProfile: store.dspConfig.headphoneProfile,
+                                headphoneEnabled: store.isHeadphoneEQActive,
+                                headphoneStrength: store.dspConfig.headphoneStrength
+                            )
+                            .frame(height: 88)
                             .background(Color.black.opacity(0.24))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
@@ -900,40 +925,59 @@ public struct AudioSettingsAndSignalPathSheet: View {
                             )
                             .cornerRadius(8)
 
-                        // Always-Visible 10-Band Vertical Sliders (Dragging any band auto-enables EQ!)
-                        HStack(spacing: 6) {
-                            ForEach(store.dspConfig.peqPreset.bands.indices, id: \.self) { idx in
-                                let band = store.dspConfig.peqPreset.bands[idx]
-                                VStack(spacing: 3) {
-                                    Text(String(format: "%+.0f", eqOn ? band.gainDB : 0))
-                                        .font(.system(size: 9.5, weight: eqOn && abs(band.gainDB) > 0.1 ? .semibold : .regular, design: .monospaced))
-                                        .foregroundColor(eqOn && abs(band.gainDB) > 0.1 ? Color.accentColor : .secondary)
-                                    Slider(
-                                        value: Binding(
-                                            get: { store.dspConfig.peqPreset.bands[idx].gainDB },
-                                            set: { val in
-                                                store.updateEQBandGain(index: idx, gainDB: val)
-                                            }
-                                        ),
-                                        in: -12...12
-                                    )
-                                    .rotationEffect(.degrees(-90))
-                                    .frame(width: 44, height: 78)
-                                    Text(band.frequency >= 1000 ? "\(Int(band.frequency / 1000))k" : "\(Int(band.frequency))")
-                                        .font(.system(size: 9.5, design: .monospaced))
+                            // Compact Active Layer Badges
+                            HStack(spacing: 8) {
+                                if store.isHeadphoneEQActive, let hp = store.dspConfig.headphoneProfile {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                        Text("耳机校准：\(hp.displayName) (\(Int((store.dspConfig.headphoneStrength * 100).rounded()))%)")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.14))
+                                    .cornerRadius(6)
+                                }
+                                if store.isStyleEQEnabled {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                                        Text("声音风格：\(store.matchedEQPreset?.name ?? store.dspConfig.peqPreset.name)")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.cyan.opacity(0.14))
+                                    .cornerRadius(6)
+                                }
+                                if !anyEQOn {
+                                    Text("当前均衡器已关闭（原样直出）")
+                                        .font(.system(size: 10.5))
                                         .foregroundColor(.secondary)
                                 }
-                                .frame(maxWidth: .infinity)
+                                Spacer()
                             }
                         }
-                        .opacity(eqOn ? 1.0 : 0.55)
+
+                        Divider().opacity(0.45)
+
+                        // Active Tab Body
+                        switch activeTab {
+                        case .style:
+                            styleEQTabBody
+                        case .headphone:
+                            headphoneAutoEQTabBody
+                        case .community:
+                            importAndCommunityTabBody
+                        }
                     }
                     .padding(14)
                     .background(Color.secondary.opacity(0.07))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.18), lineWidth: 1))
                     .cornerRadius(12)
 
-                    // 2. Clean Single-Row Output Device & Stereo Channel Balance
+                    // 2. Clean Output Device, Auto-Switch & Stereo Channel Balance
                     GroupBox("输出设备与声道平衡") {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
@@ -947,6 +991,28 @@ public struct AudioSettingsAndSignalPathSheet: View {
                                 }
                                 Button("刷新") { store.refreshDevices() }
                                     .controlSize(.small)
+                            }
+
+                            HStack(spacing: 10) {
+                                Toggle("切换设备时自动恢复对应均衡配置", isOn: $store.autoSwitchEQByDevice)
+                                    .font(.system(size: 11.5))
+
+                                Spacer()
+
+                                if store.isCurrentDeviceEQBound {
+                                    Button("取消当前设备记忆") {
+                                        store.unbindCurrentDeviceEQ()
+                                    }
+                                    .controlSize(.small)
+                                    .buttonStyle(.bordered)
+                                } else {
+                                    Button("为当前设备记住此配置") {
+                                        store.bindCurrentEQToActiveDevice()
+                                    }
+                                    .controlSize(.small)
+                                    .buttonStyle(.bordered)
+                                    .disabled(activeDevice == nil)
+                                }
                             }
 
                             Divider().opacity(0.45)
@@ -973,7 +1039,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
                                 .onTapGesture(count: 2) {
                                     store.setChannelBalance(0.0)
                                 }
-                                .help("调整左右声道平衡（双击归中恢复 Bit-Perfect 直出）")
+                                .help("调整左右声道平衡（双击归中恢复直出）")
 
                                 Text("右")
                                     .font(.system(size: 10.5, weight: .semibold))
@@ -994,8 +1060,8 @@ public struct AudioSettingsAndSignalPathSheet: View {
                         .padding(6)
                     }
 
-                    // 3. Collapsed-by-Default Audiophile Hardware & Signal Path Details
-                    DisclosureGroup("进阶音频与硬件设置", isExpanded: $showAdvancedAudiophile) {
+                    // 3. Collapsed-by-Default Advanced Audio & Hardware Settings (Restrained, Zero Hype Copy)
+                    DisclosureGroup("高级音频设置", isExpanded: $showAdvancedAudiophile) {
                         VStack(alignment: .leading, spacing: 12) {
                             if let dev = activeDevice {
                                 let profBinding = Binding<DeviceAudioProfile>(
@@ -1019,18 +1085,57 @@ public struct AudioSettingsAndSignalPathSheet: View {
 
                             Divider()
 
-                            HStack(spacing: 16) {
-                                Picker("响度平衡 (ReplayGain)", selection: Binding(
-                                    get: { store.dspConfig.replayGainMode },
-                                    set: { store.dspConfig.replayGainMode = $0; if $0 != .off { store.dspConfig.isPureDirectBypass = false }; store.applyDSPConfig() }
-                                )) {
-                                    ForEach(ReplayGainMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 16) {
+                                    Picker("内部处理精度", selection: Binding(
+                                        get: { store.dspConfig.processingPrecision },
+                                        set: { store.dspConfig.processingPrecision = $0; store.applyDSPConfig() }
+                                    )) {
+                                        ForEach(DSPProcessingPrecision.allCases, id: \.self) { p in
+                                            Text(p.rawValue).tag(p)
+                                        }
+                                    }
+                                    Picker("量化抖动 (Dither)", selection: Binding(
+                                        get: { store.dspConfig.ditherMode },
+                                        set: { store.dspConfig.ditherMode = $0; store.applyDSPConfig() }
+                                    )) {
+                                        ForEach(DitherMode.allCases, id: \.self) { d in
+                                            Text(d.rawValue).tag(d)
+                                        }
+                                    }
                                 }
-                                Picker("重采样 (libsoxr)", selection: Binding(
-                                    get: { store.dspConfig.upsampleMode },
-                                    set: { store.dspConfig.upsampleMode = $0; if $0 != .autoOnly { store.dspConfig.isPureDirectBypass = false }; store.applyDSPConfig() }
-                                )) {
-                                    ForEach(SoxrUpsampleMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+
+                                HStack(spacing: 16) {
+                                    Picker("重采样质量", selection: Binding(
+                                        get: { store.dspConfig.resamplerQuality },
+                                        set: { store.dspConfig.resamplerQuality = $0; store.applyDSPConfig() }
+                                    )) {
+                                        ForEach(SoxrQualityTier.allCases, id: \.self) { q in
+                                            Text(q.rawValue).tag(q)
+                                        }
+                                    }
+                                    Picker("重采样相位", selection: Binding(
+                                        get: { store.dspConfig.soxrMinimumPhase },
+                                        set: { store.dspConfig.soxrMinimumPhase = $0; store.applyDSPConfig() }
+                                    )) {
+                                        Text("线性相位").tag(false)
+                                        Text("最小相位").tag(true)
+                                    }
+                                }
+
+                                HStack(spacing: 16) {
+                                    Picker("响度平衡 (ReplayGain)", selection: Binding(
+                                        get: { store.dspConfig.replayGainMode },
+                                        set: { store.dspConfig.replayGainMode = $0; store.syncPureDirectBypassState() }
+                                    )) {
+                                        ForEach(ReplayGainMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                                    }
+                                    Picker("重采样触发", selection: Binding(
+                                        get: { store.dspConfig.upsampleMode },
+                                        set: { store.dspConfig.upsampleMode = $0; store.syncPureDirectBypassState() }
+                                    )) {
+                                        ForEach(SoxrUpsampleMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                                    }
                                 }
                             }
 
@@ -1081,7 +1186,683 @@ public struct AudioSettingsAndSignalPathSheet: View {
                 .padding(18)
             }
         }
-        .frame(width: 660, height: 520)
+        .frame(width: 690, height: 610)
+    }
+
+    // MARK: - Tab 1: Style Presets (22 Built-In + Custom) & 10-Band Manual Sliders
+
+    private var styleEQTabBody: some View {
+        let styleOn = store.isStyleEQEnabled
+        let categories: [PEQPresetCategory] = [.reference, .genre, .tuning, .custom]
+        let presetsForTab: [PEQPreset] = {
+            if selectedStyleCategory == .custom {
+                return eqRepo.customPresets + eqRepo.allCommunityStylePresets
+            }
+            return PEQPreset.builtInPresets(in: selectedStyleCategory)
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { store.isStyleEQEnabled },
+                    set: { store.setEQEnabled($0) }
+                )) {
+                    Text("开启声音风格 / 手动均衡")
+                        .font(.system(size: 13, weight: .bold))
+                }
+                .toggleStyle(.switch)
+
+                Spacer()
+
+                Button("保存预设") {
+                    newPresetName = store.matchedEQPreset == nil ? "" : "\(store.matchedEQPreset!.shortName) 微调"
+                    showSavePresetPopover = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isFlatBands)
+                .popover(isPresented: $showSavePresetPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("保存当前均衡为自建预设")
+                            .font(.system(size: 12, weight: .semibold))
+                        TextField("输入预设名称", text: $newPresetName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 200)
+                        HStack {
+                            Spacer()
+                            Button("取消") { showSavePresetPopover = false }
+                                .controlSize(.small)
+                            Button("保存") {
+                                store.saveCurrentStyleAsCustomPreset(name: newPresetName)
+                                selectedStyleCategory = .custom
+                                showSavePresetPopover = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(12)
+                }
+
+                Button("重置平直") {
+                    store.resetEQToFlat()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isFlatBands)
+            }
+
+            // Category Filter Pills
+            HStack(spacing: 6) {
+                ForEach(categories, id: \.self) { cat in
+                    let isSel = selectedStyleCategory == cat
+                    let count = cat == .custom
+                        ? (eqRepo.customPresets.count + eqRepo.allCommunityStylePresets.count)
+                        : PEQPreset.builtInPresets(in: cat).count
+                    Button(action: { selectedStyleCategory = cat }) {
+                        Text("\(cat.rawValue) (\(count))")
+                            .font(.system(size: 11, weight: isSel ? .semibold : .regular))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(isSel ? Color.accentColor : Color.secondary.opacity(0.12))
+                            .foregroundColor(isSel ? .white : .primary)
+                            .cornerRadius(14)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+
+            // Categorized Beginner-Friendly Preset Cards (Name + Plain Listening Subtitle)
+            if presetsForTab.isEmpty {
+                Text("暂无自建预设。拖动下方滑块微调后点「保存预设」，或在「导入与社区」导入他人配置。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                    spacing: 8
+                ) {
+                    ForEach(presetsForTab) { p in
+                        let active = styleOn && store.matchedEQPreset?.id == p.id
+                        HStack(spacing: 4) {
+                            Button(action: { store.selectEQPreset(p) }) {
+                                VStack(alignment: .leading, spacing: 2.5) {
+                                    Text(p.name)
+                                        .font(.system(size: 11.5, weight: active ? .bold : .semibold))
+                                        .foregroundColor(active ? .white : .primary)
+                                        .lineLimit(1)
+                                    if !p.subtitle.isEmpty {
+                                        Text(p.subtitle)
+                                            .font(.system(size: 9.8))
+                                            .foregroundColor(active ? .white.opacity(0.84) : .secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if selectedStyleCategory == .custom && eqRepo.customPresets.contains(where: { $0.id == p.id }) {
+                                Button(action: { eqRepo.deleteCustomPreset(id: p.id) }) {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(active ? .white.opacity(0.85) : .secondary)
+                                        .padding(.trailing, 8)
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除此自建预设")
+                            }
+                        }
+                        .background(active ? Color.accentColor : Color.secondary.opacity(0.11))
+                        .cornerRadius(8)
+                    }
+                }
+            }
+
+            // Manual 10-Band Vertical Sliders (with safe fallback for arbitrary-band imported PEQ presets)
+            if store.dspConfig.peqPreset.bands.count == 10 {
+                HStack(spacing: 6) {
+                    ForEach(store.dspConfig.peqPreset.bands.indices, id: \.self) { idx in
+                        let band = store.dspConfig.peqPreset.bands[idx]
+                        VStack(spacing: 3) {
+                            Text(String(format: "%+.0f", styleOn ? band.gainDB : 0))
+                                .font(.system(size: 9.5, weight: styleOn && abs(band.gainDB) > 0.1 ? .semibold : .regular, design: .monospaced))
+                                .foregroundColor(styleOn && abs(band.gainDB) > 0.1 ? Color.accentColor : .secondary)
+                            Slider(
+                                value: Binding(
+                                    get: { store.dspConfig.peqPreset.bands[idx].gainDB },
+                                    set: { val in
+                                        store.updateEQBandGain(index: idx, gainDB: val)
+                                    }
+                                ),
+                                in: -12...12
+                            )
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 44, height: 74)
+                            Text(band.frequency >= 1000 ? "\(Int(band.frequency / 1000))k" : "\(Int(band.frequency))")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .opacity(styleOn ? 1.0 : 0.55)
+            } else {
+                HStack {
+                    Text("当前正在使用 \(store.dspConfig.peqPreset.bands.count) 段任意频点参数均衡（\(store.dspConfig.peqPreset.name)）")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("切回标准 10 段滑块") {
+                        store.resetEQToFlat()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color.secondary.opacity(0.08))
+                .cornerRadius(8)
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Headphone AutoEQ Calibration (6,006 Offline Models + Strength Slider)
+
+    private var headphoneAutoEQTabBody: some View {
+        let filteredHeadphones = eqRepo.searchHeadphones(query: headphoneSearch, brandFilter: selectedBrandFilter, limit: 120)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { store.dspConfig.headphoneEQEnabled },
+                    set: { store.setHeadphoneEQEnabled($0) }
+                )) {
+                    Text("启用耳机型号校准")
+                        .font(.system(size: 13, weight: .bold))
+                }
+                .toggleStyle(.switch)
+                .disabled(store.dspConfig.headphoneProfile == nil)
+
+                Spacer()
+
+                if let hp = store.dspConfig.headphoneProfile {
+                    HStack(spacing: 6) {
+                        Text(hp.displayName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                        Button(action: { store.clearHeadphoneProfile() }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("清除当前耳机校准")
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14))
+                    .cornerRadius(7)
+                }
+            }
+
+            // Compensation Strength Slider (0% - 100%)
+            if let hp = store.dspConfig.headphoneProfile {
+                HStack(spacing: 10) {
+                    Text("补偿强度")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(width: 56, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { store.dspConfig.headphoneStrength },
+                            set: { store.setHeadphoneStrength($0) }
+                        ),
+                        in: 0.0...1.0,
+                        step: 0.05
+                    )
+                    Text("\(Int((store.dspConfig.headphoneStrength * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .frame(width: 38, alignment: .trailing)
+
+                    Button(showHeadphoneBandDetails ? "收起频点" : "查看频点") {
+                        showHeadphoneBandDetails.toggle()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
+
+                if showHeadphoneBandDetails {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(hp.source) · Preamp \(String(format: "%.1f dB", hp.scaledPreampDB(strength: store.dspConfig.headphoneStrength))) · 共 \(hp.bands.count) 个滤波频点")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 3) {
+                            ForEach(hp.scaledBands(strength: store.dspConfig.headphoneStrength)) { b in
+                                Text(String(format: "%@ %5.0f Hz  %+5.1f dB  Q %.2f", shortFilterTypeCode(b.type), b.frequency, b.gainDB, b.q))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(8)
+                }
+            }
+
+            // Bilingual Search Field + Featured Brand Filter Pills
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    TextField("搜索耳机品牌或型号（支持中文，如 森海 650 / 水月雨 / AirPods）", text: $headphoneSearch)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                    if !headphoneSearch.isEmpty {
+                        Button(action: { headphoneSearch = "" }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.11))
+                .cornerRadius(8)
+
+                if eqRepo.isCatalogLoaded {
+                    Text("内置 \(eqRepo.builtInHeadphones.count) 款")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    brandPill(title: "全部", brand: nil)
+                    ForEach(EQPresetRepository.featuredBrands, id: \.self) { brand in
+                        brandPill(title: EQPresetRepository.brandDisplayLabel(brand), brand: brand)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+
+            // Virtualized Headphone Model List (Instant A/B Auditioning)
+            if eqRepo.isCatalogLoading && !eqRepo.isCatalogLoaded {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载离线耳机数据库…")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 160)
+            } else if filteredHeadphones.isEmpty {
+                Text("未找到匹配的耳机型号。可尝试输入英文型号，或在「导入与社区」粘贴该耳机的 AutoEQ 参数。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 140)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(filteredHeadphones) { hp in
+                            let isSelected = store.dspConfig.headphoneProfile?.id == hp.id
+                            HStack(spacing: 8) {
+                                Button(action: { store.selectHeadphoneProfile(hp) }) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isSelected && store.dspConfig.headphoneEQEnabled ? "checkmark.circle.fill" : "headphones")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(isSelected ? Color.accentColor : .secondary)
+                                            .frame(width: 16)
+
+                                        VStack(alignment: .leading, spacing: 1.5) {
+                                            Text(hp.displayName)
+                                                .font(.system(size: 12, weight: isSelected ? .bold : .medium))
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+                                            Text("\(hp.formFactor) · \(hp.bands.count) 段 PEQ · \(hp.source)")
+                                                .font(.system(size: 10))
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if eqRepo.importedHeadphones.contains(where: { $0.id == hp.id }) {
+                                    Button(action: { eqRepo.deleteImportedHeadphone(id: hp.id) }) {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(.secondary)
+                                            .padding(.trailing, 8)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("删除此导入耳机配置")
+                                }
+                            }
+                            .background(isSelected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.07))
+                            .cornerRadius(7)
+                        }
+                    }
+                }
+                .frame(height: 196)
+            }
+        }
+        .onAppear {
+            eqRepo.ensureCatalogLoaded()
+        }
+    }
+
+    private func brandPill(title: String, brand: String?) -> some View {
+        let active = selectedBrandFilter == brand
+        return Button(action: { selectedBrandFilter = brand }) {
+            Text(title)
+                .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(active ? Color.accentColor : Color.secondary.opacity(0.12))
+                .foregroundColor(active ? .white : .primary)
+                .cornerRadius(12)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Tab 3: Auto-Detect Import (Clipboard / File / Drag) & Subscribable Online Sources
+
+    private var importAndCommunityTabBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Auto-Detect Import Area (Zero Format Dropdown!)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("导入 EQ 参数")
+                        .font(.system(size: 12.5, weight: .bold))
+                    Spacer()
+                    Button(action: pasteAndDetectFromClipboard) {
+                        Label("从剪贴板导入", systemImage: "doc.on.clipboard")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button(action: pickAndImportEQFile) {
+                        Label("选择文件…", systemImage: "folder")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $importRawText)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(height: 76)
+                        .padding(4)
+                        .background(Color.black.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(isImportDropTargeted ? Color.accentColor : Color.secondary.opacity(0.22), lineWidth: isImportDropTargeted ? 2 : 1)
+                        )
+                        .cornerRadius(8)
+                        .onChange(of: importRawText) { _, newText in
+                            parseImportInput(newText, fallbackName: nil)
+                        }
+                        .onDrop(of: [.fileURL], isTargeted: $isImportDropTargeted) { providers in
+                            handleDroppedEQFile(providers)
+                        }
+
+                    if importRawText.isEmpty {
+                        Text("直接粘贴参数文本，或将文件拖入此处…")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary.opacity(0.7))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 10)
+                            .allowsHitTesting(false)
+                    }
+                }
+
+                Text("自动识别 AutoEQ / Equalizer APO (.txt)、Poweramp (.json) 与 TapeAmp 分享码")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+
+                if let err = importError, !importRawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                }
+
+                // Live Preview & One-Click Save Card
+                if let preview = importPreview {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("已识别：\(preview.format.rawValue)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Color.green.opacity(0.18))
+                                .foregroundColor(.green)
+                                .cornerRadius(5)
+                            Text("\(preview.bands.count) 个频点 · Preamp \(String(format: "%.1f dB", preview.preampDB))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button("清空") {
+                                importRawText = ""
+                                importPreview = nil
+                                importError = nil
+                            }
+                            .font(.system(size: 10.5))
+                            .buttonStyle(.plain)
+                            .foregroundColor(.secondary)
+                        }
+
+                        PEQResponseCurveCanvas(
+                            stylePreset: preview.asStylePreset(),
+                            styleEnabled: true,
+                            headphoneProfile: nil,
+                            headphoneEnabled: false,
+                            headphoneStrength: 0
+                        )
+                        .frame(height: 52)
+                        .background(Color.black.opacity(0.22))
+                        .cornerRadius(6)
+
+                        HStack(spacing: 8) {
+                            TextField("输入预设名称", text: $importCustomName)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5))
+
+                            Button("存为耳机校准并启用") {
+                                let hp = preview.asHeadphoneProfile(customName: importCustomName)
+                                eqRepo.saveImportedHeadphone(hp)
+                                store.selectHeadphoneProfile(hp)
+                                store.showTemporaryBanner("已导入并启用耳机校准「\(hp.displayName)」")
+                                importRawText = ""
+                                importPreview = nil
+                                activeTab = .headphone
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button("存为声音预设并启用") {
+                                let preset = preview.asStylePreset(customName: importCustomName)
+                                eqRepo.saveCustomPreset(preset)
+                                store.selectEQPreset(preset)
+                                store.showTemporaryBanner("已导入并启用预设「\(preset.name)」")
+                                importRawText = ""
+                                importPreview = nil
+                                selectedStyleCategory = .custom
+                                activeTab = .style
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.09))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green.opacity(0.32), lineWidth: 1))
+                    .cornerRadius(8)
+                }
+            }
+
+            Divider().opacity(0.45)
+
+            // 2. Subscribable Online Community Preset Sources (Supports Direct Domestic Mirrors / Gitee / Static JSON)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("在线预设源订阅")
+                    .font(.system(size: 12.5, weight: .bold))
+
+                HStack(spacing: 6) {
+                    TextField("名称（可选）", text: $newSourceName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                        .frame(width: 120)
+                    TextField("粘贴社区 JSON 或 AutoEQ 链接（支持 Gitee / 国内镜像直连）", text: $newSourceURL)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                    Button("添加并同步") {
+                        let created = eqRepo.addCommunitySource(name: newSourceName, urlString: newSourceURL)
+                        newSourceName = ""
+                        newSourceURL = ""
+                        refreshingSourceID = created.id
+                        Task {
+                            let res = await eqRepo.refreshCommunitySource(id: created.id)
+                            refreshingSourceID = nil
+                            store.showTemporaryBanner(res.message)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(newSourceURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if eqRepo.communitySources.isEmpty {
+                    Text("尚未订阅在线源。添加任意公开 JSON 或 AutoEQ 文本直链后，同步到的预设会自动出现在「声音风格 · 我的预设」与「耳机适配」中并本地缓存。")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(eqRepo.communitySources) { src in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(src.name)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    Text(src.lastError ?? "\(src.url) · 已缓存 \(src.totalItemCount) 项")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(src.lastError != nil ? .orange : .secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if refreshingSourceID == src.id {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button("刷新") {
+                                        refreshingSourceID = src.id
+                                        Task {
+                                            let res = await eqRepo.refreshCommunitySource(id: src.id)
+                                            refreshingSourceID = nil
+                                            store.showTemporaryBanner(res.message)
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Button(action: { eqRepo.removeCommunitySource(id: src.id) }) {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.08))
+                            .cornerRadius(7)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Import Helpers
+
+    private func pasteAndDetectFromClipboard() {
+        guard let str = NSPasteboard.general.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            importError = "剪贴板中没有文本内容"
+            return
+        }
+        importRawText = str
+        parseImportInput(str, fallbackName: nil)
+    }
+
+    private func pickAndImportEQFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 AutoEQ (.txt) 或 Poweramp (.json) 预设文件"
+        panel.allowedContentTypes = [.plainText, .json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            loadEQFile(url)
+        }
+    }
+
+    private func handleDroppedEQFile(_ providers: [NSItemProvider]) -> Bool {
+        guard let p = providers.first else { return false }
+        p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else {
+                url = item as? URL
+            }
+            if let url {
+                DispatchQueue.main.async { loadEQFile(url) }
+            }
+        }
+        return true
+    }
+
+    private func loadEQFile(_ url: URL) {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            importError = "无法读取文件（请确认是 UTF-8 文本或 JSON 文件）"
+            return
+        }
+        let stem = url.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: " ParametricEQ", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        importRawText = text
+        parseImportInput(text, fallbackName: stem.isEmpty ? nil : stem)
+    }
+
+    private func parseImportInput(_ text: String, fallbackName: String?) {
+        switch EQPresetCodec.detectAndParse(text, fallbackName: fallbackName) {
+        case .success(let parsed):
+            importPreview = parsed
+            importCustomName = parsed.name
+            importError = nil
+        case .failure(let err):
+            importPreview = nil
+            importError = (err == .emptyInput) ? nil : err.localizedDescription
+        }
+    }
+
+    private func shortFilterTypeCode(_ type: PEQFilterType) -> String {
+        switch type {
+        case .peak: return "PK "
+        case .lowShelf: return "LSC"
+        case .highShelf: return "HSC"
+        case .lowPass: return "LP "
+        case .highPass: return "HP "
+        }
     }
 
     private func purityColor(_ p: SignalPathPurity) -> Color {
@@ -1094,8 +1875,11 @@ public struct AudioSettingsAndSignalPathSheet: View {
 }
 
 private struct PEQResponseCurveCanvas: View {
-    let preset: PEQPreset
-    let isEnabled: Bool
+    let stylePreset: PEQPreset
+    let styleEnabled: Bool
+    let headphoneProfile: HeadphoneEQProfile?
+    let headphoneEnabled: Bool
+    let headphoneStrength: Double
 
     var body: some View {
         Canvas { ctx, size in
@@ -1112,7 +1896,8 @@ private struct PEQResponseCurveCanvas: View {
                 )
             }
 
-            if !isEnabled {
+            let hasHP = headphoneEnabled && headphoneProfile != nil && headphoneStrength > 0.001
+            if !styleEnabled && !hasHP {
                 var flat = Path()
                 flat.move(to: CGPoint(x: 0, y: size.height / 2))
                 flat.addLine(to: CGPoint(x: size.width, y: size.height / 2))
@@ -1120,17 +1905,42 @@ private struct PEQResponseCurveCanvas: View {
                 return
             }
 
-            let eq = ParametricEQ(sampleRate: 48000, channels: 2)
-            eq.configure(bands: preset.bands, preampDB: 0, sampleRate: 48000, channels: 2)
+            let steps = 120
+            let midY = size.height / 2
+
+            // Optional dashed orange layer showing Headphone AutoEQ curve alone when both layers are stacked
+            if hasHP, let hp = headphoneProfile, styleEnabled {
+                let hpEQ = ParametricEQ(sampleRate: 48000, channels: 2)
+                hpEQ.configure(bands: hp.scaledBands(strength: headphoneStrength), preampDB: 0, sampleRate: 48000, channels: 2)
+                var hpCurve = Path()
+                for i in 0...steps {
+                    let frac = Double(i) / Double(steps)
+                    let freq = 20.0 * pow(1000.0, frac)
+                    let db = max(-15.0, min(15.0, hpEQ.magnitudeDB(atFrequency: freq)))
+                    let x = CGFloat(frac) * size.width
+                    let y = midY - CGFloat(db / 15.0) * (size.height * 0.44)
+                    if i == 0 { hpCurve.move(to: CGPoint(x: x, y: y)) } else { hpCurve.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.stroke(hpCurve, with: .color(Color.orange.opacity(0.75)), style: StrokeStyle(lineWidth: 1.3, dash: [4, 3]))
+            }
+
+            // Combined final effective frequency response (Headphone Calibration + Style EQ)
+            let combinedEQ = ParametricEQ(sampleRate: 48000, channels: 2)
+            var combinedBands: [PEQBand] = []
+            if hasHP, let hp = headphoneProfile {
+                combinedBands.append(contentsOf: hp.scaledBands(strength: headphoneStrength))
+            }
+            if styleEnabled {
+                combinedBands.append(contentsOf: stylePreset.bands)
+            }
+            combinedEQ.configure(bands: combinedBands, preampDB: 0, sampleRate: 48000, channels: 2)
 
             var curve = Path()
             var fillPath = Path()
-            let steps = 120
-            let midY = size.height / 2
             for i in 0...steps {
                 let frac = Double(i) / Double(steps)
-                let freq = 20.0 * pow(1000.0, frac) // 20 Hz .. 20 kHz logarithmic
-                let db = max(-15.0, min(15.0, eq.magnitudeDB(atFrequency: freq)))
+                let freq = 20.0 * pow(1000.0, frac)
+                let db = max(-15.0, min(15.0, combinedEQ.magnitudeDB(atFrequency: freq)))
                 let x = CGFloat(frac) * size.width
                 let y = midY - CGFloat(db / 15.0) * (size.height * 0.44)
                 if i == 0 {
@@ -1145,7 +1955,7 @@ private struct PEQResponseCurveCanvas: View {
             fillPath.addLine(to: CGPoint(x: size.width, y: midY))
             fillPath.closeSubpath()
 
-            let strokeColor = Color(red: 0.25, green: 0.85, blue: 0.95)
+            let strokeColor = (hasHP && !styleEnabled) ? Color.orange : Color(red: 0.25, green: 0.85, blue: 0.95)
             ctx.fill(fillPath, with: .color(strokeColor.opacity(0.14)))
             ctx.stroke(curve, with: .color(strokeColor), lineWidth: 2.2)
         }

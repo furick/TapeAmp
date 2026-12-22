@@ -12,6 +12,7 @@ let package = Package(
     products: [
         .executable(name: "TapeAmp", targets: ["TapeAmpApp"]),
         .executable(name: "TapeAmpTestsRunner", targets: ["TapeAmpTestsRunner"]),
+        .executable(name: "TapeAmpBenchmark", targets: ["TapeAmpBenchmark"]),
         .library(name: "TapeAmpAudio", targets: ["TapeAmpAudio"]),
         .library(name: "TapeAmpSources", targets: ["TapeAmpSources"]),
         .library(name: "TapeAmpLibrary", targets: ["TapeAmpLibrary"]),
@@ -100,6 +101,18 @@ let package = Package(
                 "TapeAmpPlugins"
             ],
             path: "Sources/TapeAmpTestsRunner"
+        ),
+        .executableTarget(
+            name: "TapeAmpBenchmark",
+            dependencies: [
+                "CAudioBridge",
+                "TapeAmpAudio"
+            ],
+            path: "Sources/TapeAmpBenchmark",
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                .linkedFramework("AudioToolbox")
+            ]
         )
     ]
 )

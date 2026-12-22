@@ -834,6 +834,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                     win.minSize = skin.minPlayerWindowSize
                 }
                 currentPlayerFamily = newFamily
+            } else {
+                currentPlayerFamily = newFamily
+                openOrFocusPlayerWindow()
             }
         }
     }
@@ -855,7 +858,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         case .cassetteDeck:
             return NSSize(width: 344, height: 192)
         case .cdPlayer:
-            return NSSize(width: 284, height: 292)
+            return NSSize(width: 468, height: 84)
         case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
             return NSSize(width: 266, height: 446)
         case .winampClassic:
@@ -1081,7 +1084,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func menuToggleSkinPopover() {
-        if store.activeSkin == .winampClassic && winampDockController.isClusterVisible {
+        if NSApp.keyWindow === libraryWindow {
+            store.librarySkinPopoverToggleToken &+= 1
+        } else if store.activeSkin == .winampClassic && winampDockController.isClusterVisible {
             winampDockController.toggleSkinPopover()
         } else {
             if playerWindow == nil {

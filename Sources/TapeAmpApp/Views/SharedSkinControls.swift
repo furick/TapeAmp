@@ -46,7 +46,7 @@ private final class GlobalModalHostRegistry: ObservableObject {
         }
 
         if let existing = activeOwnerBySlot[slot] {
-            if hosts.contains(where: { $0.id == existing && $0.window != nil }) {
+            if hosts.contains(where: { $0.id == existing && $0.window?.isVisible == true }) {
                 return existing == hostID
             }
         }
@@ -69,21 +69,23 @@ private final class GlobalModalHostRegistry: ObservableObject {
     private func choosePreferredHostID() -> UUID? {
         let alive = hosts.filter { $0.window != nil }
         guard !alive.isEmpty else { return nil }
+        let visible = alive.filter { $0.window?.isVisible == true }
+        let pool = visible.isEmpty ? alive : visible
         if let keyWin = NSApp.keyWindow {
-            if let direct = alive.first(where: { $0.window === keyWin }) {
+            if let direct = pool.first(where: { $0.window === keyWin }) {
                 return direct.id
             }
-            if let parent = keyWin.parent, let viaParent = alive.first(where: { $0.window === parent }) {
+            if let parent = keyWin.parent, let viaParent = pool.first(where: { $0.window === parent }) {
                 return viaParent.id
             }
-            if let sheetParent = keyWin.sheetParent, let viaSheet = alive.first(where: { $0.window === sheetParent }) {
+            if let sheetParent = keyWin.sheetParent, let viaSheet = pool.first(where: { $0.window === sheetParent }) {
                 return viaSheet.id
             }
         }
-        if let mainWin = NSApp.mainWindow, let direct = alive.first(where: { $0.window === mainWin }) {
+        if let mainWin = NSApp.mainWindow, let direct = pool.first(where: { $0.window === mainWin }) {
             return direct.id
         }
-        return alive.first(where: { $0.window?.isVisible == true })?.id ?? alive.first?.id
+        return pool.first?.id
     }
 }
 
@@ -304,13 +306,23 @@ public struct TapeAmpGlobalModalsModifier: ViewModifier {
 }
 
 private struct BatchSheetBox: Identifiable {
-    let id = UUID()
+    let id: String
     let tracks: [TrackRecord]
+
+    init(tracks: [TrackRecord]) {
+        self.tracks = tracks
+        self.id = tracks.isEmpty ? "empty" : tracks.map(\.id).joined(separator: "|")
+    }
 }
 
 private struct PlaylistAddBox: Identifiable {
-    let id = UUID()
+    let id: String
     let trackIDs: [String]
+
+    init(trackIDs: [String]) {
+        self.trackIDs = trackIDs
+        self.id = trackIDs.isEmpty ? "empty" : trackIDs.joined(separator: "|")
+    }
 }
 
 // ============================================================================
@@ -487,16 +499,6 @@ public struct PlayerSideTabDrawer: View {
                 isQueueSearchFocused = true
             }
         }
-        .background(
-            Button("") {
-                activeTab = .queue
-                isQueueSearchFocused = true
-            }
-            .keyboardShortcut("f", modifiers: [.command])
-            .opacity(0)
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-        )
     }
 
     private func tabButton(_ title: String, tab: DrawerTab) -> some View {
