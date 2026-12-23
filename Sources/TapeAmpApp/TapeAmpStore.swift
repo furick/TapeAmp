@@ -162,6 +162,9 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var activeSkin: SkinKind = .liquidGlass {
         didSet {
             UserDefaults.standard.set(activeSkin.rawValue, forKey: "com.tapeamp.activeSkin")
+            if let mappedCD = activeSkin.cdStyle, cdPlayerStyle != mappedCD {
+                cdPlayerStyle = mappedCD
+            }
             showSkinPopover = false
             updateMeterActivation()
             onSkinChanged?(activeSkin)
@@ -390,12 +393,6 @@ public final class TapeAmpStore: ObservableObject {
             } else if !effectiveDark && !walkmanColorway.isDay {
                 walkmanColorway = lastDayWalkmanColorway
             }
-        case .cdPlayer:
-            if effectiveDark && !cdPlayerStyle.isDarkDesk {
-                cdPlayerStyle = .discman
-            } else if !effectiveDark && cdPlayerStyle.isDarkDesk {
-                cdPlayerStyle = lastDayCDStyle
-            }
         default:
             break
         }
@@ -459,17 +456,23 @@ public final class TapeAmpStore: ObservableObject {
             }
         )
 
-        let persistedRawSkin = UserDefaults.standard.string(forKey: "com.tapeamp.activeSkin")
-        if let rawSkin = persistedRawSkin {
-            self.activeSkin = SkinKind.fromPersisted(rawSkin)
-        }
         if let rawWM = UserDefaults.standard.string(forKey: "com.tapeamp.walkmanColorway"),
            let wm = WalkmanColorway(rawValue: rawWM) {
             self.walkmanColorway = wm
         }
+        var restoredCDStyle: CDPlayerStyle?
         if let rawCD = UserDefaults.standard.string(forKey: "com.tapeamp.cdPlayerStyle"),
            let cd = CDPlayerStyle(rawValue: rawCD) {
             self.cdPlayerStyle = cd
+            restoredCDStyle = cd
+        }
+        let persistedRawSkin = UserDefaults.standard.string(forKey: "com.tapeamp.activeSkin")
+        if let rawSkin = persistedRawSkin {
+            let migratedSkin = SkinKind.fromPersisted(rawSkin, legacyCDStyle: restoredCDStyle)
+            self.activeSkin = migratedSkin
+            if migratedSkin.rawValue != rawSkin {
+                UserDefaults.standard.set(migratedSkin.rawValue, forKey: "com.tapeamp.activeSkin")
+            }
         }
         if let rawLibApp = UserDefaults.standard.string(forKey: "com.tapeamp.libraryAppearance"),
            let libApp = LibraryAppearanceMode(rawValue: rawLibApp) {
@@ -677,7 +680,7 @@ public final class TapeAmpStore: ObservableObject {
     // MARK: - Memory & Energy Lifecycle Guard (20–35 MB Background Target + 0 Hz Occlusion Stop!)
 
     private var activeSkinUsesAlbumRack: Bool {
-        activeSkin == .cassetteDeck || activeSkin == .cdPlayer || activeSkin.isHandheld
+        activeSkin == .cassetteDeck || activeSkin.isCDPlayer || activeSkin.isHandheld
     }
 
     /// Graded Level 1 Release: called when ONLY the standalone Library window closes while the Player window remains open.
@@ -1111,10 +1114,8 @@ public final class TapeAmpStore: ObservableObject {
 
     private func isHardwareSwapSkin(_ skin: SkinKind) -> Bool {
         skin == .cassetteDeck
-            || skin == .cdPlayer
-            || skin == .gbcAtomicPurple
-            || skin == .gbPocketGreen
-            || skin == .gbDMG01
+            || skin.isCDPlayer
+            || skin.isHandheld
     }
 
     public func playTrack(_ track: TrackRecord, inQueue queue: [TrackRecord]? = nil, triggerTapeSwap: Bool = false) {

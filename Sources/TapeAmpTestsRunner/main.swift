@@ -728,6 +728,10 @@ func runV2Tests() async {
         try testOutputDeviceFollowSystemAndSeamlessSwitch()
     }
 
+    await runTest("Bundled 8 HD Hardware Skin Plates Integrity & Walkman Day/Night Cutout Alpha Verification") {
+        try testBundledHardwareSkinPlatesIntegrity()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -2206,6 +2210,62 @@ func testOutputDeviceFollowSystemAndSeamlessSwitch() throws {
     if afterMin < 999 {
         try assertTrue(afterMin >= 3.5, "Playback timestamp must never dip back to 00:00 during switch (minAfter=\(afterMin))")
     }
+}
+
+func testBundledHardwareSkinPlatesIntegrity() throws {
+    let skinsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("Assets/Skins", isDirectory: true)
+    guard FileManager.default.fileExists(atPath: skinsDir.path) else {
+        throw TestFailure(message: "Missing Assets/Skins directory at \(skinsDir.path)")
+    }
+
+    let expectedPlates = [
+        "skin_walkman_day_shell.png",
+        "skin_walkman_night_shell.png",
+        "skin_cd_muji_shell.png",
+        "skin_cd_discman_shell.png",
+        "skin_cd_100_shell.png",
+        "skin_gb_dmg01_shell.png",
+        "skin_gb_pocket_green_shell.png",
+        "skin_gbc_atomic_purple_shell.png"
+    ]
+
+    var walkmanSizes: [(Int, Int)] = []
+    for name in expectedPlates {
+        let url = skinsDir.appendingPathComponent(name)
+        try assertTrue(FileManager.default.fileExists(atPath: url.path), "Missing required HD plate: \(name)")
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw TestFailure(message: "Failed to decode HD skin plate PNG: \(name)")
+        }
+        try assertTrue(cg.width >= 500 && cg.height >= 500, "Plate \(name) too low-res: \(cg.width)x\(cg.height)")
+
+        if name.hasPrefix("skin_walkman_") {
+            walkmanSizes.append((cg.width, cg.height))
+            // Verify transparent outer corner AND transparent cutout cassette window center AND opaque metal bezel
+            let w = cg.width, h = cg.height
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { throw TestFailure(message: "Failed CGContext for \(name)") }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            func alphaAt(_ nx: Double, _ ny: Double) -> UInt8 {
+                let x = max(0, min(w - 1, Int(Double(w) * nx)))
+                let y = max(0, min(h - 1, Int(Double(h) * ny)))
+                return rgba[(y * w + x) * 4 + 3]
+            }
+            try assertTrue(alphaAt(0.005, 0.005) == 0, "\(name) outer top-left corner must be transparent")
+            try assertTrue(alphaAt(0.49, 0.43) == 0, "\(name) cassette window interior must be alpha-cutout transparent")
+            try assertTrue(alphaAt(0.50, 0.12) >= 245, "\(name) top metal bezel must be opaque")
+            try assertTrue(alphaAt(0.50, 0.77) >= 245, "\(name) transport button bay must be opaque")
+        }
+    }
+    try assertEqual(walkmanSizes.count, 2, "Expected both Walkman Day & Night plates")
+    try assertEqual(walkmanSizes[0].0, walkmanSizes[1].0, "Walkman Day & Night plates must be pixel-locked in width")
+    try assertEqual(walkmanSizes[0].1, walkmanSizes[1].1, "Walkman Day & Night plates must be pixel-locked in height")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

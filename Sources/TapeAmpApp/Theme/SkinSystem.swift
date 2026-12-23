@@ -2,16 +2,18 @@ import SwiftUI
 import AppKit
 import TapeAmpLibrary
 
-/// All TapeAmp native skins (2 Modern Single-Window + 7 Retro Hardware Skins).
+/// All TapeAmp native skins (2 Modern Single-Window + 9 Retro Hardware Skins = 11 Independent Top-Level Skins).
 public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case liquidGlass = "液态琉璃"
     case ambientGlow = "封面流光"
     case hifiStudio = "HiFi 双 VU 功放"
     case cassetteDeck = "Walkman 磁带机"
-    case cdPlayer = "经典 CD 唱机"
-    case gbcAtomicPurple = "GBC 浅紫彩透"
-    case gbPocketGreen = "GB Pocket 绿薄机"
+    case cdMuji = "MUJI 壁挂 CD"
+    case cdDiscman = "Discman 随身 CD"
+    case cd100 = "CD100 1982 台机"
     case gbDMG01 = "GB DMG-01 砖头灰"
+    case gbPocketGreen = "GB Pocket 绿薄机"
+    case gbcAtomicPurple = "GBC 浅紫彩透"
     case winampClassic = "Winamp 复古"
 
     public var id: String { rawValue }
@@ -21,12 +23,14 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .liquidGlass: return "通透现代毛玻璃 · 支持日/夜深浅切换"
         case .ambientGlow: return "随专辑封面主色动态渐变"
         case .hifiStudio: return "拉丝铝材前级、双模拟 VU 表与同风格曲库"
-        case .cassetteDeck: return "3D 翻盖磁带卡座 · 支持日/夜双配色"
-        case .cdPlayer: return "MUJI 拉绳 / Discman 掀盖 / CD100 台机"
+        case .cassetteDeck: return "高清镂空金属磁带机 · 支持银蓝日间 / 黑金夜间"
+        case .cdMuji: return "极简哑白壁挂拉绳 · 裸露光盘旋转"
+        case .cdDiscman: return "1984 便携金属掀盖 · 暗夜冷蓝光驱"
+        case .cd100: return "1982 经典香槟银台机 · 翡翠 VFD 屏"
         case .gbcAtomicPurple: return "全彩 15-bit TFT · 浅紫彩透高清底图"
         case .gbPocketGreen: return "黑白 FSTN · 复古草绿薄机高清底图"
         case .gbDMG01: return "菠菜绿 4 阶点阵 · 1989 砖头灰高清底图"
-        case .winampClassic: return "经典五模块桌面磁吸 + 荧光绿媒体库"
+        case .winampClassic: return "经典六模块桌面磁吸 + 荧光绿媒体库"
         }
     }
 
@@ -36,7 +40,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .ambientGlow: return "paintpalette"
         case .hifiStudio: return "dial.high"
         case .cassetteDeck: return "recordingtape"
-        case .cdPlayer: return "opticaldisc"
+        case .cdMuji, .cdDiscman, .cd100: return "opticaldisc"
         case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return "gamecontroller"
         case .winampClassic: return "waveform.badge.magnifyingglass"
         }
@@ -48,7 +52,9 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .ambientGlow: return Color(hex: "#a855f7")
         case .hifiStudio: return Color(hex: "#38bdf8")
         case .cassetteDeck: return Color(hex: "#f97316")
-        case .cdPlayer: return Color(hex: "#16a34a")
+        case .cdMuji: return Color(hex: "#d97706")
+        case .cdDiscman: return Color(hex: "#38bdf8")
+        case .cd100: return Color(hex: "#16a34a")
         case .gbcAtomicPurple: return Color(hex: "#c4b5fd")
         case .gbPocketGreen: return Color(hex: "#2ec27e")
         case .gbDMG01: return Color(hex: "#9bbc0f")
@@ -69,16 +75,29 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         self == .gbcAtomicPurple || self == .gbPocketGreen || self == .gbDMG01
     }
 
+    public var isCDPlayer: Bool {
+        self == .cdMuji || self == .cdDiscman || self == .cd100
+    }
+
+    public var cdStyle: CDPlayerStyle? {
+        switch self {
+        case .cdMuji: return .muji
+        case .cdDiscman: return .discman
+        case .cd100: return .cd100
+        default: return nil
+        }
+    }
+
     public var isModernDeck: Bool {
         self == .liquidGlass || self == .ambientGlow
     }
 
-    /// True for the 7 skeuomorphic / retro hardware skins.
+    /// True for the 9 skeuomorphic / retro hardware skins.
     public var usesIndependentPlayerWindow: Bool {
         !isModernDeck
     }
 
-    /// True for the 6 hardware skins hosted inside the unified main window with a foldable right Library wing.
+    /// True for the 8 hardware skins hosted inside the unified main window with a foldable right Library wing.
     public var isSingleWindowHardware: Bool {
         !isModernDeck && self != .winampClassic
     }
@@ -86,9 +105,9 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     /// Explicit Day/Night capability: only skins with true Light/Dark visual variants expose appearance switching.
     public var supportsAppearanceMode: Bool {
         switch self {
-        case .liquidGlass, .cassetteDeck, .cdPlayer:
+        case .liquidGlass, .cassetteDeck:
             return true
-        case .ambientGlow, .hifiStudio, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01, .winampClassic:
+        case .ambientGlow, .hifiStudio, .cdMuji, .cdDiscman, .cd100, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01, .winampClassic:
             return false
         }
     }
@@ -99,7 +118,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var isDarkPreferred: Bool {
         switch self {
-        case .cassetteDeck: return false
+        case .cassetteDeck, .cdMuji, .gbDMG01: return false
         default: return true
         }
     }
@@ -110,7 +129,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .gbDMG01: return CGSize(width: 318, height: 552)
         case .gbPocketGreen: return CGSize(width: 312, height: 538)
         case .gbcAtomicPurple: return CGSize(width: 312, height: 544)
-        case .cdPlayer: return CGSize(width: 432, height: 468)
+        case .cdMuji, .cdDiscman, .cd100: return CGSize(width: 432, height: 468)
         case .cassetteDeck: return CGSize(width: 492, height: 516)
         case .hifiStudio: return CGSize(width: 492, height: 472)
         default: return CGSize(width: 460, height: 500)
@@ -128,7 +147,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .gbDMG01, .gbPocketGreen, .gbcAtomicPurple:
             return isNarrow ? 286 : 300
-        case .cdPlayer:
+        case .cdMuji, .cdDiscman, .cd100:
             return isNarrow ? 276 : 292
         case .cassetteDeck, .hifiStudio:
             return isNarrow ? 266 : 282
@@ -148,7 +167,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return CGSize(width: isNarrow ? 920 : (isWide ? 984 : 960), height: 538)
         case .gbcAtomicPurple:
             return CGSize(width: isNarrow ? 920 : (isWide ? 984 : 960), height: 544)
-        case .cdPlayer:
+        case .cdMuji, .cdDiscman, .cd100:
             return CGSize(width: isNarrow ? 880 : (isWide ? 948 : 918), height: 520)
         case .cassetteDeck, .hifiStudio:
             return CGSize(width: isNarrow ? 848 : (isWide ? 940 : 896), height: 516)
@@ -169,7 +188,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     public var hardwareCompanionGap: CGFloat { 12 }
 
     /// Subtle engraved model/console subtitle shown on the expanded top bezel.
-    public func hardwareConsoleLabel(walkmanColorway: WalkmanColorway, cdPlayerStyle: CDPlayerStyle) -> String {
+    public func hardwareConsoleLabel(walkmanColorway: WalkmanColorway, cdPlayerStyle: CDPlayerStyle = .cd100) -> String {
         switch self {
         case .gbcAtomicPurple:
             return "GAME BOY COLOR · LINK CONSOLE"
@@ -179,12 +198,12 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return "DMG-01 · LINK CONSOLE"
         case .cassetteDeck:
             return "\(walkmanColorway.modelCode) · CONSOLE"
-        case .cdPlayer:
-            switch cdPlayerStyle {
-            case .muji: return "MUJI CPD-4 · CONSOLE"
-            case .discman: return "DISCMAN D-50 · CONSOLE"
-            case .cd100: return "CD100 · DECK CONSOLE"
-            }
+        case .cdMuji:
+            return "MUJI CPD-4 · CONSOLE"
+        case .cdDiscman:
+            return "DISCMAN D-50 · CONSOLE"
+        case .cd100:
+            return "CD100 · DECK CONSOLE"
         case .hifiStudio:
             return "REFERENCE DUAL-VU · CONSOLE"
         default:
@@ -205,7 +224,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return NSSize(width: 840, height: 575)
         case .cassetteDeck:
             return NSSize(width: 920, height: 640)
-        case .cdPlayer:
+        case .cdMuji, .cdDiscman, .cd100:
             return NSSize(width: 880, height: 630)
         case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
             return NSSize(width: 840, height: 650)
@@ -222,7 +241,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return NSSize(width: 640, height: 500)
         case .cassetteDeck:
             return NSSize(width: 520, height: 580)
-        case .cdPlayer:
+        case .cdMuji, .cdDiscman, .cd100:
             return NSSize(width: 470, height: 540)
         case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
             return NSSize(width: 400, height: 560)
@@ -231,14 +250,24 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    /// Supports backward-compatible restoration from v1/v2/v2.3 persisted raw strings.
-    public static func fromPersisted(_ raw: String) -> SkinKind {
+    /// Supports backward-compatible restoration from v1/v2/v2.3 persisted raw strings,
+    /// migrating legacy `"经典 CD 唱机"` cleanly using the persisted `cdPlayerStyle`.
+    public static func fromPersisted(_ raw: String, legacyCDStyle: CDPlayerStyle? = nil) -> SkinKind {
         if let exact = SkinKind(rawValue: raw) { return exact }
         switch raw {
         case "液态琉璃", "液态琉璃 · 浅", "液态琉璃 · 深", "极简曜石": return .liquidGlass
         case "复古发烧功放", "HiFi 双 VU": return .hifiStudio
         case "Winamp 经典": return .winampClassic
         case "磁带随身听": return .cassetteDeck
+        case "经典 CD 唱机":
+            let resolvedStyle: CDPlayerStyle = legacyCDStyle
+                ?? UserDefaults.standard.string(forKey: "com.tapeamp.cdPlayerStyle").flatMap(CDPlayerStyle.init(rawValue:))
+                ?? .cd100
+            switch resolvedStyle {
+            case .muji: return .cdMuji
+            case .discman: return .cdDiscman
+            case .cd100: return .cd100
+            }
         default: return .liquidGlass
         }
     }
@@ -654,55 +683,54 @@ public struct SkinPalette {
                 invertedHighlightBg: mat.screenActiveBg,
                 invertedHighlightText: mat.screenActiveText
             )
-        case .cdPlayer:
-            let mat = HardwareMaterialProfile.resolve(skin: .cdPlayer, cdPlayerStyle: cdPlayerStyle)
-            switch cdPlayerStyle {
-            case .muji:
-                return SkinPalette(
-                    windowBackground: mat.screenBg,
-                    sidebarBackground: mat.screenSidebarBg,
-                    cardSurface: Color.black.opacity(0.045),
-                    dockBackground: mat.shellSecondary,
-                    accent: Color(hex: "#d97706"),
-                    secondaryAccent: Color(hex: "#64748b"),
-                    primaryText: mat.screenPrimaryText,
-                    secondaryText: mat.screenSecondaryText,
-                    border: Color.black.opacity(0.085),
-                    useVibrancy: false,
-                    isLight: true,
-                    material: mat
-                )
-            case .cd100:
-                return SkinPalette(
-                    windowBackground: mat.screenBg,
-                    sidebarBackground: mat.screenSidebarBg,
-                    cardSurface: Color(hex: "#4ADE80").opacity(0.08),
-                    dockBackground: mat.shellSecondary,
-                    accent: Color(hex: "#4ADE80"),
-                    secondaryAccent: Color(hex: "#16A34A"),
-                    primaryText: mat.screenPrimaryText,
-                    secondaryText: mat.screenSecondaryText,
-                    border: Color(hex: "#4ADE80").opacity(0.18),
-                    useVibrancy: false,
-                    isLight: false,
-                    material: mat
-                )
-            case .discman:
-                return SkinPalette(
-                    windowBackground: mat.screenBg,
-                    sidebarBackground: mat.screenSidebarBg,
-                    cardSurface: Color.white.opacity(0.065),
-                    dockBackground: mat.shellSecondary,
-                    accent: Color(hex: "#38bdf8"),
-                    secondaryAccent: Color(hex: "#94a3b8"),
-                    primaryText: mat.screenPrimaryText,
-                    secondaryText: mat.screenSecondaryText,
-                    border: Color.white.opacity(0.10),
-                    useVibrancy: false,
-                    isLight: false,
-                    material: mat
-                )
-            }
+        case .cdMuji:
+            let mat = HardwareMaterialProfile.resolve(skin: .cdMuji)
+            return SkinPalette(
+                windowBackground: mat.screenBg,
+                sidebarBackground: mat.screenSidebarBg,
+                cardSurface: Color.black.opacity(0.045),
+                dockBackground: mat.shellSecondary,
+                accent: Color(hex: "#d97706"),
+                secondaryAccent: Color(hex: "#64748b"),
+                primaryText: mat.screenPrimaryText,
+                secondaryText: mat.screenSecondaryText,
+                border: Color.black.opacity(0.085),
+                useVibrancy: false,
+                isLight: true,
+                material: mat
+            )
+        case .cd100:
+            let mat = HardwareMaterialProfile.resolve(skin: .cd100)
+            return SkinPalette(
+                windowBackground: mat.screenBg,
+                sidebarBackground: mat.screenSidebarBg,
+                cardSurface: Color(hex: "#4ADE80").opacity(0.08),
+                dockBackground: mat.shellSecondary,
+                accent: Color(hex: "#4ADE80"),
+                secondaryAccent: Color(hex: "#16A34A"),
+                primaryText: mat.screenPrimaryText,
+                secondaryText: mat.screenSecondaryText,
+                border: Color(hex: "#4ADE80").opacity(0.18),
+                useVibrancy: false,
+                isLight: false,
+                material: mat
+            )
+        case .cdDiscman:
+            let mat = HardwareMaterialProfile.resolve(skin: .cdDiscman)
+            return SkinPalette(
+                windowBackground: mat.screenBg,
+                sidebarBackground: mat.screenSidebarBg,
+                cardSurface: Color.white.opacity(0.065),
+                dockBackground: mat.shellSecondary,
+                accent: Color(hex: "#38bdf8"),
+                secondaryAccent: Color(hex: "#94a3b8"),
+                primaryText: mat.screenPrimaryText,
+                secondaryText: mat.screenSecondaryText,
+                border: Color.white.opacity(0.10),
+                useVibrancy: false,
+                isLight: false,
+                material: mat
+            )
         }
     }
 }

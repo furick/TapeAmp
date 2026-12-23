@@ -33,6 +33,32 @@ public struct GBDMG01Layout: Equatable, Codable, Sendable {
 
     public init() {}
 
+    public static func calibrationRectItems(for binding: Binding<GBDMG01Layout>) -> [CalibrationRectItem] {
+        [
+            CalibrationRectItem(id: "screenRect", label: "SCREEN", kind: .screen, getRect: { binding.wrappedValue.screenRect }, setRect: { binding.wrappedValue.screenRect = $0 }),
+            CalibrationRectItem(id: "cartridgeRect", label: "CART", kind: .cartridge, getRect: { binding.wrappedValue.cartridgeRect }, setRect: { binding.wrappedValue.cartridgeRect = $0 }),
+            CalibrationRectItem(id: "dpadUp", label: "VOL+", kind: .button, getRect: { binding.wrappedValue.dpadUp }, setRect: { binding.wrappedValue.dpadUp = $0 }),
+            CalibrationRectItem(id: "dpadDown", label: "VOL-", kind: .button, getRect: { binding.wrappedValue.dpadDown }, setRect: { binding.wrappedValue.dpadDown = $0 }),
+            CalibrationRectItem(id: "dpadLeft", label: "PREV", kind: .button, getRect: { binding.wrappedValue.dpadLeft }, setRect: { binding.wrappedValue.dpadLeft = $0 }),
+            CalibrationRectItem(id: "dpadRight", label: "NEXT", kind: .button, getRect: { binding.wrappedValue.dpadRight }, setRect: { binding.wrappedValue.dpadRight = $0 }),
+            CalibrationRectItem(id: "buttonB", label: "BTN_B", kind: .button, getRect: { binding.wrappedValue.buttonB }, setRect: { binding.wrappedValue.buttonB = $0 }),
+            CalibrationRectItem(id: "buttonA", label: "BTN_A", kind: .button, getRect: { binding.wrappedValue.buttonA }, setRect: { binding.wrappedValue.buttonA = $0 }),
+            CalibrationRectItem(id: "selectButton", label: "SELECT", kind: .button, getRect: { binding.wrappedValue.selectButton }, setRect: { binding.wrappedValue.selectButton = $0 }),
+            CalibrationRectItem(id: "startButton", label: "START", kind: .button, getRect: { binding.wrappedValue.startButton }, setRect: { binding.wrappedValue.startButton = $0 })
+        ]
+    }
+
+    public static func calibrationPointItems(for binding: Binding<GBDMG01Layout>) -> [CalibrationPointItem] {
+        [
+            CalibrationPointItem(
+                id: "powerLEDCenter",
+                label: "LED",
+                getPoint: { binding.wrappedValue.powerLEDCenter },
+                setPoint: { binding.wrappedValue.powerLEDCenter = $0 }
+            )
+        ]
+    }
+
     /// Exports ready-to-paste Swift layout code for permanent check-in after visual calibration.
     public func exportSwiftCode() -> String {
         func fmtRect(_ name: String, _ r: CGRect) -> String {
@@ -100,89 +126,101 @@ public struct GBDMG01View: View {
     public static let plateAssetName = "skin_gb_dmg01_shell"
 
     @State private var layout = GBDMG01Layout()
-    @State private var plateImage: NSImage?
-    @State private var plateSourceLabel: String = "占位底图"
     @State private var screenMode: GBDMGScreenMode = .nowPlaying
-    @State private var isVolumeOSDVisible: Bool = false
-    @State private var volumeOSDTask: Task<Void, Never>?
-    @State private var isBootSplashVisible: Bool = false
-    @State private var cartridgeOffsetRatio: CGFloat = 0.0
-    @State private var cartridgeOpacity: Double = 1.0
-    @State private var lastAlbumKey: String = ""
-    @State private var lastSwapTimestamp: CFAbsoluteTime = 0
-    @State private var swapTask: Task<Void, Never>?
-
-    @State private var isCalibrationMode: Bool = false
-    @State private var selectedCalibrationID: String? = "screenRect"
-    @State private var cursorNormalized: CGPoint?
-
     @State private var loadedAlbumTracks: [TrackRecord] = []
 
+    @StateObject private var calibration: PlateCalibrationController
+    @StateObject private var swapCoordinator: MediaSwapCoordinator
+
+    @MainActor
     public init(store: TapeAmpStore) {
         self.store = store
+        self._calibration = StateObject(
+            wrappedValue: PlateCalibrationController(
+                plateAssetName: Self.plateAssetName,
+                defaultSelectedID: "screenRect"
+            )
+        )
+        self._swapCoordinator = StateObject(wrappedValue: MediaSwapCoordinator())
+    }
+
+    @MainActor
+    private var cartridgeOffsetRatio: CGFloat {
+        swapCoordinator.isEjecting ? -0.82 : 0.0
+    }
+
+    @MainActor
+    private var cartridgeOpacity: Double {
+        swapCoordinator.isEjecting ? 0.0 : 1.0
+    }
+
+    @MainActor
+    private var isBootSplashVisible: Bool {
+        swapCoordinator.isInserting || swapCoordinator.isSeated
     }
 
     public var body: some View {
-        ZStack(alignment: .bottom) {
-            // Pure Borderless 3-Layer Sandwich Hardware Plate (318 × 552 bare chassis)
-            GBDMG01SandwichPlate(
-                store: store,
-                plateImage: plateImage,
-                layout: $layout,
-                screenMode: $screenMode,
-                isVolumeOSDVisible: isVolumeOSDVisible,
-                isBootSplashVisible: isBootSplashVisible,
-                cartridgeOffsetRatio: cartridgeOffsetRatio,
-                cartridgeOpacity: cartridgeOpacity,
-                albumTracksFallback: loadedAlbumTracks,
-                isCalibrationMode: isCalibrationMode,
-                selectedCalibrationID: $selectedCalibrationID,
-                cursorNormalized: $cursorNormalized,
-                onAdjustVolume: { delta in adjustVolume(delta) },
-                onPreviousTrack: { playPreviousInCurrentAlbum() },
-                onNextTrack: { playNextInCurrentAlbum() },
-                onToggleEQ: { store.showAudioSettingsSheet = true },
-                onCyclePlaybackMode: { store.cycleCombinedPlaybackMode() }
-            )
-            .padding(.top, 26)
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contextMenu {
-                hardwareContextMenu
-            }
-
-            if isCalibrationMode {
-                calibrationInspectorBar
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
+        // Pure Borderless 3-Layer Sandwich Hardware Plate (318 × 552 bare chassis)
+        GBDMG01SandwichPlate(
+            store: store,
+            plateImage: calibration.plateImage,
+            layout: $layout,
+            screenMode: $screenMode,
+            isVolumeOSDVisible: swapCoordinator.volumeOSDVisible,
+            volumeOSDValue: swapCoordinator.volumeOSDValue,
+            isBootSplashVisible: isBootSplashVisible,
+            cartridgeOffsetRatio: cartridgeOffsetRatio,
+            cartridgeOpacity: cartridgeOpacity,
+            albumTracksFallback: loadedAlbumTracks,
+            calibration: calibration,
+            isCalibrationMode: calibration.isActive,
+            onAdjustVolume: { delta in adjustVolume(delta) },
+            onPreviousTrack: { store.commandBus.previousTrack() },
+            onNextTrack: { store.commandBus.nextTrack() },
+            onToggleEQ: { store.commandBus.openEQ() },
+            onCyclePlaybackMode: { store.commandBus.cycleCombinedPlaybackMode() }
+        )
+        .padding(.top, 26)
+        .padding(.horizontal, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .deckContextMenu(store: store) {
+            PlateCalibrationMenuItems(controller: calibration, store: store)
+        }
         .background(Color.clear)
-        .background(hiddenKeyboardBridge)
+        .background(dpadKeyboardShortcuts)
+        .plateCalibrationSupport(
+            controller: calibration,
+            store: store,
+            accentColor: GBDMGPalette.magentaAccent,
+            rectItems: GBDMG01Layout.calibrationRectItems(for: $layout),
+            pointItems: GBDMG01Layout.calibrationPointItems(for: $layout),
+            exportLabel: "GBDMG01Layout",
+            onReset: { layout = GBDMG01Layout() },
+            exportSwiftCode: { layout.exportSwiftCode() }
+        )
         .onAppear {
-            reloadPlate(force: false)
-            lastAlbumKey = store.currentTrack?.album ?? ""
+            swapCoordinator.seedAlbum(store.currentTrack?.album)
         }
         .onDisappear {
-            volumeOSDTask?.cancel()
-            volumeOSDTask = nil
-            swapTask?.cancel()
-            swapTask = nil
+            swapCoordinator.cancelAll()
         }
         .onChange(of: store.currentTrack?.album) { _, newAlbum in
-            let nextKey = newAlbum ?? ""
-            guard !nextKey.isEmpty, !lastAlbumKey.isEmpty, nextKey != lastAlbumKey else {
-                lastAlbumKey = nextKey
-                return
-            }
-            lastAlbumKey = nextKey
-            triggerCartridgeSwapAnimation()
+            swapCoordinator.observeTrackAlbumChange(
+                newAlbum,
+                ejectDuration: 0.23,
+                insertDuration: 0.34,
+                seatedHoldDuration: 0.44
+            )
         }
         .onChange(of: store.hardwareSwapTrigger) { _, _ in
             if store.activeSkin == .gbDMG01 {
-                triggerCartridgeSwapAnimation()
+                swapCoordinator.triggerSwap(
+                    to: store.currentTrack?.album ?? "",
+                    from: swapCoordinator.lastObservedAlbumKey,
+                    ejectDuration: 0.23,
+                    insertDuration: 0.34,
+                    seatedHoldDuration: 0.44
+                )
             }
         }
         .task(id: store.currentTrack?.album) {
@@ -200,208 +238,19 @@ public struct GBDMG01View: View {
         }
     }
 
-    // MARK: - Hardware Context Menu
+    // MARK: - D-Pad Keyboard Shortcuts (Active when Library Collapsed & Not Calibrating)
 
-    @ViewBuilder
-    private var hardwareContextMenu: some View {
-        Button((!store.isHardwarePeripheralHidden && store.isHardwareLibraryExpanded) ? "收起曲库 (⌘L)" : "打开曲库 (⌘L)") {
-            withAnimation(.easeInOut(duration: 0.22)) {
-                if store.isHardwarePeripheralHidden {
-                    store.isHardwarePeripheralHidden = false
-                    store.isHardwareLibraryExpanded = true
-                } else {
-                    store.isHardwareLibraryExpanded.toggle()
-                }
-            }
-        }
-
-        Button(store.isHardwarePeripheralHidden ? "展开右侧外设" : "收起右侧外设") {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                store.isHardwarePeripheralHidden.toggle()
-            }
-        }
-
-        Divider()
-
-        Menu("Game Boy 机型") {
-            Button {
-                switchSkin(.gbDMG01)
-            } label: {
-                if store.activeSkin == .gbDMG01 {
-                    Label("DMG-01 砖头灰", systemImage: "checkmark")
-                } else {
-                    Text("DMG-01 砖头灰")
-                }
-            }
-
-            Button {
-                switchSkin(.gbPocketGreen)
-            } label: {
-                if store.activeSkin == .gbPocketGreen {
-                    Label("Pocket 绿薄机", systemImage: "checkmark")
-                } else {
-                    Text("Pocket 绿薄机")
-                }
-            }
-
-            Button {
-                switchSkin(.gbcAtomicPurple)
-            } label: {
-                if store.activeSkin == .gbcAtomicPurple {
-                    Label("Color 浅紫彩透", systemImage: "checkmark")
-                } else {
-                    Text("Color 浅紫彩透")
-                }
-            }
-        }
-
-        Button("切换皮肤外观 (⌘⇧T)") {
-            if store.isHardwarePeripheralHidden {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    store.isHardwarePeripheralHidden = false
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    store.librarySkinPopoverToggleToken &+= 1
-                }
-            } else {
-                store.librarySkinPopoverToggleToken &+= 1
-            }
-        }
-
-        Button("迷你掌机模式 (⌘⇧M)") {
-            DispatchQueue.main.async {
-                store.onToggleMiniPlayer?()
-            }
-        }
-
-        Divider()
-
-        Button(isCalibrationMode ? "退出坐标校准模式 (⌥⌘D)" : "坐标校准模式 (⌥⌘D)") {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                isCalibrationMode.toggle()
-            }
-        }
-
-        Button("导入自定义 PNG 底图…") {
-            if let url = SkinPlateAssetLoader.shared.importPlateInteractive(targetBaseName: Self.plateAssetName) {
-                reloadPlate(force: true)
-                store.showTemporaryBanner("已加载自定义底图：\(url.lastPathComponent)")
-            }
-        }
-
-        Divider()
-
-        Button("关闭窗口") {
-            DispatchQueue.main.async {
-                store.onCloseMainWindow?()
-            }
-        }
-    }
-
-    // MARK: - Compact Interactive Calibration Inspector Overlay (⌥⌘D)
-
-    private var calibrationInspectorBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Label("坐标校准", systemImage: "viewfinder.circle.fill")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(Color(hex: "#86efac"))
-                    .lineLimit(1)
-
-                if let pt = cursorNormalized {
-                    Text(String(format: "(%.3f, %.3f)", pt.x, pt.y))
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Color(hex: "#38bdf8"))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.black.opacity(0.45))
-                        .cornerRadius(4)
-                }
-
-                Spacer(minLength: 2)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isCalibrationMode = false
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.72))
-                }
-                .buttonStyle(.plain)
-                .help("退出坐标校准模式 (⌥⌘D)")
-            }
-
-            HStack(spacing: 5) {
-                Button("导入 PNG…") {
-                    if let url = SkinPlateAssetLoader.shared.importPlateInteractive(targetBaseName: Self.plateAssetName) {
-                        reloadPlate(force: true)
-                        store.showTemporaryBanner("已加载自定义底图：\(url.lastPathComponent)")
-                    }
-                }
-                .font(.system(size: 10, weight: .semibold))
-                .buttonStyle(.borderedProminent)
-                .tint(GBDMGPalette.magentaAccent)
-                .controlSize(.mini)
-
-                Button("重载") {
-                    reloadPlate(force: true)
-                    store.showTemporaryBanner("已重新检测底图资源：\(plateSourceLabel)")
-                }
-                .font(.system(size: 10))
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-
-                Button("重置") {
-                    layout = GBDMG01Layout()
-                }
-                .font(.system(size: 10))
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-
-                Spacer(minLength: 2)
-
-                Button("复制坐标") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(layout.exportSwiftCode(), forType: .string)
-                    store.showTemporaryBanner("已复制归一化坐标代码，可直接粘贴回 GBDMG01Layout")
-                }
-                .font(.system(size: 10, weight: .semibold))
-                .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#16a34a"))
-                .controlSize(.mini)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.black.opacity(0.78))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color(hex: "#22c55e").opacity(0.48), lineWidth: 1)
-        )
-        .cornerRadius(10)
-    }
-
-    // MARK: - Hidden Keyboard Shortcuts (⌥⌘D Calibration + Arrow Hardware Keys)
-
-    private var hiddenKeyboardBridge: some View {
+    @MainActor
+    private var dpadKeyboardShortcuts: some View {
         Group {
-            Button("") {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isCalibrationMode.toggle()
-                }
-            }
-            .keyboardShortcut("d", modifiers: [.option, .command])
-
-            if !store.isHardwareLibraryExpanded || store.isHardwarePeripheralHidden {
+            if !store.commandBus.isLibraryVisible && !calibration.isActive {
                 Button("") { adjustVolume(0.08) }
                     .keyboardShortcut(.upArrow, modifiers: [])
                 Button("") { adjustVolume(-0.08) }
                     .keyboardShortcut(.downArrow, modifiers: [])
-                Button("") { playPreviousInCurrentAlbum() }
+                Button("") { store.commandBus.previousTrack() }
                     .keyboardShortcut(.leftArrow, modifiers: [])
-                Button("") { playNextInCurrentAlbum() }
+                Button("") { store.commandBus.nextTrack() }
                     .keyboardShortcut(.rightArrow, modifiers: [])
             }
         }
@@ -410,106 +259,11 @@ public struct GBDMG01View: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: - Helpers
-
-    private func switchSkin(_ skin: SkinKind) {
-        guard store.activeSkin != skin else { return }
-        DispatchQueue.main.async {
-            store.activeSkin = skin
-        }
-    }
-
-    private func reloadPlate(force: Bool) {
-        if let loaded = SkinPlateAssetLoader.shared.loadPlate(named: Self.plateAssetName, forceReload: force) {
-            plateImage = loaded.image
-            if loaded.sourceURL.path.contains("Application Support") {
-                plateSourceLabel = "热替换 PNG"
-            } else {
-                plateSourceLabel = "高清 PNG 底图"
-            }
-        } else {
-            plateImage = nil
-            plateSourceLabel = "占位底图 · ⌥⌘D 导入"
-        }
-    }
-
+    @MainActor
     private func adjustVolume(_ delta: Float) {
-        store.stepVolume(delta)
-        isVolumeOSDVisible = true
-        volumeOSDTask?.cancel()
-        volumeOSDTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            isVolumeOSDVisible = false
-        }
-    }
-
-    /// Steps to previous track within the current album without ejecting or swapping the cartridge.
-    private func playPreviousInCurrentAlbum() {
-        if let cur = store.currentTrack,
-           loadedAlbumTracks.count > 1,
-           let idx = loadedAlbumTracks.firstIndex(where: { $0.id == cur.id }) {
-            let queueMatchesAlbum = !store.playQueue.isEmpty && store.playQueue.allSatisfy { $0.album == cur.album }
-            if queueMatchesAlbum {
-                store.playPreviousTrack()
-            } else if store.clock.currentTime > 4.0 {
-                store.seek(to: 0)
-            } else {
-                let prevIdx = (idx - 1 + loadedAlbumTracks.count) % loadedAlbumTracks.count
-                store.playTrack(loadedAlbumTracks[prevIdx], inQueue: loadedAlbumTracks, triggerTapeSwap: false)
-            }
-        } else {
-            store.playPreviousTrack()
-        }
-    }
-
-    /// Steps to next track within the current album without ejecting or swapping the cartridge.
-    private func playNextInCurrentAlbum() {
-        if let cur = store.currentTrack,
-           loadedAlbumTracks.count > 1,
-           let idx = loadedAlbumTracks.firstIndex(where: { $0.id == cur.id }) {
-            let queueMatchesAlbum = !store.playQueue.isEmpty && store.playQueue.allSatisfy { $0.album == cur.album }
-            if queueMatchesAlbum {
-                store.playNextTrack()
-            } else {
-                let nextIdx = (idx + 1) % loadedAlbumTracks.count
-                store.playTrack(loadedAlbumTracks[nextIdx], inQueue: loadedAlbumTracks, triggerTapeSwap: false)
-            }
-        } else {
-            store.playNextTrack()
-        }
-    }
-
-    /// Vertical top cartridge swap + authentic 1989 TAPEAMP® drop-down boot splash (ONLY on album switch!).
-    private func triggerCartridgeSwapAnimation() {
-        let now = CFAbsoluteTimeGetCurrent()
-        // Coalesce simultaneous album-change & hardwareSwapTrigger signals from playAlbum()
-        guard now - lastSwapTimestamp > 0.16 else { return }
-        lastSwapTimestamp = now
-
-        swapTask?.cancel()
-        swapTask = Task { @MainActor in
-            withAnimation(.easeIn(duration: 0.20)) {
-                cartridgeOffsetRatio = -0.82
-                cartridgeOpacity = 0.0
-            }
-            try? await Task.sleep(nanoseconds: 230_000_000)
-            guard !Task.isCancelled else { return }
-
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.74)) {
-                cartridgeOffsetRatio = 0.0
-                cartridgeOpacity = 1.0
-            }
-            withAnimation(.easeOut(duration: 0.28)) {
-                isBootSplashVisible = true
-            }
-            try? await Task.sleep(nanoseconds: 780_000_000)
-            guard !Task.isCancelled else { return }
-
-            withAnimation(.easeOut(duration: 0.20)) {
-                isBootSplashVisible = false
-            }
-        }
+        let bus = store.commandBus
+        bus.adjustVolume(delta: delta)
+        swapCoordinator.showVolumeOSD(bus.volume)
     }
 }
 
@@ -523,19 +277,59 @@ public struct GBDMG01SandwichPlate: View {
     @Binding public var layout: GBDMG01Layout
     @Binding public var screenMode: GBDMGScreenMode
     public let isVolumeOSDVisible: Bool
+    public let volumeOSDValue: Float?
     public let isBootSplashVisible: Bool
     public let cartridgeOffsetRatio: CGFloat
     public let cartridgeOpacity: Double
-    public var albumTracksFallback: [TrackRecord] = []
+    public var albumTracksFallback: [TrackRecord]
+    public var calibration: PlateCalibrationController?
     public let isCalibrationMode: Bool
-    @Binding public var selectedCalibrationID: String?
-    @Binding public var cursorNormalized: CGPoint?
-    public var isMiniMode: Bool = false
+    public var isMiniMode: Bool
     public let onAdjustVolume: (Float) -> Void
     public let onPreviousTrack: () -> Void
     public let onNextTrack: () -> Void
     public let onToggleEQ: () -> Void
     public let onCyclePlaybackMode: () -> Void
+
+    public init(
+        store: TapeAmpStore,
+        plateImage: NSImage?,
+        layout: Binding<GBDMG01Layout>,
+        screenMode: Binding<GBDMGScreenMode>,
+        isVolumeOSDVisible: Bool,
+        volumeOSDValue: Float? = nil,
+        isBootSplashVisible: Bool,
+        cartridgeOffsetRatio: CGFloat,
+        cartridgeOpacity: Double,
+        albumTracksFallback: [TrackRecord] = [],
+        calibration: PlateCalibrationController? = nil,
+        isCalibrationMode: Bool = false,
+        isMiniMode: Bool = false,
+        onAdjustVolume: @escaping (Float) -> Void,
+        onPreviousTrack: @escaping () -> Void,
+        onNextTrack: @escaping () -> Void,
+        onToggleEQ: @escaping () -> Void,
+        onCyclePlaybackMode: @escaping () -> Void
+    ) {
+        self.store = store
+        self.plateImage = plateImage
+        self._layout = layout
+        self._screenMode = screenMode
+        self.isVolumeOSDVisible = isVolumeOSDVisible
+        self.volumeOSDValue = volumeOSDValue
+        self.isBootSplashVisible = isBootSplashVisible
+        self.cartridgeOffsetRatio = cartridgeOffsetRatio
+        self.cartridgeOpacity = cartridgeOpacity
+        self.albumTracksFallback = albumTracksFallback
+        self.calibration = calibration
+        self.isCalibrationMode = isCalibrationMode
+        self.isMiniMode = isMiniMode
+        self.onAdjustVolume = onAdjustVolume
+        self.onPreviousTrack = onPreviousTrack
+        self.onNextTrack = onNextTrack
+        self.onToggleEQ = onToggleEQ
+        self.onCyclePlaybackMode = onCyclePlaybackMode
+    }
 
     private var effectiveAspectRatio: CGFloat {
         if let img = plateImage, img.size.height > 1 {
@@ -563,16 +357,9 @@ public struct GBDMG01SandwichPlate: View {
                         GBDMGTopCartridgeView(
                             artwork: store.currentArtworkImage,
                             albumTitle: store.currentTrack?.album ?? "TAPEAMP DMG-01",
-                            isInteractive: !isCalibrationMode
+                            isInteractive: !isCalibrationMode && !isMiniMode
                         ) {
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                if store.isHardwarePeripheralHidden {
-                                    store.isHardwarePeripheralHidden = false
-                                    store.isHardwareLibraryExpanded = true
-                                } else {
-                                    store.isHardwareLibraryExpanded.toggle()
-                                }
-                            }
+                            store.commandBus.toggleLibrary()
                         }
                         .frame(width: cartFrame.width, height: cartFrame.height)
                         .position(
@@ -580,6 +367,18 @@ public struct GBDMG01SandwichPlate: View {
                             y: cartFrame.midY + cartFrame.height * cartridgeOffsetRatio
                         )
                         .opacity(cartridgeOpacity)
+                        .animation(
+                            cartridgeOffsetRatio < 0
+                                ? .easeIn(duration: 0.20)
+                                : .spring(response: 0.34, dampingFraction: 0.74),
+                            value: cartridgeOffsetRatio
+                        )
+                        .animation(
+                            cartridgeOpacity < 0.5
+                                ? .easeIn(duration: 0.20)
+                                : .spring(response: 0.34, dampingFraction: 0.74),
+                            value: cartridgeOpacity
+                        )
                         .zIndex(-1)
 
                         // ====================================================
@@ -630,6 +429,7 @@ public struct GBDMG01SandwichPlate: View {
                             clock: store.clock,
                             screenMode: screenMode,
                             isVolumeOSDVisible: isVolumeOSDVisible,
+                            volumeOSDValue: volumeOSDValue,
                             isBootSplashVisible: isBootSplashVisible,
                             albumTracksFallback: albumTracksFallback,
                             isCompact: isMiniMode
@@ -703,16 +503,16 @@ public struct GBDMG01SandwichPlate: View {
                                 NormalizedHotspotButton(
                                     normalizedRect: layout.buttonA,
                                     plateSize: plateSize,
-                                    tooltip: store.playbackState == .playing ? "A · 暂停" : "A · 播放",
+                                    tooltip: store.commandBus.isPlaying ? "A · 暂停" : "A · 播放",
                                     shape: .circle
                                 ) {
-                                    store.togglePlayPause()
+                                    store.commandBus.playPause()
                                 }
 
                                 NormalizedHotspotButton(
                                     normalizedRect: layout.selectButton,
                                     plateSize: plateSize,
-                                    tooltip: "切换播放模式（\(store.combinedPlaybackModeLabel)）",
+                                    tooltip: "SELECT · 切换播放模式（\(store.combinedPlaybackModeLabel)）",
                                     shape: .capsule
                                 ) { onCyclePlaybackMode() }
 
@@ -729,20 +529,12 @@ public struct GBDMG01SandwichPlate: View {
                         // ====================================================
                         // LAYER 4 (Debug Only · ⌥⌘D): Interactive Calibration Wireframes
                         // ====================================================
-                        if isCalibrationMode {
-                            SkinCalibrationDebugOverlay(
+                        if isCalibrationMode, let calibration {
+                            SkinCalibrationOverlay(
                                 plateSize: plateSize,
-                                rectItems: calibrationRectItems,
-                                pointItems: [
-                                    CalibrationPointItem(
-                                        id: "powerLEDCenter",
-                                        label: "LED",
-                                        getPoint: { layout.powerLEDCenter },
-                                        setPoint: { layout.powerLEDCenter = $0 }
-                                    )
-                                ],
-                                selectedID: $selectedCalibrationID,
-                                cursorNormalized: $cursorNormalized
+                                controller: calibration,
+                                rectItems: GBDMG01Layout.calibrationRectItems(for: $layout),
+                                pointItems: GBDMG01Layout.calibrationPointItems(for: $layout)
                             )
                             .zIndex(50)
                         }
@@ -750,21 +542,6 @@ public struct GBDMG01SandwichPlate: View {
                     .frame(width: plateSize.width, height: plateSize.height)
                 }
             }
-    }
-
-    private var calibrationRectItems: [CalibrationRectItem] {
-        [
-            CalibrationRectItem(id: "screenRect", label: "SCREEN", kind: .screen, getRect: { layout.screenRect }, setRect: { layout.screenRect = $0 }),
-            CalibrationRectItem(id: "cartridgeRect", label: "CART", kind: .cartridge, getRect: { layout.cartridgeRect }, setRect: { layout.cartridgeRect = $0 }),
-            CalibrationRectItem(id: "dpadUp", label: "VOL+", kind: .button, getRect: { layout.dpadUp }, setRect: { layout.dpadUp = $0 }),
-            CalibrationRectItem(id: "dpadDown", label: "VOL-", kind: .button, getRect: { layout.dpadDown }, setRect: { layout.dpadDown = $0 }),
-            CalibrationRectItem(id: "dpadLeft", label: "PREV", kind: .button, getRect: { layout.dpadLeft }, setRect: { layout.dpadLeft = $0 }),
-            CalibrationRectItem(id: "dpadRight", label: "NEXT", kind: .button, getRect: { layout.dpadRight }, setRect: { layout.dpadRight = $0 }),
-            CalibrationRectItem(id: "buttonB", label: "BTN_B", kind: .button, getRect: { layout.buttonB }, setRect: { layout.buttonB = $0 }),
-            CalibrationRectItem(id: "buttonA", label: "BTN_A", kind: .button, getRect: { layout.buttonA }, setRect: { layout.buttonA = $0 }),
-            CalibrationRectItem(id: "selectButton", label: "SELECT", kind: .button, getRect: { layout.selectButton }, setRect: { layout.selectButton = $0 }),
-            CalibrationRectItem(id: "startButton", label: "START", kind: .button, getRect: { layout.startButton }, setRect: { layout.startButton = $0 })
-        ]
     }
 }
 
@@ -777,6 +554,7 @@ private struct GBDMGLiveLCDDisplay: View {
     @ObservedObject var clock: PlaybackClockStore
     let screenMode: GBDMGScreenMode
     let isVolumeOSDVisible: Bool
+    let volumeOSDValue: Float?
     let isBootSplashVisible: Bool
     let albumTracksFallback: [TrackRecord]
     let isCompact: Bool
@@ -837,10 +615,11 @@ private struct GBDMGLiveLCDDisplay: View {
                     }
                 }
 
-                // 1.5s Crisp Pixel Volume OSD Banner (visible in all screen modes!)
+                // 1.6s Crisp Pixel Volume OSD Banner (visible in all screen modes!)
                 if isVolumeOSDVisible && !isBootSplashVisible {
-                    let pct = Int((store.volume * 100).rounded())
-                    let filled = max(0, min(10, Int((store.volume * 10).rounded())))
+                    let vol = volumeOSDValue ?? store.volume
+                    let pct = max(0, min(100, Int((vol * 100).rounded())))
+                    let filled = max(0, min(10, Int((vol * 10).rounded())))
                     VStack {
                         Spacer()
                         HStack(spacing: 5 * s) {
@@ -887,6 +666,8 @@ private struct GBDMGLiveLCDDisplay: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .animation(.easeOut(duration: isBootSplashVisible ? 0.28 : 0.20), value: isBootSplashVisible)
+            .animation(.easeOut(duration: 0.16), value: isVolumeOSDVisible)
         }
         .task(id: artworkTaskKey) {
             let key = artworkTaskKey
@@ -1021,7 +802,7 @@ private struct GBDMGLiveLCDDisplay: View {
                             .onEnded { val in
                                 guard clock.duration > 0 else { return }
                                 let ratio = max(0, min(1, val.location.x / max(1, barGeo.size.width)))
-                                store.seek(to: Double(ratio) * clock.duration)
+                                store.commandBus.seek(to: Double(ratio) * clock.duration)
                             }
                     )
                 }
@@ -1060,7 +841,7 @@ private struct GBDMGLiveLCDDisplay: View {
                     ForEach(Array(items.prefix(24).enumerated()), id: \.element.id) { idx, track in
                         let isCur = track.id == store.currentTrack?.id
                         Button(action: {
-                            store.playTrack(track, inQueue: items, triggerTapeSwap: false)
+                            store.commandBus.playTrack(track, inQueue: items, triggerSwap: false)
                         }) {
                             HStack(spacing: 4 * s) {
                                 Text(isCur ? "▶" : String(format: "%02d", idx + 1))
@@ -1546,15 +1327,15 @@ public struct GBDMGMiniHandheldView: View {
     @State private var layout = GBDMG01Layout()
     @State private var plateImage: NSImage?
     @State private var screenMode: GBDMGScreenMode = .nowPlaying
-    @State private var isVolumeOSDVisible: Bool = false
-    @State private var volumeOSDTask: Task<Void, Never>?
     @State private var loadedAlbumTracks: [TrackRecord] = []
     @State private var isHovered: Bool = false
-    @State private var selectedCalID: String?
-    @State private var cursorNorm: CGPoint?
 
+    @StateObject private var swapCoordinator: MediaSwapCoordinator
+
+    @MainActor
     public init(store: TapeAmpStore) {
         self.store = store
+        self._swapCoordinator = StateObject(wrappedValue: MediaSwapCoordinator())
     }
 
     public var body: some View {
@@ -1566,66 +1347,30 @@ public struct GBDMGMiniHandheldView: View {
                 plateImage: plateImage,
                 layout: $layout,
                 screenMode: $screenMode,
-                isVolumeOSDVisible: isVolumeOSDVisible,
+                isVolumeOSDVisible: swapCoordinator.volumeOSDVisible,
+                volumeOSDValue: swapCoordinator.volumeOSDValue,
                 isBootSplashVisible: false,
                 cartridgeOffsetRatio: 0,
                 cartridgeOpacity: 1,
                 albumTracksFallback: loadedAlbumTracks,
                 isCalibrationMode: false,
-                selectedCalibrationID: $selectedCalID,
-                cursorNormalized: $cursorNorm,
                 isMiniMode: true,
                 onAdjustVolume: { delta in
-                    store.stepVolume(delta)
-                    isVolumeOSDVisible = true
-                    volumeOSDTask?.cancel()
-                    volumeOSDTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        guard !Task.isCancelled else { return }
-                        isVolumeOSDVisible = false
-                    }
+                    let bus = store.commandBus
+                    bus.adjustVolume(delta: delta)
+                    swapCoordinator.showVolumeOSD(bus.volume)
                 },
-                onPreviousTrack: {
-                    if let cur = store.currentTrack,
-                       loadedAlbumTracks.count > 1,
-                       let idx = loadedAlbumTracks.firstIndex(where: { $0.id == cur.id }) {
-                        let queueMatchesAlbum = !store.playQueue.isEmpty && store.playQueue.allSatisfy { $0.album == cur.album }
-                        if queueMatchesAlbum {
-                            store.playPreviousTrack()
-                        } else if store.clock.currentTime > 4.0 {
-                            store.seek(to: 0)
-                        } else {
-                            let prevIdx = (idx - 1 + loadedAlbumTracks.count) % loadedAlbumTracks.count
-                            store.playTrack(loadedAlbumTracks[prevIdx], inQueue: loadedAlbumTracks, triggerTapeSwap: false)
-                        }
-                    } else {
-                        store.playPreviousTrack()
-                    }
-                },
-                onNextTrack: {
-                    if let cur = store.currentTrack,
-                       loadedAlbumTracks.count > 1,
-                       let idx = loadedAlbumTracks.firstIndex(where: { $0.id == cur.id }) {
-                        let queueMatchesAlbum = !store.playQueue.isEmpty && store.playQueue.allSatisfy { $0.album == cur.album }
-                        if queueMatchesAlbum {
-                            store.playNextTrack()
-                        } else {
-                            let nextIdx = (idx + 1) % loadedAlbumTracks.count
-                            store.playTrack(loadedAlbumTracks[nextIdx], inQueue: loadedAlbumTracks, triggerTapeSwap: false)
-                        }
-                    } else {
-                        store.playNextTrack()
-                    }
-                },
-                onToggleEQ: { store.showAudioSettingsSheet = true },
-                onCyclePlaybackMode: { store.cycleCombinedPlaybackMode() }
+                onPreviousTrack: { store.commandBus.previousTrack() },
+                onNextTrack: { store.commandBus.nextTrack() },
+                onToggleEQ: { store.commandBus.openEQ() },
+                onCyclePlaybackMode: { store.commandBus.cycleCombinedPlaybackMode() }
             )
             .padding(.top, 24)
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
 
             if isHovered {
-                Button(action: { store.onToggleMiniPlayer?() }) {
+                Button(action: { store.commandBus.toggleMiniPlayer() }) {
                     Image(systemName: "pip.exit")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.white)
@@ -1643,8 +1388,7 @@ public struct GBDMGMiniHandheldView: View {
             plateImage = SkinPlateAssetLoader.shared.loadPlate(named: GBDMG01View.plateAssetName)?.image
         }
         .onDisappear {
-            volumeOSDTask?.cancel()
-            volumeOSDTask = nil
+            swapCoordinator.cancelAll()
         }
         .task(id: store.currentTrack?.album) {
             guard let cur = store.currentTrack else {

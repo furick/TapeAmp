@@ -38,19 +38,7 @@ public struct PlayerDeckRootView: View {
     }
 
     private var preferredWindowScheme: ColorScheme? {
-        if store.customTheme != nil { return .dark }
-        switch store.activeSkin {
-        case .liquidGlass:
-            return store.libraryAppearance.colorScheme
-        case .cassetteDeck:
-            return store.walkmanColorway.isDay ? .light : .dark
-        case .cdPlayer:
-            return store.cdPlayerStyle.isDarkDesk ? .dark : .light
-        case .gbDMG01:
-            return .light
-        default:
-            return .dark
-        }
+        SkinRegistry.shared.descriptor(for: store.activeSkin).preferredColorScheme(store: store)
     }
 
     public var body: some View {
@@ -108,22 +96,7 @@ public struct PlayerDeckRootView: View {
 
     @ViewBuilder
     private var hardwareSkinRootView: some View {
-        switch store.activeSkin {
-        case .cassetteDeck:
-            WalkmanFullWindowView(store: store)
-        case .cdPlayer:
-            CDPlayerSkinView(store: store)
-        case .gbcAtomicPurple:
-            GBCAtomicPurpleView(store: store)
-        case .gbPocketGreen:
-            GBPocketGreenView(store: store)
-        case .gbDMG01:
-            GBDMG01View(store: store)
-        case .hifiStudio:
-            HiFiStudioDeckView(store: store)
-        default:
-            EmptyView()
-        }
+        SkinRegistry.shared.descriptor(for: store.activeSkin).makeDeckView(store)
     }
 
     private var playerKeyboardShortcuts: some View {

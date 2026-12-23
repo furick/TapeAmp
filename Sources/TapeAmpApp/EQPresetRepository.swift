@@ -106,7 +106,7 @@ public final class EQPresetRepository: ObservableObject {
     public let eqDirectory: URL
 
     /// Chinese brand alias map so users can search e.g. "森海", "大法", "水月雨", "拜雅", "漫步者", "铁三角", "苹果".
-    public static let brandAliases: [String: [String]] = [
+    nonisolated public static let brandAliases: [String: [String]] = [
         "Apple": ["苹果", "airpods", "earpods"],
         "Sony": ["索尼", "大法"],
         "Sennheiser": ["森海塞尔", "森海"],

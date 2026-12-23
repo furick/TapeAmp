@@ -738,16 +738,15 @@ public final class NonWindowDraggableSliderNSView: NSView {
 }
 
 /// Draggable top-edge hairline progress scrubber (isolated clock observer — 0 Hz impact on siblings!).
+/// Delegates anti-window-drag gesture, hover, drag-debounce, and seek-on-release to `ProgressControlSlot`.
 public struct DockScrubberBar: View {
-    @ObservedObject var clock: PlaybackClockStore
+    let clock: PlaybackClockStore
     public let accent: Color
     public let border: Color
     public var height: CGFloat = 8
     public var restingThickness: CGFloat = 2.5
     public var hoveredThickness: CGFloat = 5.0
     public let onSeek: (Double) -> Void
-
-    @State private var isHovered = false
 
     public init(
         clock: PlaybackClockStore,
@@ -768,28 +767,25 @@ public struct DockScrubberBar: View {
     }
 
     public var body: some View {
-        GeometryReader { geo in
-            let frac = clock.duration > 0 ? max(0, min(1, clock.currentTime / clock.duration)) : 0
-            let barH = isHovered ? hoveredThickness : restingThickness
-            ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(border.opacity(1.2))
-                    .frame(height: barH)
-                Rectangle()
-                    .fill(accent)
-                    .frame(width: geo.size.width * frac, height: barH)
+        ProgressControlSlot(
+            clock: clock,
+            inset: 0,
+            toolTip: nil,
+            seekDuringDrag: false,
+            onSeek: onSeek
+        ) { state in
+            GeometryReader { geo in
+                let barH = (state.isHovered || state.isDragging) ? hoveredThickness : restingThickness
+                ZStack(alignment: .leading) {
+                    Rectangle()
+                        .fill(border.opacity(1.2))
+                        .frame(height: barH)
+                    Rectangle()
+                        .fill(accent)
+                        .frame(width: geo.size.width * state.progress, height: barH)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .overlay(
-                NonWindowDraggableHorizontalSliderOverlay(
-                    inset: 0,
-                    onHoverChanged: { isHovered = $0 },
-                    onChange: { ratio in
-                        guard clock.duration > 0 else { return }
-                        onSeek(ratio * clock.duration)
-                    }
-                )
-            )
         }
         .frame(height: height)
     }
@@ -815,6 +811,7 @@ public struct DockTimeReadout: View {
 }
 
 /// Exact 1:1 visual-proportion volume slider matching macOS Control Center (full-travel knob, zero end deadzones).
+/// Delegates drag, scroll-wheel, anti-window-drag, and mute mechanics to `VolumeControlSlot` / `VolumeTrackInteractionOverlay`.
 public struct DockVolumeControlView: View {
     @Binding public var volume: Float
     public let accent: Color
@@ -822,7 +819,9 @@ public struct DockVolumeControlView: View {
     public var sliderWidth: CGFloat = 84
     public var onToggleMute: (() -> Void)? = nil
 
+    private let store: TapeAmpStore?
     @State private var isHovered = false
+    @State private var isDragging = false
     @State private var preMuteVolume: Float = 0.25
 
     public init(
@@ -837,30 +836,108 @@ public struct DockVolumeControlView: View {
         self.secondaryText = secondaryText
         self.sliderWidth = sliderWidth
         self.onToggleMute = onToggleMute
+        self.store = nil
     }
 
-    private var speakerIcon: String {
-        if volume <= 0.001 { return "speaker.slash.fill" }
-        if volume < 0.34 { return "speaker.wave.1.fill" }
-        if volume < 0.68 { return "speaker.wave.2.fill" }
-        return "speaker.wave.3.fill"
+    public init(
+        store: TapeAmpStore,
+        accent: Color,
+        secondaryText: Color,
+        sliderWidth: CGFloat = 84
+    ) {
+        self._volume = .constant(0)
+        self.accent = accent
+        self.secondaryText = secondaryText
+        self.sliderWidth = sliderWidth
+        self.onToggleMute = nil
+        self.store = store
+    }
+
+    @MainActor
+    public init(
+        commandBus: DeckCommandBus,
+        accent: Color,
+        secondaryText: Color,
+        sliderWidth: CGFloat = 84
+    ) {
+        self.init(
+            store: commandBus.store,
+            accent: accent,
+            secondaryText: secondaryText,
+            sliderWidth: sliderWidth
+        )
     }
 
     public var body: some View {
-        let clamped = max(0, min(1, Double(volume)))
-        let pct = Int((clamped * 100).rounded())
-        HStack(spacing: 6) {
-            Button(action: {
-                if let onToggleMute {
-                    onToggleMute()
-                } else if volume > 0.005 {
-                    preMuteVolume = volume
-                    volume = 0
-                } else {
-                    volume = max(0.15, preMuteVolume)
+        if let store {
+            VolumeControlSlot(
+                store: store,
+                enableScrollWheel: true,
+                interactiveTrack: false
+            ) { state in
+                volumeControlRow(state: state) { knobD in
+                    VolumeTrackInteractionOverlay(
+                        store: store,
+                        inset: knobD * 0.5,
+                        enableScrollWheel: true,
+                        onHoverChanged: { isHovered = $0 },
+                        onDraggingChanged: { isDragging = $0 }
+                    )
                 }
-            }) {
-                Image(systemName: speakerIcon)
+            }
+        } else {
+            let state = VolumeControlState(
+                volume: volume,
+                isMuted: volume <= 0.001,
+                isDragging: isDragging,
+                isHovered: isHovered,
+                toggleMute: {
+                    if let onToggleMute {
+                        onToggleMute()
+                    } else if volume > 0.005 {
+                        preMuteVolume = volume
+                        volume = 0
+                    } else {
+                        volume = max(0.15, preMuteVolume)
+                    }
+                }
+            )
+            volumeControlRow(state: state) { knobD in
+                HeadlessHorizontalTrackOverlay(
+                    inset: knobD * 0.5,
+                    toolTip: "系统音量 \(state.percentage)%",
+                    enableScrollWheel: true,
+                    onHoverChanged: { isHovered = $0 },
+                    onDragChanged: { ratio in
+                        isDragging = true
+                        volume = Float(ratio)
+                    },
+                    onDragEnded: { ratio in
+                        isDragging = false
+                        volume = Float(ratio)
+                    },
+                    onScrollDelta: { delta in
+                        volume = max(0, min(1, volume + Float(delta)))
+                    }
+                )
+            }
+            .onChange(of: volume) { _, newVal in
+                if newVal > 0.01 {
+                    preMuteVolume = newVal
+                }
+            }
+        }
+    }
+
+    private func volumeControlRow<Overlay: View>(
+        state: VolumeControlState,
+        @ViewBuilder trackOverlay: @escaping (CGFloat) -> Overlay
+    ) -> some View {
+        let clamped = max(0, min(1, Double(state.volume)))
+        let pct = state.percentage
+        return HStack(spacing: 6) {
+            Button(action: state.toggleMute) {
+                Image(systemName: state.speakerSymbolName)
                     .font(.system(size: 11))
                     .foregroundColor(secondaryText)
                     .frame(width: 14, alignment: .center)
@@ -870,7 +947,7 @@ public struct DockVolumeControlView: View {
 
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
-                let knobD: CGFloat = isHovered ? 11 : 9
+                let knobD: CGFloat = (isHovered || isDragging) ? 11 : 9
                 let travel = max(1, w - knobD)
                 let knobX = clamped * travel
                 let fillW: CGFloat = clamped <= 0.001 ? 0 : (clamped >= 0.999 ? w : knobX + knobD * 0.5)
@@ -888,24 +965,10 @@ public struct DockVolumeControlView: View {
                         .offset(x: knobX)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(
-                    NonWindowDraggableHorizontalSliderOverlay(
-                        inset: knobD * 0.5,
-                        toolTip: "系统音量 \(pct)%",
-                        onHoverChanged: { isHovered = $0 },
-                        onChange: { ratio in
-                            volume = Float(ratio)
-                        }
-                    )
-                )
+                .overlay(trackOverlay(knobD))
             }
             .frame(width: sliderWidth, height: 18)
             .help("系统音量 \(pct)%")
-        }
-        .onChange(of: volume) { _, newVal in
-            if newVal > 0.01 {
-                preMuteVolume = newVal
-            }
         }
     }
 }
@@ -949,7 +1012,7 @@ public struct DesktopLyricsBadgeButton: View {
     }
 }
 
-/// Shared In-Window Skin Switcher Popover (⌘⇧T) supporting all 9 skins + Day/Night Appearance Control + Dock Icon Picker.
+/// Shared In-Window Skin Switcher Popover (⌘⇧T) supporting all 11 independent skins + Day/Night Appearance Control + Dock Icon Picker.
 public struct SkinSwitcherPopoverView: View {
     @ObservedObject var store: TapeAmpStore
     public let palette: SkinPalette
@@ -1008,43 +1071,33 @@ public struct SkinSwitcherPopoverView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
 
-            // Quick Model / Colorway Switcher inside Skin Popover for Multi-Variant Hardware Skins
+            // Quick Day/Night HD Finish Switcher inside Skin Popover for Walkman
             if store.activeSkin == .cassetteDeck {
-                HStack(spacing: 4) {
-                    ForEach(WalkmanColorway.allCases) { cw in
-                        let active = store.walkmanColorway == cw
-                        Button(cw.badgeLabel) {
-                            store.walkmanColorway = cw
-                        }
-                        .font(.system(size: 10, weight: active ? .bold : .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity)
-                        .background(active ? Color(hex: "#2563eb") : Color.primary.opacity(0.06))
-                        .foregroundColor(active ? .white : .primary)
-                        .cornerRadius(6)
-                        .buttonStyle(.plain)
+                HStack(spacing: 6) {
+                    let isDay = store.walkmanColorway.isDay
+                    Button("银蓝日间") {
+                        store.walkmanColorway = .dayBlueSilver
                     }
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 2)
-            } else if store.activeSkin == .cdPlayer {
-                HStack(spacing: 4) {
-                    ForEach(CDPlayerStyle.allCases) { st in
-                        let active = store.cdPlayerStyle == st
-                        Button(st.shortLabel) {
-                            store.cdPlayerStyle = st
-                        }
-                        .font(.system(size: 9.5, weight: active ? .bold : .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity)
-                        .background(active ? palette.accent : Color.primary.opacity(0.06))
-                        .foregroundColor(active ? .white : .primary)
-                        .cornerRadius(6)
-                        .buttonStyle(.plain)
-                        .lineLimit(1)
+                    .font(.system(size: 10.5, weight: isDay ? .bold : .medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .frame(maxWidth: .infinity)
+                    .background(isDay ? Color(hex: "#2563eb") : Color.primary.opacity(0.06))
+                    .foregroundColor(isDay ? .white : .primary)
+                    .cornerRadius(6)
+                    .buttonStyle(.plain)
+
+                    Button("黑金夜间") {
+                        store.walkmanColorway = .nightBlackGold
                     }
+                    .font(.system(size: 10.5, weight: !isDay ? .bold : .medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .frame(maxWidth: .infinity)
+                    .background(!isDay ? Color(hex: "#d97706") : Color.primary.opacity(0.06))
+                    .foregroundColor(!isDay ? .white : .primary)
+                    .cornerRadius(6)
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 2)
@@ -1053,6 +1106,7 @@ public struct SkinSwitcherPopoverView: View {
             Divider().opacity(0.3)
 
             ScrollView(showsIndicators: true) {
+                let allDescriptors = SkinRegistry.shared.allSkins
                 VStack(alignment: .leading, spacing: 2) {
                     Text("现代一体皮肤")
                         .font(.system(size: 10, weight: .bold))
@@ -1061,8 +1115,8 @@ public struct SkinSwitcherPopoverView: View {
                         .padding(.top, 2)
                         .padding(.bottom, 2)
 
-                    ForEach(SkinKind.allCases.filter(\.isModernDeck)) { skin in
-                        skinRow(skin)
+                    ForEach(allDescriptors.filter { $0.category == .modernSingleWindow }) { desc in
+                        skinRow(desc)
                     }
 
                     Text("复古硬件皮肤 · 内嵌同风格曲库")
@@ -1072,8 +1126,8 @@ public struct SkinSwitcherPopoverView: View {
                         .padding(.top, 8)
                         .padding(.bottom, 2)
 
-                    ForEach(SkinKind.allCases.filter(\.usesIndependentPlayerWindow)) { skin in
-                        skinRow(skin)
+                    ForEach(allDescriptors.filter { $0.category != .modernSingleWindow }) { desc in
+                        skinRow(desc)
                     }
                 }
             }
@@ -1159,25 +1213,25 @@ public struct SkinSwitcherPopoverView: View {
         .frame(width: 282)
     }
 
-    private func skinRow(_ skin: SkinKind) -> some View {
-        let active = store.activeSkin == skin
+    private func skinRow(_ desc: SkinDescriptor) -> some View {
+        let active = store.activeSkin == desc.id
         return Button(action: {
             store.showSkinPopover = false
             onDismiss?()
             store.customTheme = nil
-            store.activeSkin = skin
+            store.activeSkin = desc.id
         }) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(skin.swatchColor)
+                    .fill(desc.swatchColor)
                     .frame(width: 9, height: 9)
-                    .shadow(color: skin.swatchColor.opacity(0.6), radius: 3)
+                    .shadow(color: desc.swatchColor.opacity(0.6), radius: 3)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
-                        Text(skin.rawValue)
+                        Text(desc.title)
                             .font(.system(size: 12.5, weight: active ? .semibold : .regular))
                             .foregroundColor(active ? palette.accent : .primary)
-                        if skin.supportsAppearanceMode {
+                        if desc.supportsAppearanceMode {
                             Text("日/夜")
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundColor(.secondary)
@@ -1187,7 +1241,7 @@ public struct SkinSwitcherPopoverView: View {
                                 .cornerRadius(4)
                         }
                     }
-                    Text(skin.subtitle)
+                    Text(desc.subtitle)
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(1)

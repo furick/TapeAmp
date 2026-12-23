@@ -16,22 +16,11 @@ public struct WinampMediaLibraryView: View {
     @ObservedObject var dockState: WinampDockState
     unowned let dock: WinampDesktopDockController
 
-    @State private var selectedAlbum: AlbumSummary?
-    @State private var selectedArtist: ArtistSummary?
-    @State private var loadedAlbumTracks: [TrackRecord] = []
-    @State private var loadedArtistTracks: [TrackRecord] = []
-
-    @State private var selectedSubfolderPath: String?
-    @State private var loadedFolderTracks: [TrackRecord] = []
+    @StateObject private var session = LibrarySessionController()
 
     @State private var isLocalMediaExpanded: Bool = true
     @State private var isSourcesExpanded: Bool = true
     @State private var isPlaylistsExpanded: Bool = true
-
-    @State private var showRenamePlaylistAlert: Bool = false
-    @State private var renamePlaylistTargetID: String?
-    @State private var renamePlaylistDraft: String = ""
-    @State private var showClearHistoryConfirm: Bool = false
     @State private var isResizing: Bool = false
 
     @FocusState private var isSearchFocused: Bool
@@ -51,80 +40,24 @@ public struct WinampMediaLibraryView: View {
         )
     }
 
-    private var activeLocalFolderPath: String {
-        if case .localFolder(let root) = store.destination {
-            return selectedSubfolderPath ?? root
-        }
-        return ""
-    }
-
-    private var filteredLocalFolderTracks: [TrackRecord] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return loadedFolderTracks }
-        return loadedFolderTracks.filter {
-            $0.title.lowercased().contains(q)
-                || $0.artist.lowercased().contains(q)
-                || $0.album.lowercased().contains(q)
-        }
-    }
-
-    private var filteredPlayHistoryTracks: [TrackRecord] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.playHistory.map(\.track) }
-        return store.playHistory.map(\.track).filter {
-            $0.title.lowercased().contains(q)
-                || $0.artist.lowercased().contains(q)
-                || $0.album.lowercased().contains(q)
-        }
-    }
-
-    private var filteredAlbums: [AlbumSummary] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.albums }
-        return store.albums.filter {
-            $0.album.lowercased().contains(q)
-                || $0.albumArtist.lowercased().contains(q)
-                || $0.genre.lowercased().contains(q)
-        }
-    }
-
-    private var filteredArtists: [ArtistSummary] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.artists }
-        return store.artists.filter { $0.name.lowercased().contains(q) }
-    }
-
-    /// Unified track list for bottom LCD status, `[PLAY]`, `[ENQUEUE]`, `[+ PLAYLIST]`, `[SCRAPE TAGS]`, and Return-to-play.
-    private var currentVisibleTracks: [TrackRecord] {
-        switch store.destination {
-        case .allTracks:
-            return store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? store.allFilteredTracks
-                : store.tracks
-        case .albums:
-            return selectedAlbum != nil ? loadedAlbumTracks : []
-        case .artists:
-            return selectedArtist != nil ? loadedArtistTracks : []
-        case .favorites:
-            return store.tracks
-        case .playHistory:
-            return filteredPlayHistoryTracks
-        case .localFolder:
-            return filteredLocalFolderTracks
-        case .remoteSource:
-            return store.tracks
-        case .playlist, .smartPlaylist:
-            return store.tracks
-        }
-    }
-
-    private var activeCustomPlaylistID: String? {
-        if case .playlist(let pid) = store.destination { return pid }
-        return nil
+    /// O(1) dirty-check signature driving `session.syncWithStore(store)` so unrelated store
+    /// updates (e.g. 60fps volume drags) never re-run O(N) search filtering or duration sums.
+    private var sessionSyncSignature: String {
+        [
+            "\(store.destination)",
+            store.searchQuery,
+            "\(store.libraryDataRevision)",
+            "\(store.tracks.count):\(store.tracks.first?.id ?? ""):\(store.tracks.last?.id ?? "")",
+            "\(store.allFilteredTracks.count):\(store.allFilteredTracks.first?.id ?? ""):\(store.allFilteredTracks.last?.id ?? "")",
+            "\(store.albums.count):\(store.albums.first?.id ?? ""):\(store.albums.last?.id ?? "")",
+            "\(store.artists.count):\(store.artists.first?.id ?? ""):\(store.artists.last?.id ?? "")",
+            "\(store.playHistory.count):\(store.playHistory.first?.id ?? -1):\(store.playHistory.last?.id ?? -1)",
+            "\(Int(store.stats.totalDurationSeconds))"
+        ].joined(separator: "|")
     }
 
     private var showGenreStrip: Bool {
-        (store.destination == .allTracks || store.destination == .albums) && selectedAlbum == nil
+        (store.destination == .allTracks || store.destination == .albums) && session.selectedAlbum == nil
     }
 
     private var totalSourceCount: Int {
@@ -176,28 +109,26 @@ public struct WinampMediaLibraryView: View {
                 isSearchFocused = true
             }
         }
-        .onChange(of: store.destination) { _, _ in
-            selectedAlbum = nil
-            selectedArtist = nil
-            selectedSubfolderPath = nil
+        .onAppear {
+            session.syncWithStore(store)
         }
-        .alert("重命名歌单", isPresented: $showRenamePlaylistAlert) {
-            TextField("歌单名称", text: $renamePlaylistDraft)
+        .onChange(of: sessionSyncSignature) { _, _ in
+            session.syncWithStore(store)
+        }
+        .onDisappear {
+            session.cancelAllTasks()
+        }
+        .alert("重命名歌单", isPresented: $session.isRenamePlaylistPresented) {
+            TextField("歌单名称", text: $session.renamePlaylistDraft)
             Button("取消", role: .cancel) {}
             Button("保存") {
-                if let pid = renamePlaylistTargetID {
-                    let trimmed = renamePlaylistDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        store.database.renamePlaylist(id: pid, name: trimmed)
-                        store.refreshLibraryState()
-                    }
-                }
+                session.commitRenamePlaylist()
             }
         }
-        .alert("清空历史播放记录？", isPresented: $showClearHistoryConfirm) {
+        .alert("清空历史播放记录？", isPresented: $session.isClearHistoryConfirmPresented) {
             Button("取消", role: .cancel) {}
             Button("确认清空", role: .destructive) {
-                store.clearPlayHistory()
+                session.confirmClearHistory()
             }
         } message: {
             Text("仅清除历史播放列表，不会删除本地音频文件或影响红心收藏。")
@@ -220,17 +151,15 @@ public struct WinampMediaLibraryView: View {
                     isSearchFocused = false
                 } else if !store.selectedTrackIDs.isEmpty {
                     store.clearTrackSelection()
-                } else if selectedAlbum != nil {
-                    selectedAlbum = nil
-                } else if selectedArtist != nil {
-                    selectedArtist = nil
+                } else if session.isDrilledDown {
+                    session.clearDrillDown()
                 }
             }
             .keyboardShortcut(.escape, modifiers: [])
 
             Button("") {
                 if !isSearchFocused {
-                    _ = store.playSingleSelectedTrackIfAny(in: currentVisibleTracks)
+                    _ = store.playSingleSelectedTrackIfAny(in: session.visibleTracks)
                 }
             }
             .keyboardShortcut(.return, modifiers: [])
@@ -432,17 +361,11 @@ public struct WinampMediaLibraryView: View {
                                     }
                                     .contextMenu {
                                         Button("重命名歌单…") {
-                                            renamePlaylistTargetID = pl.id
-                                            renamePlaylistDraft = pl.name
-                                            showRenamePlaylistAlert = true
+                                            session.openRenamePlaylist(pl)
                                         }
                                         Divider()
                                         Button("删除歌单", role: .destructive) {
-                                            store.database.deletePlaylist(id: pl.id)
-                                            if store.destination == .playlist(pl.id) {
-                                                store.destination = .allTracks
-                                            }
-                                            store.refreshLibraryState()
+                                            session.deletePlaylist(id: pl.id)
                                         }
                                     }
                                 }
@@ -506,11 +429,8 @@ public struct WinampMediaLibraryView: View {
     }
 
     private func selectDestination(_ dest: SidebarDestination) {
-        selectedAlbum = nil
-        selectedArtist = nil
-        selectedSubfolderPath = nil
-        store.destination = dest
-        store.reloadTracksForCurrentDestination()
+        session.syncWithStore(store)
+        session.selectDestination(dest)
     }
 
     // MARK: - Right Workspace Pane (Search + Genre Strip + CRT Viewport + Bottom Bar)
@@ -559,7 +479,7 @@ public struct WinampMediaLibraryView: View {
                             store.reloadTracksForCurrentDestination()
                         }
                         .onSubmit {
-                            playSelectedOrFirst()
+                            session.playVisibleTracks()
                         }
                         .onExitCommand {
                             if !store.searchQuery.isEmpty {
@@ -628,12 +548,12 @@ public struct WinampMediaLibraryView: View {
             // [SCRAPE] — Batch Tag Studio on selected tracks or current list prefix 200
             WinampClassicActionKey(
                 title: "SCRAPE",
-                isDisabled: currentVisibleTracks.isEmpty && store.selectedTrackIDs.isEmpty,
+                isDisabled: session.visibleTracks.isEmpty && store.selectedTrackIDs.isEmpty,
                 height: 22,
                 horizontalPadding: 9,
                 help: "批量编辑标签与在线刮削（已选曲目优先）"
             ) {
-                triggerBatchScrape()
+                session.scrapeVisibleTracks()
             }
         }
     }
@@ -733,7 +653,7 @@ public struct WinampMediaLibraryView: View {
     private var centerViewportContent: some View {
         switch store.destination {
         case .allTracks:
-            let list = currentVisibleTracks
+            let list = session.visibleTracks
             if list.isEmpty && store.watchedFolders.isEmpty && store.remoteSources.isEmpty {
                 emptyOnboardingTerminal
             } else {
@@ -741,62 +661,46 @@ public struct WinampMediaLibraryView: View {
             }
 
         case .albums:
-            if let album = selectedAlbum {
+            if let album = session.selectedAlbum {
                 albumDrillDownView(album)
-                    .task(id: "\(album.id)|\(store.libraryDataRevision)") {
-                        let db = store.database
-                        let albName = album.album
-                        let albArtist = album.albumArtist
-                        let fetched = await Task.detached(priority: .userInitiated) {
-                            db.fetchTracks(album: albName, albumArtist: albArtist)
-                        }.value
-                        loadedAlbumTracks = fetched
-                    }
             } else {
                 crtAlbumsGridView
             }
 
         case .artists:
-            if let artist = selectedArtist {
+            if let artist = session.selectedArtist {
                 artistDrillDownView(artist)
-                    .task(id: "\(artist.id)|\(store.libraryDataRevision)") {
-                        let db = store.database
-                        let name = artist.name
-                        let fetched = await Task.detached(priority: .userInitiated) {
-                            db.fetchTracks(forArtist: name)
-                        }.value
-                        loadedArtistTracks = fetched
-                    }
             } else {
                 crtArtistsGridView
             }
 
         case .favorites:
+            let list = session.visibleTracks
             VStack(spacing: 0) {
-                crtSubHeaderBar(title: "FAVORITES (红心收藏)", subtitle: "\(store.tracks.count) TRACKS") {
-                    if !store.tracks.isEmpty {
+                crtSubHeaderBar(title: "FAVORITES (红心收藏)", subtitle: "\(list.count) TRACKS") {
+                    if !list.isEmpty {
                         WinampClassicActionKey(title: "PLAY ALL", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            if let first = store.tracks.first {
-                                store.playTrack(first, inQueue: store.tracks)
+                            if let first = list.first {
+                                store.commandBus.playTrack(first, inQueue: list)
                             }
                         }
                     }
                 }
-                makeTrackTable(tracks: store.tracks, activePlaylistID: nil)
+                makeTrackTable(tracks: list, activePlaylistID: nil)
             }
 
         case .playHistory:
-            let list = filteredPlayHistoryTracks
+            let list = session.filteredHistoryTracks
             VStack(spacing: 0) {
                 crtSubHeaderBar(title: "RECENT HISTORY (历史播放)", subtitle: "\(list.count) PLAYS") {
                     if !list.isEmpty {
                         WinampClassicActionKey(title: "PLAY ALL", height: 19, horizontalPadding: 7, fontSize: 8) {
                             if let first = list.first {
-                                store.playTrack(first, inQueue: list)
+                                store.commandBus.playTrack(first, inQueue: list)
                             }
                         }
                         WinampClassicActionKey(title: "CLEAR", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            showClearHistoryConfirm = true
+                            session.requestClearHistory()
                         }
                     }
                 }
@@ -815,48 +719,46 @@ public struct WinampMediaLibraryView: View {
 
         case .playlist(let pid):
             let pl = store.playlists.first(where: { $0.id == pid })
+            let list = session.visibleTracks
             VStack(spacing: 0) {
-                crtSubHeaderBar(title: "PLAYLIST: \(pl?.name ?? "歌单")", subtitle: "\(store.tracks.count) TRACKS") {
-                    if !store.tracks.isEmpty {
+                crtSubHeaderBar(title: "PLAYLIST: \(pl?.name ?? "歌单")", subtitle: "\(list.count) TRACKS") {
+                    if !list.isEmpty {
                         WinampClassicActionKey(title: "PLAY", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            if let f = store.tracks.first { store.playTrack(f, inQueue: store.tracks) }
+                            if let f = list.first { store.commandBus.playTrack(f, inQueue: list) }
                         }
                         WinampClassicActionKey(title: "SHUF", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            let shuffled = store.tracks.shuffled()
-                            if let f = shuffled.first { store.playTrack(f, inQueue: shuffled) }
+                            let shuffled = list.shuffled()
+                            if let f = shuffled.first { store.commandBus.playTrack(f, inQueue: shuffled) }
                         }
                     }
                     if let pl {
                         WinampClassicActionKey(title: "RENAME", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            renamePlaylistTargetID = pl.id
-                            renamePlaylistDraft = pl.name
-                            showRenamePlaylistAlert = true
+                            session.openRenamePlaylist(pl)
                         }
                         WinampClassicActionKey(title: "DEL", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            store.database.deletePlaylist(id: pl.id)
-                            store.destination = .allTracks
-                            store.refreshLibraryState()
+                            session.deletePlaylist(id: pl.id)
                         }
                     }
                 }
-                makeTrackTable(tracks: store.tracks, activePlaylistID: pid)
+                makeTrackTable(tracks: list, activePlaylistID: pid)
             }
 
         case .smartPlaylist(let spid):
             let sp = store.smartPlaylists.first(where: { $0.id == spid })
+            let list = session.visibleTracks
             VStack(spacing: 0) {
-                crtSubHeaderBar(title: "SMART: \(sp?.name ?? "智能歌单")", subtitle: "\(store.tracks.count) TRACKS") {
-                    if !store.tracks.isEmpty {
+                crtSubHeaderBar(title: "SMART: \(sp?.name ?? "智能歌单")", subtitle: "\(list.count) TRACKS") {
+                    if !list.isEmpty {
                         WinampClassicActionKey(title: "PLAY", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            if let f = store.tracks.first { store.playTrack(f, inQueue: store.tracks) }
+                            if let f = list.first { store.commandBus.playTrack(f, inQueue: list) }
                         }
                         WinampClassicActionKey(title: "SHUF", height: 19, horizontalPadding: 7, fontSize: 8) {
-                            let shuffled = store.tracks.shuffled()
-                            if let f = shuffled.first { store.playTrack(f, inQueue: shuffled) }
+                            let shuffled = list.shuffled()
+                            if let f = shuffled.first { store.commandBus.playTrack(f, inQueue: shuffled) }
                         }
                     }
                 }
-                makeTrackTable(tracks: store.tracks, activePlaylistID: nil)
+                makeTrackTable(tracks: list, activePlaylistID: nil)
             }
         }
     }
@@ -923,10 +825,10 @@ public struct WinampMediaLibraryView: View {
     // MARK: - Local Folder CRT Browser
 
     private func localFolderTerminalView(rootPath: String) -> some View {
-        let activePath = selectedSubfolderPath ?? rootPath
+        let activePath = session.activeLocalFolderPath ?? rootPath
         let treeNode = store.folderTrees.first(where: { $0.path == rootPath })
             ?? store.folderTrees.first(where: { rootPath.hasPrefix($0.path) })
-        let list = filteredLocalFolderTracks
+        let list = session.filteredFolderTracks
 
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -955,11 +857,11 @@ public struct WinampMediaLibraryView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         crtGenreBlock(title: "ALL (\(root.trackCount))", isActive: activePath == root.path) {
-                            selectedSubfolderPath = nil
+                            session.selectLocalSubfolder(nil)
                         }
                         ForEach(root.children.prefix(32)) { child in
                             crtGenreBlock(title: "\(child.name) (\(child.trackCount))", isActive: activePath == child.path) {
-                                selectedSubfolderPath = child.path
+                                session.selectLocalSubfolder(child.path)
                             }
                         }
                     }
@@ -972,24 +874,12 @@ public struct WinampMediaLibraryView: View {
 
             makeTrackTable(tracks: list, activePlaylistID: nil)
         }
-        .task(id: "\(activePath)|\(store.libraryDataRevision)") {
-            guard !activePath.isEmpty else {
-                loadedFolderTracks = []
-                return
-            }
-            let db = store.database
-            let target = activePath
-            let fetched = await Task.detached(priority: .userInitiated) {
-                db.fetchTracks(inFolder: target, recursive: true)
-            }.value
-            loadedFolderTracks = fetched
-        }
     }
 
     // MARK: - 0px Sharp CRT Albums Grid & Drill-Down
 
     private var crtAlbumsGridView: some View {
-        let albums = filteredAlbums
+        let albums = session.filteredAlbums
         return Group {
             if albums.isEmpty {
                 VStack(spacing: 10) {
@@ -1014,12 +904,9 @@ public struct WinampMediaLibraryView: View {
                             WinampMLAlbumCard(
                                 album: album,
                                 isCurrent: isCurrent,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: false) },
-                                onOpen: {
-                                    loadedAlbumTracks = []
-                                    selectedAlbum = album
-                                },
-                                onScrape: { scrapeAlbum(album) }
+                                onPlay: { store.commandBus.playAlbum(album, shuffled: false, triggerSwap: false) },
+                                onOpen: { session.selectAlbum(album) },
+                                onScrape: { session.scrapeAlbum(album) }
                             )
                         }
                     }
@@ -1030,12 +917,12 @@ public struct WinampMediaLibraryView: View {
     }
 
     private func albumDrillDownView(_ album: AlbumSummary) -> some View {
-        let albumTracks = loadedAlbumTracks
+        let albumTracks = session.loadedAlbumTracks
         let first = albumTracks.first
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 WinampClassicActionKey(title: "< BACK", height: 21, horizontalPadding: 8, fontSize: 8.5) {
-                    selectedAlbum = nil
+                    session.clearDrillDown()
                 }
 
                 AsyncArtworkView(
@@ -1074,12 +961,12 @@ public struct WinampMediaLibraryView: View {
                 HStack(spacing: 4) {
                     WinampClassicActionKey(title: "PLAY ALBUM", isHighlighted: true, isDisabled: albumTracks.isEmpty, height: 21, horizontalPadding: 8) {
                         if let f = albumTracks.first {
-                            store.playTrack(f, inQueue: albumTracks)
+                            store.commandBus.playTrack(f, inQueue: albumTracks)
                         }
                     }
                     WinampClassicActionKey(title: "SHUF", isDisabled: albumTracks.isEmpty, height: 21, horizontalPadding: 7) {
                         let s = albumTracks.shuffled()
-                        if let f = s.first { store.playTrack(f, inQueue: s) }
+                        if let f = s.first { store.commandBus.playTrack(f, inQueue: s) }
                     }
                 }
             }
@@ -1092,22 +979,10 @@ public struct WinampMediaLibraryView: View {
         }
     }
 
-    private func scrapeAlbum(_ album: AlbumSummary) {
-        let db = store.database
-        let albName = album.album
-        let albArtist = album.albumArtist
-        Task.detached(priority: .userInitiated) {
-            let tracks = db.fetchTracks(album: albName, albumArtist: albArtist)
-            await MainActor.run {
-                store.openBatchTagStudio(for: tracks)
-            }
-        }
-    }
-
     // MARK: - 0px Sharp CRT Artists Grid & Drill-Down
 
     private var crtArtistsGridView: some View {
-        let artists = filteredArtists
+        let artists = session.filteredArtists
         return Group {
             if artists.isEmpty {
                 crtMessageState(title: "NO MATCHING ARTISTS", detail: "当前检索条件下暂无艺术家")
@@ -1117,8 +992,7 @@ public struct WinampMediaLibraryView: View {
                     LazyVGrid(columns: cols, spacing: 12) {
                         ForEach(artists) { artist in
                             WinampMLArtistCard(artist: artist) {
-                                loadedArtistTracks = []
-                                selectedArtist = artist
+                                session.selectArtist(artist)
                             }
                         }
                     }
@@ -1129,11 +1003,11 @@ public struct WinampMediaLibraryView: View {
     }
 
     private func artistDrillDownView(_ artist: ArtistSummary) -> some View {
-        let artistTracks = loadedArtistTracks
+        let artistTracks = session.loadedArtistTracks
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 WinampClassicActionKey(title: "< BACK", height: 21, horizontalPadding: 8, fontSize: 8.5) {
-                    selectedArtist = nil
+                    session.clearDrillDown()
                 }
 
                 AsyncArtworkView(
@@ -1160,7 +1034,7 @@ public struct WinampMediaLibraryView: View {
 
                 WinampClassicActionKey(title: "PLAY ALL", isHighlighted: true, isDisabled: artistTracks.isEmpty, height: 21, horizontalPadding: 8) {
                     if let f = artistTracks.first {
-                        store.playTrack(f, inQueue: artistTracks)
+                        store.commandBus.playTrack(f, inQueue: artistTracks)
                     }
                 }
             }
@@ -1181,7 +1055,7 @@ public struct WinampMediaLibraryView: View {
             tracks: tracks,
             activeCustomPlaylistID: activePlaylistID,
             onPlayNext: { track in
-                enqueueAsPlayNext([track])
+                session.enqueueTracks([track], playNext: true)
             }
         )
     }
@@ -1189,22 +1063,14 @@ public struct WinampMediaLibraryView: View {
     // MARK: - Bottom Control & LCD Status Bar
 
     private var bottomControlAndLCDBar: some View {
-        let list = currentVisibleTracks
-        let totalDuration: Double = {
-            if !list.isEmpty {
-                return list.reduce(0) { $0 + $1.duration }
-            }
-            if store.destination == .albums && selectedAlbum == nil {
-                return filteredAlbums.reduce(0) { $0 + $1.totalDuration }
-            }
-            return store.stats.totalDurationSeconds
-        }()
+        let list = session.visibleTracks
+        let totalDuration = session.totalVisibleDuration
         let itemCountText: String = {
-            if store.destination == .albums && selectedAlbum == nil {
-                return "\(filteredAlbums.count.formatted(.number)) ALBUMS"
+            if store.destination == .albums && session.selectedAlbum == nil {
+                return "\(session.filteredAlbums.count.formatted(.number)) ALBUMS"
             }
-            if store.destination == .artists && selectedArtist == nil {
-                return "\(filteredArtists.count.formatted(.number)) ARTISTS"
+            if store.destination == .artists && session.selectedArtist == nil {
+                return "\(session.filteredArtists.count.formatted(.number)) ARTISTS"
             }
             return "\(list.count.formatted(.number)) ITEMS"
         }()
@@ -1213,12 +1079,12 @@ public struct WinampMediaLibraryView: View {
             HStack(spacing: 4) {
                 WinampClassicActionKey(
                     title: "PLAY",
-                    isDisabled: list.isEmpty && !(store.destination == .albums && selectedAlbum == nil && !filteredAlbums.isEmpty),
+                    isDisabled: list.isEmpty && !(store.destination == .albums && session.selectedAlbum == nil && !session.filteredAlbums.isEmpty),
                     height: 22,
                     horizontalPadding: 9,
                     help: "播放已选曲目或当前列表"
                 ) {
-                    playSelectedOrFirst()
+                    session.playVisibleTracks()
                 }
 
                 WinampClassicActionKey(
@@ -1228,7 +1094,7 @@ public struct WinampMediaLibraryView: View {
                     horizontalPadding: 9,
                     help: "加入当前播放队列"
                 ) {
-                    enqueueSelectedOrVisible()
+                    session.enqueueVisibleTracks(playNext: false)
                 }
 
                 WinampClassicActionKey(
@@ -1238,7 +1104,7 @@ public struct WinampMediaLibraryView: View {
                     horizontalPadding: 9,
                     help: "将所选或当前歌曲加入歌单"
                 ) {
-                    addSelectedOrVisibleToPlaylist()
+                    session.addVisibleTracksToPlaylist()
                 }
 
                 WinampClassicActionKey(
@@ -1248,7 +1114,7 @@ public struct WinampMediaLibraryView: View {
                     horizontalPadding: 9,
                     help: "批量编辑标签与在线刮削"
                 ) {
-                    triggerBatchScrape()
+                    session.scrapeVisibleTracks()
                 }
             }
 
@@ -1305,115 +1171,6 @@ public struct WinampMediaLibraryView: View {
             }
             .help("拖拽自由缩放 Winamp 媒体库尺寸")
         }
-    }
-
-    // MARK: - Actions
-
-    private func selectedTracksInVisibleOrder() -> [TrackRecord] {
-        guard !store.selectedTrackIDs.isEmpty else { return [] }
-        return currentVisibleTracks.filter { store.selectedTrackIDs.contains($0.id) }
-    }
-
-    private func playSelectedOrFirst() {
-        if store.destination == .albums && selectedAlbum == nil, let firstAlb = filteredAlbums.first {
-            store.playAlbum(firstAlb, triggerTapeSwap: false)
-            return
-        }
-        let list = currentVisibleTracks
-        let picked = selectedTracksInVisibleOrder()
-        if picked.count >= 2, let first = picked.first {
-            store.playTrack(first, inQueue: picked)
-        } else if let one = picked.first {
-            store.playTrack(one, inQueue: list)
-        } else if !store.selectedTrackIDs.isEmpty {
-            let ids = Array(store.selectedTrackIDs)
-            let db = store.database
-            Task.detached(priority: .userInitiated) { [store] in
-                let fetched = db.fetchTracksWithLyrics(ids: ids)
-                await MainActor.run {
-                    if let first = fetched.first {
-                        store.playTrack(first, inQueue: fetched)
-                    }
-                }
-            }
-        } else if let first = list.first {
-            store.playTrack(first, inQueue: list)
-        }
-    }
-
-    private func enqueueAsPlayNext(_ tracksToInsert: [TrackRecord]) {
-        guard !tracksToInsert.isEmpty else { return }
-        if store.playQueue.isEmpty || store.currentTrack == nil {
-            store.playTrack(tracksToInsert[0], inQueue: tracksToInsert)
-            return
-        }
-        let insertPos = max(0, min(store.playQueue.count, store.queueIndex + 1))
-        store.playQueue.insert(contentsOf: tracksToInsert, at: insertPos)
-        store.showTemporaryBanner(
-            tracksToInsert.count == 1
-                ? "已加入下一首：\(tracksToInsert[0].title)"
-                : "已将 \(tracksToInsert.count) 首加入下一首"
-        )
-    }
-
-    private func enqueueSelectedOrVisible() {
-        let picked = selectedTracksInVisibleOrder()
-        if !picked.isEmpty {
-            appendToQueue(picked)
-            return
-        }
-        if !store.selectedTrackIDs.isEmpty {
-            let ids = Array(store.selectedTrackIDs)
-            let db = store.database
-            Task.detached(priority: .userInitiated) { [store] in
-                let fetched = db.fetchTracksWithLyrics(ids: ids)
-                await MainActor.run {
-                    guard !fetched.isEmpty else { return }
-                    store.playQueue.append(contentsOf: fetched)
-                    store.showTemporaryBanner("已加入播放队列（\(fetched.count) 首）")
-                }
-            }
-            return
-        }
-        let batch = Array(currentVisibleTracks.prefix(200))
-        guard !batch.isEmpty else { return }
-        appendToQueue(batch)
-    }
-
-    private func appendToQueue(_ items: [TrackRecord]) {
-        guard !items.isEmpty else { return }
-        store.playQueue.append(contentsOf: items)
-        store.showTemporaryBanner(
-            items.count == 1
-                ? "已加入播放队列：\(items[0].title)"
-                : "已加入播放队列（\(items.count) 首）"
-        )
-    }
-
-    private func addSelectedOrVisibleToPlaylist() {
-        if !store.selectedTrackIDs.isEmpty {
-            store.addToPlaylistTrackIDs = Array(store.selectedTrackIDs)
-            return
-        }
-        let ids = Array(currentVisibleTracks.prefix(200)).map(\.id)
-        if !ids.isEmpty {
-            store.addToPlaylistTrackIDs = ids
-        }
-    }
-
-    private func triggerBatchScrape() {
-        if !store.selectedTrackIDs.isEmpty {
-            let inView = selectedTracksInVisibleOrder()
-            if !inView.isEmpty {
-                store.openBatchTagStudio(for: inView)
-                return
-            }
-            store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
-            return
-        }
-        let batch = Array(currentVisibleTracks.prefix(200))
-        guard !batch.isEmpty else { return }
-        store.openBatchTagStudio(for: batch)
     }
 }
 
@@ -1528,13 +1285,13 @@ private struct WinampMLTrackTable: View {
                                             store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
                                         },
                                         onDoubleClick: {
-                                            store.playTrack(track, inQueue: tracks)
+                                            store.commandBus.playTrack(track, inQueue: tracks)
                                         },
                                         onPlayNext: {
                                             onPlayNext(track)
                                         },
                                         onToggleFavorite: {
-                                            store.toggleFavorite(for: track)
+                                            store.commandBus.toggleFavorite(for: track)
                                         },
                                         onAddToPlaylist: {
                                             let ids = store.selectedTrackIDs.contains(track.id)

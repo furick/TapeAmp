@@ -158,26 +158,27 @@ struct SongPageScrapeButton: View {
 
 public struct AlbumWallView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     let palette: SkinPalette
-    @Binding var selectedAlbum: AlbumSummary?
     public var compact: Bool = false
 
-    @State private var loadedAlbumTracks: [TrackRecord] = []
+    public init(
+        store: TapeAmpStore,
+        session: LibrarySessionController,
+        palette: SkinPalette,
+        compact: Bool = false
+    ) {
+        self.store = store
+        self.session = session
+        self.palette = palette
+        self.compact = compact
+    }
 
     public var body: some View {
-        if let album = selectedAlbum {
+        if let album = session.selectedAlbum {
             albumDetailView(album)
-                .task(id: "\(album.id)|\(store.libraryDataRevision)") {
-                    let db = store.database
-                    let albName = album.album
-                    let albArtist = album.albumArtist
-                    let fetched = await Task.detached(priority: .userInitiated) {
-                        db.fetchTracks(album: albName, albumArtist: albArtist)
-                    }.value
-                    loadedAlbumTracks = fetched
-                }
         } else {
-            let visibleAlbums = filteredAlbums
+            let visibleAlbums = session.filteredAlbums
             VStack(spacing: 0) {
                 if store.activeSkin == .cassetteDeck {
                     walkmanRackModeBar(count: visibleAlbums.count)
@@ -210,12 +211,8 @@ public struct AlbumWallView: View {
     }
 
     private var emptyAlbumIconName: String {
-        switch store.activeSkin {
-        case .cassetteDeck: return "recordingtape"
-        case .cdPlayer: return "opticaldisc"
-        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return "gamecontroller"
-        default: return "square.grid.2x2"
-        }
+        let descriptor = SkinRegistry.shared.descriptor(for: store.activeSkin)
+        return descriptor.usesAlbumRack ? descriptor.iconName : "square.grid.2x2"
     }
 
     private func walkmanRackModeBar(count: Int) -> some View {
@@ -261,25 +258,18 @@ public struct AlbumWallView: View {
     }
 
     private func openAlbumDetail(_ album: AlbumSummary) {
-        loadedAlbumTracks = []
-        selectedAlbum = album
+        session.selectAlbum(album)
     }
 
     private func scrapeAlbum(_ album: AlbumSummary) {
-        let db = store.database
-        let albName = album.album
-        let albArtist = album.albumArtist
-        Task.detached(priority: .userInitiated) {
-            let tracks = db.fetchTracks(album: albName, albumArtist: albArtist)
-            await MainActor.run {
-                store.openBatchTagStudio(for: tracks)
-            }
-        }
+        session.scrapeAlbum(album)
     }
 
     @ViewBuilder
     private func albumShowcaseBody(_ visibleAlbums: [AlbumSummary]) -> some View {
         let hPad: CGFloat = compact ? 16 : 24
+        let descriptor = SkinRegistry.shared.descriptor(for: store.activeSkin)
+        let bus = store.commandBus
 
         switch store.activeSkin {
         case .cassetteDeck:
@@ -294,7 +284,7 @@ public struct AlbumWallView: View {
                                 album: album,
                                 isLoaded: isLoaded,
                                 palette: palette,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onPlay: { bus.playAlbum(album, triggerSwap: true) },
                                 onSelect: { openAlbumDetail(album) },
                                 onScrapeAlbum: { scrapeAlbum(album) }
                             )
@@ -315,7 +305,7 @@ public struct AlbumWallView: View {
                                 album: album,
                                 isLoaded: isLoaded,
                                 accent: palette.accent,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onPlay: { bus.playAlbum(album, triggerSwap: true) },
                                 onSelect: { openAlbumDetail(album) },
                                 onScrapeAlbum: { scrapeAlbum(album) }
                             )
@@ -335,7 +325,7 @@ public struct AlbumWallView: View {
                                 album: album,
                                 isLoaded: isLoaded,
                                 palette: palette,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onPlay: { bus.playAlbum(album, triggerSwap: true) },
                                 onSelect: { openAlbumDetail(album) },
                                 onScrapeAlbum: { scrapeAlbum(album) }
                             )
@@ -347,58 +337,27 @@ public struct AlbumWallView: View {
                 }
             }
 
-        case .cdPlayer:
+        case .cdMuji, .cdDiscman, .cd100:
             ScrollView {
                 let cols = [GridItem(.adaptive(minimum: compact ? 132 : 148, maximum: 176), spacing: 14)]
                 LazyVGrid(columns: cols, spacing: 16) {
                     ForEach(visibleAlbums) { album in
                         let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
-                        CDDiscAlbumCardView(
-                            album: album,
-                            isCurrent: isCurrent,
-                            palette: palette,
-                            onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
-                            onSelect: { openAlbumDetail(album) },
-                            onScrapeAlbum: { scrapeAlbum(album) }
-                        )
-                    }
-                }
-                .padding(.horizontal, hPad)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
-            }
-
-        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
-            ScrollView {
-                let cols = [GridItem(.adaptive(minimum: 122, maximum: 146), spacing: 14)]
-                LazyVGrid(columns: cols, spacing: 16) {
-                    ForEach(visibleAlbums) { album in
-                        let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
-                        switch store.activeSkin {
-                        case .gbDMG01:
-                            GBDMG01CartridgeCard(
-                                album: album,
-                                isCurrent: isCurrent,
-                                palette: palette,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
-                                onSelect: { openAlbumDetail(album) },
-                                onScrapeAlbum: { scrapeAlbum(album) }
+                        if let cardBuilder = descriptor.makeAlbumCardView {
+                            cardBuilder(
+                                album,
+                                isCurrent,
+                                palette,
+                                { bus.playAlbum(album, triggerSwap: true) },
+                                { openAlbumDetail(album) },
+                                { scrapeAlbum(album) }
                             )
-                        case .gbPocketGreen:
-                            GBPocketCartridgeCard(
+                        } else {
+                            CDDiscAlbumCardView(
                                 album: album,
                                 isCurrent: isCurrent,
                                 palette: palette,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
-                                onSelect: { openAlbumDetail(album) },
-                                onScrapeAlbum: { scrapeAlbum(album) }
-                            )
-                        default:
-                            GBCAtomicCartridgeCard(
-                                album: album,
-                                isCurrent: isCurrent,
-                                palette: palette,
-                                onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
+                                onPlay: { bus.playAlbum(album, triggerSwap: true) },
                                 onSelect: { openAlbumDetail(album) },
                                 onScrapeAlbum: { scrapeAlbum(album) }
                             )
@@ -411,44 +370,62 @@ public struct AlbumWallView: View {
             }
 
         default:
-            ScrollView {
-                let cardMin: CGFloat = compact ? 136 : 158
-                let cols = [GridItem(.adaptive(minimum: cardMin, maximum: compact ? 168 : 192), spacing: compact ? 14 : 20)]
-                LazyVGrid(columns: cols, spacing: compact ? 18 : 22) {
-                    ForEach(visibleAlbums) { album in
-                        AlbumCardItemView(
-                            album: album,
-                            palette: palette,
-                            cardSize: compact ? 140 : 164,
-                            onPlay: { store.playAlbum(album, triggerTapeSwap: true) },
-                            onSelect: { openAlbumDetail(album) },
-                            onScrapeAlbum: { scrapeAlbum(album) }
-                        )
+            if let cardBuilder = descriptor.makeAlbumCardView {
+                let isHandheld = store.activeSkin.isHandheld
+                let cardMin: CGFloat = isHandheld ? 122 : (compact ? 136 : 158)
+                let cardMax: CGFloat = isHandheld ? 146 : (compact ? 168 : 192)
+                let colSpacing: CGFloat = isHandheld ? 14 : (compact ? 14 : 20)
+                let rowSpacing: CGFloat = isHandheld ? 16 : (compact ? 18 : 22)
+                ScrollView {
+                    let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: colSpacing)]
+                    LazyVGrid(columns: cols, spacing: rowSpacing) {
+                        ForEach(visibleAlbums) { album in
+                            let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            cardBuilder(
+                                album,
+                                isCurrent,
+                                palette,
+                                { bus.playAlbum(album, triggerSwap: true) },
+                                { openAlbumDetail(album) },
+                                { scrapeAlbum(album) }
+                            )
+                        }
                     }
+                    .padding(.horizontal, hPad)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
                 }
-                .padding(.horizontal, hPad)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
+            } else {
+                ScrollView {
+                    let cardMin: CGFloat = compact ? 136 : 158
+                    let cols = [GridItem(.adaptive(minimum: cardMin, maximum: compact ? 168 : 192), spacing: compact ? 14 : 20)]
+                    LazyVGrid(columns: cols, spacing: compact ? 18 : 22) {
+                        ForEach(visibleAlbums) { album in
+                            AlbumCardItemView(
+                                album: album,
+                                palette: palette,
+                                cardSize: compact ? 140 : 164,
+                                onPlay: { bus.playAlbum(album, triggerSwap: true) },
+                                onSelect: { openAlbumDetail(album) },
+                                onScrapeAlbum: { scrapeAlbum(album) }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, hPad)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
+                }
             }
         }
     }
 
-    private var filteredAlbums: [AlbumSummary] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.albums }
-        return store.albums.filter {
-            $0.album.lowercased().contains(q)
-                || $0.albumArtist.lowercased().contains(q)
-                || $0.genre.lowercased().contains(q)
-        }
-    }
-
     private func albumDetailView(_ album: AlbumSummary) -> some View {
-        let albumTracks = loadedAlbumTracks
+        let albumTracks = session.loadedAlbumTracks
         let first = albumTracks.first
+        let bus = store.commandBus
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button(action: { selectedAlbum = nil }) {
+                Button(action: { session.selectAlbum(nil) }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                         Text("返回专辑")
@@ -510,7 +487,7 @@ public struct AlbumWallView: View {
 
                     HStack(spacing: 10) {
                         Button(action: {
-                            if let f = albumTracks.first { store.playTrack(f, inQueue: albumTracks, triggerTapeSwap: true) }
+                            if let f = albumTracks.first { bus.playTrack(f, inQueue: albumTracks, triggerSwap: true) }
                         }) {
                             Label("播放专辑", systemImage: "play.fill")
                                 .font(.system(size: 12.5, weight: .semibold))
@@ -523,7 +500,7 @@ public struct AlbumWallView: View {
 
                         Button(action: {
                             let shuffled = albumTracks.shuffled()
-                            if let f = shuffled.first { store.playTrack(f, inQueue: shuffled, triggerTapeSwap: true) }
+                            if let f = shuffled.first { bus.playTrack(f, inQueue: shuffled, triggerSwap: true) }
                         }) {
                             Label("随机播放", systemImage: "shuffle")
                                 .font(.system(size: 12))
@@ -901,10 +878,10 @@ private struct CDDiscAlbumCardView: View {
                     size: 104,
                     cornerRadius: 52
                 )
-                .clipShape(CDDiscAnnulusShape(holeRatio: 0.165), style: FillStyle(eoFill: true))
+                .clipShape(CDOpticalAnnulusShape(holeRatio: 0.165), style: FillStyle(eoFill: true))
 
                 // Subtle iridescent optical sheen
-                CDDiscAnnulusShape(holeRatio: 0.165)
+                CDOpticalAnnulusShape(holeRatio: 0.165)
                     .fill(
                         AngularGradient(
                             colors: [
@@ -1007,27 +984,30 @@ private struct CDDiscAlbumCardView: View {
 
 public struct ArtistBrowserView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     let palette: SkinPalette
-    @Binding var selectedArtist: ArtistSummary?
     public var compact: Bool = false
-    @State private var loadedArtistTracks: [TrackRecord] = []
+
+    public init(
+        store: TapeAmpStore,
+        session: LibrarySessionController,
+        palette: SkinPalette,
+        compact: Bool = false
+    ) {
+        self.store = store
+        self.session = session
+        self.palette = palette
+        self.compact = compact
+    }
 
     public var body: some View {
-        if let artist = selectedArtist {
+        if let artist = session.selectedArtist {
             artistDetailView(artist)
-                .task(id: "\(artist.id)|\(store.libraryDataRevision)") {
-                    let db = store.database
-                    let name = artist.name
-                    let tracks = await Task.detached(priority: .userInitiated) {
-                        db.fetchTracks(forArtist: name)
-                    }.value
-                    loadedArtistTracks = tracks
-                }
         } else {
             ScrollView {
                 let cols = [GridItem(.adaptive(minimum: 132, maximum: 158), spacing: 20)]
                 LazyVGrid(columns: cols, spacing: 24) {
-                    ForEach(filteredArtists) { artist in
+                    ForEach(session.filteredArtists) { artist in
                         VStack(spacing: 10) {
                             AsyncArtworkView(
                                 artworkKey: artist.sampleArtworkKey,
@@ -1051,8 +1031,7 @@ public struct ArtistBrowserView: View {
                         .frame(width: 132)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            loadedArtistTracks = []
-                            selectedArtist = artist
+                            session.selectArtist(artist)
                         }
                     }
                 }
@@ -1062,17 +1041,12 @@ public struct ArtistBrowserView: View {
         }
     }
 
-    private var filteredArtists: [ArtistSummary] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.artists }
-        return store.artists.filter { $0.name.lowercased().contains(q) }
-    }
-
     private func artistDetailView(_ artist: ArtistSummary) -> some View {
-        let artistTracks = loadedArtistTracks
+        let artistTracks = session.loadedArtistTracks
+        let bus = store.commandBus
         return VStack(spacing: 0) {
             HStack {
-                Button(action: { selectedArtist = nil }) {
+                Button(action: { session.selectArtist(nil) }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                         Text("返回艺术家")
@@ -1117,7 +1091,7 @@ public struct ArtistBrowserView: View {
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.secondaryText)
                     Button(action: {
-                        if let f = artistTracks.first { store.playTrack(f, inQueue: artistTracks) }
+                        if let f = artistTracks.first { bus.playTrack(f, inQueue: artistTracks) }
                     }) {
                         Label("播放全部", systemImage: "play.fill")
                             .font(.system(size: 12, weight: .semibold))
@@ -1144,18 +1118,35 @@ public struct ArtistBrowserView: View {
 
 public struct PlaylistDetailView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     public let playlist: PlaylistRecord?
     public let smartPlaylist: SmartPlaylistRecord?
     public let tracks: [TrackRecord]
     public let palette: SkinPalette
     public var compact: Bool = false
 
-    @State private var showRenameAlert = false
-    @State private var renameDraft = ""
+    public init(
+        store: TapeAmpStore,
+        session: LibrarySessionController,
+        playlist: PlaylistRecord?,
+        smartPlaylist: SmartPlaylistRecord?,
+        tracks: [TrackRecord],
+        palette: SkinPalette,
+        compact: Bool = false
+    ) {
+        self.store = store
+        self.session = session
+        self.playlist = playlist
+        self.smartPlaylist = smartPlaylist
+        self.tracks = tracks
+        self.palette = palette
+        self.compact = compact
+    }
 
     public var body: some View {
         let title = playlist?.name ?? smartPlaylist?.name ?? "歌单"
         let isSmart = smartPlaylist != nil
+        let bus = store.commandBus
         let keys: [String] = {
             if let p = playlist, !p.mosaicArtworkKeys.isEmpty { return p.mosaicArtworkKeys }
             var unique: [String] = []
@@ -1177,14 +1168,14 @@ public struct PlaylistDetailView: View {
                     Text(title)
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(palette.primaryText)
-                    let totalDur = tracks.reduce(0) { $0 + $1.duration }
+                    let totalDur = tracks.isEmpty ? 0 : session.totalVisibleDuration
                     Text("\(tracks.count) 首曲目 · 共 \(formatClock(totalDur))")
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.secondaryText)
 
                     HStack(spacing: 10) {
                         Button(action: {
-                            if let f = tracks.first { store.playTrack(f, inQueue: tracks) }
+                            if let f = tracks.first { bus.playTrack(f, inQueue: tracks) }
                         }) {
                             Label("播放歌单", systemImage: "play.fill")
                                 .font(.system(size: 12, weight: .semibold))
@@ -1195,7 +1186,7 @@ public struct PlaylistDetailView: View {
 
                         Button(action: {
                             let s = tracks.shuffled()
-                            if let f = s.first { store.playTrack(f, inQueue: s) }
+                            if let f = s.first { bus.playTrack(f, inQueue: s) }
                         }) {
                             Label("随机播放", systemImage: "shuffle")
                                 .font(.system(size: 12))
@@ -1207,16 +1198,13 @@ public struct PlaylistDetailView: View {
 
                         if let pl = playlist {
                             Button("重命名") {
-                                renameDraft = pl.name
-                                showRenameAlert = true
+                                session.openRenamePlaylist(pl)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
                             Button(role: .destructive, action: {
-                                store.database.deletePlaylist(id: pl.id)
-                                store.destination = .allTracks
-                                store.refreshLibraryState()
+                                session.deletePlaylist(id: pl.id)
                             }) {
                                 Image(systemName: "trash")
                             }
@@ -1252,16 +1240,6 @@ public struct PlaylistDetailView: View {
                     activeCustomPlaylistID: playlist?.id,
                     compact: compact
                 )
-            }
-        }
-        .alert("重命名歌单", isPresented: $showRenameAlert) {
-            TextField("歌单名称", text: $renameDraft)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                if let pl = playlist {
-                    store.database.renamePlaylist(id: pl.id, name: renameDraft)
-                    store.refreshLibraryState()
-                }
             }
         }
     }
@@ -1347,10 +1325,10 @@ public struct TrackListTableView: View {
                                         store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
                                     },
                                     onDoubleClick: {
-                                        store.playTrack(track, inQueue: tracks)
+                                        store.commandBus.playTrack(track, inQueue: tracks)
                                     },
                                     onToggleFavorite: {
-                                        store.toggleFavorite(for: track)
+                                        store.commandBus.toggleFavorite(for: track)
                                     },
                                     onAddToPlaylist: {
                                         let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
@@ -1594,23 +1572,33 @@ public func formatRelativePlayTime(_ timestamp: Double, now: Date = Date()) -> S
 
 public struct PlayHistoryView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     public let palette: SkinPalette
     public var compact: Bool = false
-    @State private var showClearConfirm = false
+
+    public init(
+        store: TapeAmpStore,
+        session: LibrarySessionController,
+        palette: SkinPalette,
+        compact: Bool = false
+    ) {
+        self.store = store
+        self.session = session
+        self.palette = palette
+        self.compact = compact
+    }
 
     private var visibleEntries: [PlayHistoryEntry] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return store.playHistory }
-        return store.playHistory.filter { e in
-            e.track.title.lowercased().contains(q)
-                || e.track.artist.lowercased().contains(q)
-                || e.track.album.lowercased().contains(q)
-        }
+        let allowedTrackIDs = Set(session.filteredHistoryTracks.map(\.id))
+        return store.playHistory.filter { allowedTrackIDs.contains($0.track.id) }
     }
 
     public var body: some View {
         let entries = visibleEntries
-        let queueTracks = entries.map(\.track)
+        let queueTracks = session.filteredHistoryTracks
+        let bus = store.commandBus
 
         VStack(spacing: 0) {
             // Action header bar
@@ -1627,7 +1615,7 @@ public struct PlayHistoryView: View {
                 if !entries.isEmpty {
                     Button(action: {
                         if let first = queueTracks.first {
-                            store.playTrack(first, inQueue: queueTracks)
+                            bus.playTrack(first, inQueue: queueTracks)
                         }
                     }) {
                         Label("播放全部", systemImage: "play.fill")
@@ -1639,7 +1627,7 @@ public struct PlayHistoryView: View {
 
                     SongPageScrapeButton(store: store, tracks: queueTracks)
 
-                    Button(action: { showClearConfirm = true }) {
+                    Button(action: { session.requestClearHistory() }) {
                         Label("清空历史", systemImage: "trash")
                             .font(.system(size: 11.5))
                     }
@@ -1707,10 +1695,10 @@ public struct PlayHistoryView: View {
                                     store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
                                 },
                                 onDoubleClick: {
-                                    store.playTrack(track, inQueue: queueTracks)
+                                    bus.playTrack(track, inQueue: queueTracks)
                                 },
                                 onToggleFavorite: {
-                                    store.toggleFavorite(for: track)
+                                    bus.toggleFavorite(for: track)
                                 },
                                 onAddToPlaylist: {
                                     let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
@@ -1730,14 +1718,6 @@ public struct PlayHistoryView: View {
                     .padding(.bottom, 22)
                 }
             }
-        }
-        .alert("清空历史播放记录？", isPresented: $showClearConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("确认清空", role: .destructive) {
-                store.clearPlayHistory()
-            }
-        } message: {
-            Text("仅清除历史播放列表，不会删除本地音频文件或影响红心收藏。")
         }
     }
 }
@@ -1889,31 +1869,33 @@ private struct PlayHistoryRowItemView: View {
 
 public struct LocalFolderBrowserView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     public let rootFolderPath: String
     public let palette: SkinPalette
     public var compact: Bool = false
 
-    @State private var selectedSubfolderPath: String?
-    @State private var loadedFolderTracks: [TrackRecord] = []
-
-    private var activePath: String {
-        selectedSubfolderPath ?? rootFolderPath
+    public init(
+        store: TapeAmpStore,
+        session: LibrarySessionController,
+        rootFolderPath: String,
+        palette: SkinPalette,
+        compact: Bool = false
+    ) {
+        self.store = store
+        self.session = session
+        self.rootFolderPath = rootFolderPath
+        self.palette = palette
+        self.compact = compact
     }
 
-    private var visibleTracks: [TrackRecord] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return loadedFolderTracks }
-        return loadedFolderTracks.filter {
-            $0.title.lowercased().contains(q)
-                || $0.artist.lowercased().contains(q)
-                || $0.album.lowercased().contains(q)
-        }
+    private var activePath: String {
+        session.activeLocalFolderPath ?? rootFolderPath
     }
 
     public var body: some View {
         let treeNode = store.folderTrees.first(where: { $0.path == rootFolderPath })
             ?? store.folderTrees.first(where: { rootFolderPath.hasPrefix($0.path) })
-        let displayTracks = visibleTracks
+        let displayTracks = session.filteredFolderTracks
 
         VStack(spacing: 12) {
             // Full-width single-line status & action bar
@@ -1960,11 +1942,11 @@ public struct LocalFolderBrowserView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         subfolderChip(label: "全部目录 (\(root.trackCount))", active: activePath == root.path) {
-                            selectedSubfolderPath = nil
+                            session.selectLocalSubfolder(nil)
                         }
                         ForEach(root.children.prefix(32)) { child in
                             subfolderChip(label: "\(child.name) (\(child.trackCount))", active: activePath == child.path) {
-                                selectedSubfolderPath = child.path
+                                session.selectLocalSubfolder(child.path)
                             }
                         }
                     }
@@ -1980,18 +1962,6 @@ public struct LocalFolderBrowserView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .onChange(of: rootFolderPath) { _, _ in
-            selectedSubfolderPath = nil
-        }
-        .task(id: "\(activePath)|\(store.libraryDataRevision)") {
-            guard !activePath.isEmpty else { loadedFolderTracks = []; return }
-            let db = store.database
-            let target = activePath
-            let fetched = await Task.detached(priority: .userInitiated) {
-                db.fetchTracks(inFolder: target, recursive: true)
-            }.value
-            loadedFolderTracks = fetched
-        }
     }
 
     private func subfolderChip(label: String, active: Bool, action: @escaping () -> Void) -> some View {

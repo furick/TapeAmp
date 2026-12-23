@@ -2,7 +2,7 @@
 
 - **Branch**: `feat/v2.3-dual-window-and-retro-plates`
 - **Platform**: macOS 14.0+ (`arm64` Apple Silicon), SwiftPM + Homebrew (`ffmpeg`, `libsoxr`, `libssh`)
-- **Latest Verification**: `swift build --disable-sandbox -c release` (0 errors) · `TapeAmpTestsRunner` **`33 passed, 0 failed`** (`46.1 MB` RSS) · `./dist/TapeAmp.app` (`87M`, 65 relocated dylibs, ad-hoc signed, `0.0%` idle CPU)
+- **Latest Verification**: `swift build --disable-sandbox -c release` (0 errors, 0 warnings in `TapeAmpApp` & `TapeAmpSources`) · `TapeAmpTestsRunner` **`34 passed, 0 failed`** (`48.5 MB` RSS) · `TapeAmpBenchmark` (0 regression) · `./dist/TapeAmp.app` (`90M`, 64 relocated dylibs, all 8 HD skin plates + 6,006 AutoEQ catalog bundled, ad-hoc signed, `codesign --verify --deep --strict` passed)
 
 ---
 
@@ -24,26 +24,27 @@
   - 220ms local-write echo suppression + 260ms final reconciliation + 220ms post-switch settle + foreground re-sync + native hardware mute (`toggleMute()` preserves `VirtualMainVolume` for F10 parity).
   - Full-travel knob geometry (`knobX = clamped * (w - knobD)`) and `NonWindowDraggableHorizontalSliderOverlay` (`mouseDownCanMoveWindow = false`) across HiFi Dual-VU, Walkman 3D, CD Player, and Modern skins.
 
-### C. Unified 9-Skin Architecture, Option 2A Borderless Hardware & Winamp 6-Module Dock
-1. **Skin Lineup & Explicit Day/Night Capability (`SkinSystem.swift`, `TapeAmpStore.swift`)**:
-   - **2 Modern Single-Window Skins**: `液态琉璃` (`supportsAppearanceMode = true`) & `封面流光` — QQ-Music-style unified window with bottom dock, click-cover immersive player, and right slide-over Queue/Comments drawers.
-   - **6 Borderless Floating Hardware Skins (Option 2A)**: `HiFi 双 VU 功放`, `Walkman 磁带机` (`日/夜`), `经典 CD 唱机` (`日/夜`), `GBC 浅紫彩透`, `GB Pocket 绿薄机`, `GB DMG-01 砖头灰`.
-   - **1 Classic Multi-Window Skin**: `Winamp 复古` (6 independent borderless magnetically-docked modules).
-2. **Option 2A Horizontal Full-Height Dual-Column Companion Console (`HardwareMaterialKit.swift`, `PlayerDeckRootView.swift`, `FloatingWindowsAndApp.swift`, `LibraryWindowView.swift`, `LibraryBrowserViews.swift`)**:
+### C. Headless Skin Engine, 11 Independent Skins, Option 2A Borderless Hardware & Winamp 6-Module Dock
+1. **3-Layer Headless Skin Engine (`Sources/TapeAmpApp/SkinEngine/`)**:
+   - **Core (`SkinEngine/Core/`)**: `DeckCommandBus` (unified semantic playback/volume/library/EQ actions), `MediaSwapCoordinator` (unified `idle -> ejecting -> inserting -> seated` swap state machine + auto-fading volume OSD), `LibrarySessionController` (shared cached search/filter/drill-down/playlist controller powering BOTH `LibraryWindowView` and `WinampMediaLibraryView` with O(1) dirty sync), `TapeAmpSkinManifest` & `SkinRegistry` (central 11-skin manifest registry eliminating scattered `switch activeSkin` glue).
+   - **Headless Primitives (`SkinEngine/Primitives/`)**: `ProgressControlSlot`, `VolumeControlSlot`, unified `.deckContextMenu(store:)` (zero in-skin family switchers), and `HardwarePlateCanvas` supporting both `.overlay` (GB / CD) and `.cutoutWindow` (Walkman transparent recessed cassette bay) modes plus a single shared `⌥⌘D` coordinate calibration inspector (`PlateCalibrationController` + `.plateCalibrationSupport(...)`).
+2. **11 Independent Top-Level Skins (Zero In-Skin Family Switchers · `Sources/TapeAmpApp/Skins/<Skin>/`)**:
+   - **2 Modern Single-Window Skins**: `液态琉璃` (`LiquidGlassSkinManifest`, `supportsAppearanceMode = true`) & `封面流光` (`AmbientGlowSkinManifest`).
+   - **8 Borderless Floating Hardware Skins (Option 2A Companion Console)**: `HiFi 双 VU 功放` (`HiFiStudioSkinManifest` + `HiFiMiniDeckView`), `Walkman 磁带机` (`WalkmanSkinManifest` — pixel-locked Day Silver-Blue & Night Black-Gold HD alpha-cutout plates), `MUJI 壁挂 CD` (`CDMujiSkinManifest`), `Discman 随身 CD` (`CDDiscmanSkinManifest`), `CD100 1982 台机` (`CD100SkinManifest`), `GB DMG-01 砖头灰` (`GBDMG01SkinManifest`), `GB Pocket 绿薄机` (`GBPocketSkinManifest`), `GBC 浅紫彩透` (`GBCAtomicPurpleSkinManifest`). Legacy persisted `"经典 CD 唱机"` in `UserDefaults` migrates automatically via `cdPlayerStyle`.
+   - **1 Classic Multi-Window Skin**: `Winamp 复古` (`WinampSkinManifest` — 6 independent borderless magnetically-docked modules).
+3. **Option 2A Horizontal Full-Height Dual-Column Companion Console (`HardwareMaterialKit.swift`, `PlayerDeckRootView.swift`, `FloatingWindowsAndApp.swift`, `LibraryWindowView.swift`, `LibraryBrowserViews.swift`)**:
    - Eliminated the floating vertical hinge (`HardwareHingeConnector`), replacing it with a clean **`12pt` architectural air gap** and **`16pt` shadow margin**.
    - Compact companion console matches each chassis height 1:1 (`316 × chassis.height`), displaying 7–9 full queue/lyrics/comments rows.
    - Toggling `[曲库 ●]` expands **horizontally** into an equal-height dual-column workbench:
      - **Left column (`266–300pt × full height`)**: Persistent live sub-screen (`[队列] [歌词] [热评]`) with **0% height compression / zero density jump**.
      - **Right column (`580–650pt+ × full height`)**: Machined `2pt` vertical seam, integrated Search/Filter/Scrape/Add-Folder bar, **`168pt` zero-truncation sidebar** (single-line `N 音源就绪`), **`104pt` non-truncating spec column**, and AppKit `mouseDownCanMoveWindow = false` corner resize grip.
    - **Solo Bare Hardware Mode**: Collapse via top-bezel `sidebar.right` button; restore via hover-revealed edge pull-tab (invisible at rest, zero dead width), `⌘L`, context menu, or clicking any hardware library trigger (top cartridge / Walkman `⏏` / CD tray double-click).
-3. **Per-Skin Craftsmanship & Dedicated Views**:
-   - **Game Boy 3D Molded Cartridges (`GBDMG01CartridgeCard.swift`, `GBPocketCartridgeCard.swift`, `GBCAtomicCartridgeCard.swift`)**: Shared `GameBoyCartridgeShape` (14.5%×10.5% top-right power-lock notch), 3-column vertical collector proportion (`0.88`), 0 Hz static molding (4 grip grooves, recessed pill nameplate, side grip channels, sunken glossy `ArtworkCache` sticker + vintage catalog stamp, bottom `▼` arrow, `-3pt` hover lift, external 2-line caption).
-     - `DMG-01` (`TAPE BOY` / `DMG-PCM`) & `GB Pocket` (`TAPE BOY POCKET` / `MGB-HIRES`): Both use authentic **warm-gray matte ABS** (`#E2DEC9 → #BCB7A8`).
-     - `GBC Atomic Purple` (`TAPE BOY COLOR` / `CGB-FLAC`): **Translucent smoked purple PC** (`#58448C → #36275E`) with static interior PCB silhouette, silver CR2025 coin-cell battery, and 18 gold edge-connector pins.
-   - **Classic CD Player (`CDPlayerSkinView.swift`)**: Rebuilt MUJI pull-cord with dedicated in-bounds layout slot (`zIndex(20)`) and AppKit `MUJIPullCordMouseCatcher` supporting both downward pull (≥14pt) and single-click tug; sub-pixel CoreGraphics calibration for Discman circular lid + non-wrapping LCD and CD100 metallic bevels.
-   - **Walkman 3D (`Walkman3DCassetteView.swift`)**: Flush `492 × 516` chassis alignment across all 4 colorways, side volume rocker repositioned clear of Solo pull-tab, 30 Hz `CGImage`/`CATextLayer` churn eliminated, strict 0 Hz idle guard.
-   - **HiFi Dual-VU (`HiFiStudioDeckView.swift`)**: `cornerRadius = 15` and dual-layer shadow parity with companion console, recessed `115×82` dual VU wells + `200×82` OLED, strict 0 Hz live/static VU view split.
-   - **Winamp 2.9 Classic Media Library (`WinampClassicModularSkin.swift`, `WinampMediaLibraryView.swift`)**: Upgraded `ML` to Winamp's **6th borderless magnetically-docked module** (`WinampModuleKind.mediaLibrary`, default `920×580`, min `720×440`) with 0pt edge snapping beside `MAIN/EQ/PL`, WindowShade roll-up bar, `///` resize grip, 0px CRT genre strip, phosphor-green monospace track table (`#00EE3C`) with cobalt-blue (`#0000C6`) selection & zero-lag double-click, 0px Albums/Artists grids, remote directory browser, and steel bottom bar (`[PLAY] [ENQUEUE] [+ PLAYLIST] [SCRAPE TAGS]`).
+4. **Per-Skin Craftsmanship & Dedicated Modules**:
+   - **Walkman HD Cutout Plate (`Skins/Walkman/WalkmanHDPlateView.swift`, `WalkmanCassetteBayView.swift`)**: Replaced legacy 2,149-line pure-code deck with two pixel-locked `669×702` HD alpha-cutout plates (`skin_walkman_day_shell.png` Silver-Blue Day `458 KB` & `skin_walkman_night_shell.png` Black-Gold Night `482 KB`), recessed mechanical chamber behind the transparent cutout window, rotating twin tape spools with real constant-area progress reel radius (strict 0 Hz idle guard), `MediaSwapCoordinator` cassette swap, diagonal glass reflection, invisible tactile hotspots, right-side volume rocker (+ scroll wheel), and matched `WalkmanHDMiniPlayerView`.
+   - **3 Independent CD Skins (`Skins/CDMuji/`, `Skins/CDDiscman/`, `Skins/CD100/`, `Skins/CDShared/`)**: Split legacy 3,322-line `CDPlayerSkinView.swift` into 3 standalone machines with zero family switchers — preserving MUJI pull-cord (`CDMujiPullCordMouseCatcher` drag ≥14pt + single-click tug), Discman 3D `-106°` frosted lid + blue laser optics + curved LCD, and CD100 3D smoked top lid + clickable 15-LED emerald track matrix.
+   - **Game Boy 3D Molded Cartridges (`GBDMG01CartridgeCard.swift`, `GBPocketCartridgeCard.swift`, `GBCAtomicCartridgeCard.swift`, dispatched via `SkinRegistry.makeAlbumCardView`)**: Shared `GameBoyCartridgeShape`, 0 Hz static molding (warm-gray ABS for DMG-01/Pocket; translucent smoked-purple PC with PCB/CR2025/gold pins for GBC); all 3 handheld views stripped of duplicated menus/timers/calibration bars and family switchers.
+   - **HiFi Dual-VU (`HiFiStudioDeckView.swift`, `Skins/HiFiStudio/`)**: `cornerRadius = 15`, recessed dual VU wells + OLED, strict 0 Hz live/static VU split, plus new matched `HiFiMiniDeckView`.
+   - **Winamp 2.9 Classic 6-Module Dock (`WinampClassicModularSkin.swift`, `WinampMediaLibraryView.swift`, `Skins/Winamp/`)**: 6 borderless magnetically-docked modules (`MAIN/EQ/PL/ART/LRC/ML`, 0pt snapping, WindowShade roll-up, `///` resize grip), with `WinampMediaLibraryView` migrated onto shared `LibrarySessionController` (eliminating O(N) search re-computation on volume drags).
 
 ---
 
@@ -63,5 +64,32 @@ open ./dist/TapeAmp.app
 
 1. **Interactive Visual Walkthrough on Secondary / External Displays**: Spot-check Option 2A expanded width scaling (`<= 1460pt`, `1512pt`, `>= 1640pt`), Winamp 6-module magnetic docking & WindowShade across displays, and all 3 Game Boy cartridge walls (`DMG-01`, `GB Pocket`, `GBC`) with real artwork libraries.
 2. **Optional Additional Protocol Tests**: WebDAV, S3/OSS/R2, or Cloud Drive JS plugins (Aliyun / Quark / Baidu) when test endpoints are available.
-3. **Swift 6 Cleanliness**: Clean up the pre-existing `EQPresetRepository.swift:471` `brandAliases` nonisolated actor warning before merging `feat/v2.3-dual-window-and-retro-plates` into `main`.
-4. **Release Prep**: Final PR review and merge of `feat/v2.3-dual-window-and-retro-plates` -> `main`.
+3. **Swift 6 Cleanliness**: ✅ Done — resolved `EQPresetRepository.swift` (`nonisolated brandAliases`) and `TapeAmpSources` `NSLock`-in-`async` Swift 6 warnings (`0` warnings in `TapeAmpApp` & `TapeAmpSources`).
+4. **Headless Skin Engine & Walkman HD Cutout Plates**: ✅ Done — rebuilt skin layer onto 3-layer Headless Skin Engine (`SkinEngine/Core/`: `DeckCommandBus`, `MediaSwapCoordinator`, `LibrarySessionController`, `TapeAmpSkinManifest`, `SkinRegistry`; `SkinEngine/Primitives/`: `ProgressControlSlot`, `VolumeControlSlot`, `DeckContextMenuModifier`, `HardwarePlateCanvas` with `.overlay` & `.cutoutWindow` modes + shared `⌥⌘D` calibration); split legacy CD & GB family switchers into **11 independent top-level skins** (`Skins/<Skin>/`), migrated both `LibraryWindowView` & `WinampMediaLibraryView` onto `LibrarySessionController`, and replaced pure-code Walkman with pixel-locked Day Silver-Blue & Night Black-Gold HD alpha-cutout plates (`skin_walkman_day_shell.png` / `skin_walkman_night_shell.png`, `669×702`) + recessed rotating dual-spool cassette bay.
+5. **Release Prep**: Visual walkthrough on Walkman HD Day/Night cutout & 11 independent skins, then final PR review and merge of `feat/v2.3-dual-window-and-retro-plates` -> `main`.
+
+---
+
+## 4. Frozen Backlog for Next Iteration (v2.4 — EQ UX Simplification & Multi-Dimensional Tuning)
+
+> **Status**: Frozen as next-iteration backlog (2026-12-23). Do **not** alter current v2.3 EQ implementation before v2.3 stabilization/merge; carry these product & DSP directions into v2.4 design review.
+
+### A. EQ Information Architecture & Beginner Simplification (Simple Pick vs. Pro Console)
+- **3-Rail Visual Separation (QQ-Music-inspired low-density layout)**:
+  - Keep a single minimal header (`总开关` + concise 1-line active summary such as `AirPods Pro 2 + 清澈人声` / `原声直通` + lightweight share/QR entry).
+  - Split the EQ sheet into 3 distinct left-rail icon tabs with generous whitespace and live per-tab active indicator dots + 2-word status labels (eliminating stacking ambiguity):
+    1. **`推荐音效` (Beginner Pick Mode — zero sliders/Hz)**: 2×4 or 2×5 visual mood/style tiles (`原味` / `均衡耐听` / `清澈人声` / `超重低音` / `温暖放松` / `自然声场` / `深夜小声` / `随曲风适配`) + 2-column "我的与社区音效" list with direct one-click `使用` and `+ 粘贴分享码 / 扫码`.
+    2. **`设备适配` (Independent Hardware Baseline)**: Clean `[耳机]` / `[音箱]` top cards + automatic fuzzy match of currently connected macOS Bluetooth/USB headphone (one-click enable at comfortable ~80% default strength) + Chinese/English alias search (`森海/大法/水月雨/苹果`) + collapsed strength slider & per-device auto-switch toggle.
+    3. **`专业调音` (Pro Console)**: Clean 10-band vertical sliders, optional expandable real-time dual response curve, **"按住对比原声" (Hold-to-Bypass A/B)** button, channel balance, DSP precision settings, and community feed management.
+  - **Clear Stacking Rule**: `设备适配` acts as an independent hardware baseline that stacks cleanly with either `推荐音效` or `专业调音` (which cleanly alternate on the subjective layer; switching back from Pro never silently overwrites custom tuning).
+
+### B. Multi-Dimensional Tuning & Perceptual Features (Orthogonal 4-Layer Pipeline)
+- **Perceptual Semantic Sliders (HiBy MSEB-style)**: 5 plain-language sliders (`音色冷暖` / `低音弹性` / `人声远近` / `齿音柔化` / `空气感`) mapped to multi-band 64-bit PEQ filters as intuitive fine-tuning on top of style presets, exportable via `tapeamp-eq://` share code & QR card.
+- **30-Second Blind A/B Taste Calibration (SoundID-style)**: 6-round blind A/B listening wizard using the currently playing track to synthesize a personalized taste curve automatically.
+- **Orthogonal Spatial & Low-Volume Comfort Modules**:
+  - **Natural Headphone Crossfeed (`bs2b`)**: Reduce in-head listening fatigue on long headphone sessions.
+  - **Dynamic Equal-Loudness Compensation (`ISO 226` / "深夜小声听")**: Automatically boost sub-bass/air gently at low listening volumes (<~35%) and fade to 0 dB at normal volumes, paired with ReplayGain leveling.
+  - **Optional Restrained Analog Warmth (`Tape Warmth`)**: Strictly opt-in subtle analog saturation, 100% bypassed in Pure Direct.
+- **Optional Gentle Auto-Genre Adaptation & Content Binding**:
+  - Default-off `随曲风温和适配` leveraging normalized Chinese library genres, constrained to moderate 40%–60% weighting + 300 ms smooth biquad coefficient interpolation + ReplayGain leveling to prevent clicks and loudness jumps.
+  - Explicit priority order: `Album / Playlist custom binding (via library context menu) > Auto-Genre (when enabled & valid tag) > Global style`, stacked cleanly above active `deviceUID` hardware calibration.

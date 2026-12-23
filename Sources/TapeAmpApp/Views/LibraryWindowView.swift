@@ -25,14 +25,57 @@ public struct LibraryWindowView: View {
     public let presentation: LibraryPresentationMode
     @Environment(\.colorScheme) private var systemColorScheme
 
-    @State private var selectedAlbum: AlbumSummary?
-    @State private var selectedArtist: ArtistSummary?
+    @StateObject private var session = LibrarySessionController()
     @State private var showSkinPopover: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     public init(store: TapeAmpStore, presentation: LibraryPresentationMode = .modernMainWindow) {
         self.store = store
         self.presentation = presentation
+    }
+
+    private struct LibrarySessionSyncKey: Equatable {
+        let destination: SidebarDestination
+        let searchQuery: String
+        let libraryDataRevision: UInt64
+        let tracksCount: Int
+        let firstTrackID: String?
+        let lastTrackID: String?
+        let allFilteredCount: Int
+        let firstAllFilteredID: String?
+        let albumsCount: Int
+        let firstAlbumID: String?
+        let lastAlbumID: String?
+        let artistsCount: Int
+        let firstArtistID: String?
+        let lastArtistID: String?
+        let historyCount: Int
+        let firstHistoryID: Int64?
+        let lastHistoryID: Int64?
+        let totalDurationSeconds: Double
+    }
+
+    private var sessionSyncKey: LibrarySessionSyncKey {
+        LibrarySessionSyncKey(
+            destination: store.destination,
+            searchQuery: store.searchQuery,
+            libraryDataRevision: store.libraryDataRevision,
+            tracksCount: store.tracks.count,
+            firstTrackID: store.tracks.first?.id,
+            lastTrackID: store.tracks.last?.id,
+            allFilteredCount: store.allFilteredTracks.count,
+            firstAllFilteredID: store.allFilteredTracks.first?.id,
+            albumsCount: store.albums.count,
+            firstAlbumID: store.albums.first?.id,
+            lastAlbumID: store.albums.last?.id,
+            artistsCount: store.artists.count,
+            firstArtistID: store.artists.first?.id,
+            lastArtistID: store.artists.last?.id,
+            historyCount: store.playHistory.count,
+            firstHistoryID: store.playHistory.first?.id,
+            lastHistoryID: store.playHistory.last?.id,
+            totalDurationSeconds: store.stats.totalDurationSeconds
+        )
     }
 
     private var effectiveColorScheme: ColorScheme {
@@ -52,30 +95,11 @@ public struct LibraryWindowView: View {
     }
 
     private var sidebarHeaderTitle: String {
-        switch store.activeSkin {
-        case .liquidGlass: return "TapeAmp"
-        case .ambientGlow: return "TapeAmp · 封面流光"
-        case .hifiStudio: return "HI-FI 曲库"
-        case .cassetteDeck: return "WALKMAN 磁带库"
-        case .cdPlayer: return "CD 唱片库"
-        case .gbcAtomicPurple: return "GBC 卡带库"
-        case .gbPocketGreen: return "GB POCKET 曲库"
-        case .gbDMG01: return "DMG-01 曲库"
-        case .winampClassic: return "WINAMP · ML"
-        }
+        SkinRegistry.shared.descriptor(for: store.activeSkin).sidebarTitle
     }
 
     private var currentVisibleTracks: [TrackRecord] {
-        switch store.destination {
-        case .allTracks:
-            return store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? store.allFilteredTracks
-                : store.tracks
-        case .playHistory:
-            return store.playHistory.map(\.track)
-        default:
-            return store.tracks
-        }
+        session.visibleTracks
     }
 
     @ViewBuilder
@@ -142,7 +166,7 @@ public struct LibraryWindowView: View {
                             topHeaderView
                         }
 
-                        if (store.destination == .albums || store.destination == .allTracks) && selectedAlbum == nil {
+                        if (store.destination == .albums || store.destination == .allTracks) && session.selectedAlbum == nil {
                             genreAndFocusStrip
                         }
 
@@ -190,6 +214,15 @@ public struct LibraryWindowView: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(keyboardShortcutsLayer)
+        .onAppear {
+            session.syncWithStore(store)
+        }
+        .onChange(of: sessionSyncKey) { _, _ in
+            session.syncWithStore(store)
+        }
+        .onDisappear {
+            session.cancelAllTasks()
+        }
         .onChange(of: store.searchFocusToken) { _, _ in
             if !(presentation == .modernMainWindow && store.showImmersiveView) {
                 isSearchFocused = true
@@ -203,6 +236,21 @@ public struct LibraryWindowView: View {
                 showSkinPopover.toggle()
             }
             store.showFilterPopover = false
+        }
+        .alert("重命名歌单", isPresented: $session.isRenamePlaylistPresented) {
+            TextField("歌单名称", text: $session.renamePlaylistDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                session.commitRenamePlaylist()
+            }
+        }
+        .alert("清空历史播放记录？", isPresented: $session.isClearHistoryConfirmPresented) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空", role: .destructive) {
+                session.confirmClearHistory()
+            }
+        } message: {
+            Text("仅清除历史播放列表，不会删除本地音频文件或影响红心收藏。")
         }
 
         if presentation == .winampStandalone {
@@ -233,10 +281,10 @@ public struct LibraryWindowView: View {
                     }
                 } else if !store.selectedTrackIDs.isEmpty {
                     store.clearTrackSelection()
+                } else if session.isDrilledDown {
+                    session.clearDrillDown()
                 } else if presentation == .attachedHardwareWing && store.isHardwareLibraryExpanded {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        store.isHardwareLibraryExpanded = false
-                    }
+                    store.commandBus.closeLibrary()
                 }
             }
             .keyboardShortcut(.escape, modifiers: [])
@@ -424,6 +472,15 @@ public struct LibraryWindowView: View {
 
                         ForEach(store.playlists) { pl in
                             sidebarRow(pl.name, icon: "music.note", dest: .playlist(pl.id), badge: "\(pl.trackCount)")
+                                .contextMenu {
+                                    Button("重命名歌单…") {
+                                        session.openRenamePlaylist(pl)
+                                    }
+                                    Divider()
+                                    Button("删除歌单", role: .destructive) {
+                                        session.deletePlaylist(id: pl.id)
+                                    }
+                                }
                         }
                         ForEach(store.smartPlaylists) { sp in
                             sidebarRow(sp.name, icon: "sparkles", dest: .smartPlaylist(sp.id), iconColor: Color(hex: "#f59e0b"))
@@ -454,10 +511,10 @@ public struct LibraryWindowView: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
-                    Button(action: { store.showAudioSettingsSheet = true }) {
+                    Button(action: { store.commandBus.openEQ() }) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 10.5))
-                            .foregroundColor(store.isEQEnabled ? palette.accent : palette.secondaryText.opacity(0.8))
+                            .foregroundColor(store.commandBus.isEQEnabled ? palette.accent : palette.secondaryText.opacity(0.8))
                             .frame(width: 18, height: 18)
                             .contentShape(Rectangle())
                     }
@@ -498,10 +555,7 @@ public struct LibraryWindowView: View {
             active: store.destination == dest,
             palette: palette
         ) {
-            selectedAlbum = nil
-            selectedArtist = nil
-            store.destination = dest
-            store.reloadTracksForCurrentDestination()
+            session.selectDestination(dest)
         }
     }
 
@@ -510,8 +564,8 @@ public struct LibraryWindowView: View {
     private var currentHeaderTitle: String {
         switch store.destination {
         case .allTracks: return "全部歌曲"
-        case .albums: return selectedAlbum?.album ?? "专辑"
-        case .artists: return selectedArtist?.name ?? "艺术家"
+        case .albums: return session.selectedAlbum?.album ?? "专辑"
+        case .artists: return session.selectedArtist?.name ?? "艺术家"
         case .favorites: return "红心收藏"
         case .playHistory: return "历史播放"
         case .localFolder(let path):
@@ -542,7 +596,7 @@ public struct LibraryWindowView: View {
             Spacer()
 
             // Roon Focus Style Filter & Sort Popover Button
-            if (store.destination == .albums || store.destination == .allTracks) && selectedAlbum == nil {
+            if (store.destination == .albums || store.destination == .allTracks) && session.selectedAlbum == nil {
                 Button(action: {
                     store.showFilterPopover.toggle()
                     showSkinPopover = false
@@ -618,8 +672,7 @@ public struct LibraryWindowView: View {
             if presentation == .modernMainWindow {
                 // Skin Switcher Popover (⌘⇧T)
                 Button(action: {
-                    showSkinPopover.toggle()
-                    store.showFilterPopover = false
+                    store.commandBus.openSkinSwitcher()
                 }) {
                     HStack(spacing: 5) {
                         Image(systemName: "paintpalette")
@@ -644,7 +697,7 @@ public struct LibraryWindowView: View {
                     }
                 }
 
-                Button(action: { store.onToggleMiniPlayer?() }) {
+                Button(action: { store.commandBus.toggleMiniPlayer() }) {
                     Image(systemName: "pip")
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.secondaryText)
@@ -658,9 +711,7 @@ public struct LibraryWindowView: View {
             } else if presentation == .attachedHardwareWing {
                 // Fold hardware library wing back cleanly into the compact hardware deck
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        store.isHardwareLibraryExpanded = false
-                    }
+                    store.commandBus.closeLibrary()
                 }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.right.to.line")
@@ -780,34 +831,33 @@ public struct LibraryWindowView: View {
         let compactTables = (presentation == .attachedHardwareWing)
         switch store.destination {
         case .allTracks:
-            let list = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? store.allFilteredTracks
-                : store.tracks
+            let list = session.visibleTracks
             if list.isEmpty && store.watchedFolders.isEmpty && store.remoteSources.isEmpty {
                 emptyOnboardingLibraryView
             } else {
                 TrackListTableView(store: store, tracks: list, palette: palette, compact: compactTables)
             }
         case .albums:
-            AlbumWallView(store: store, palette: palette, selectedAlbum: $selectedAlbum, compact: compactTables)
+            AlbumWallView(store: store, session: session, palette: palette, compact: compactTables)
         case .artists:
-            ArtistBrowserView(store: store, palette: palette, selectedArtist: $selectedArtist, compact: compactTables)
+            ArtistBrowserView(store: store, session: session, palette: palette, compact: compactTables)
         case .favorites:
+            let favTracks = session.visibleTracks
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(hex: "#f43f5e"))
-                    Text("红心收藏 · \(store.tracks.count) 首")
+                    Text("红心收藏 · \(favTracks.count) 首")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(palette.secondaryText)
 
                     Spacer()
 
-                    if !store.tracks.isEmpty {
+                    if !favTracks.isEmpty {
                         Button(action: {
-                            if let first = store.tracks.first {
-                                store.playTrack(first, inQueue: store.tracks)
+                            if let first = favTracks.first {
+                                store.commandBus.playTrack(first, inQueue: favTracks)
                             }
                         }) {
                             Label("播放全部", systemImage: "play.fill")
@@ -817,19 +867,19 @@ public struct LibraryWindowView: View {
                         .tint(palette.accent)
                         .controlSize(.small)
 
-                        SongPageScrapeButton(store: store, tracks: store.tracks)
+                        SongPageScrapeButton(store: store, tracks: favTracks)
                     }
                 }
                 .padding(.horizontal, compactTables ? 16 : 24)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
 
-                TrackListTableView(store: store, tracks: store.tracks, palette: palette, compact: compactTables)
+                TrackListTableView(store: store, tracks: favTracks, palette: palette, compact: compactTables)
             }
         case .playHistory:
-            PlayHistoryView(store: store, palette: palette, compact: compactTables)
+            PlayHistoryView(store: store, session: session, palette: palette, compact: compactTables)
         case .localFolder(let path):
-            LocalFolderBrowserView(store: store, rootFolderPath: path, palette: palette, compact: compactTables)
+            LocalFolderBrowserView(store: store, session: session, rootFolderPath: path, palette: palette, compact: compactTables)
         case .remoteSource(let sid):
             if let src = store.remoteSources.first(where: { $0.id == sid }) {
                 RemoteSourceBrowserView(store: store, sourceConfig: src, palette: palette)
@@ -846,10 +896,10 @@ public struct LibraryWindowView: View {
             }
         case .playlist(let pid):
             let pl = store.playlists.first(where: { $0.id == pid })
-            PlaylistDetailView(store: store, playlist: pl, smartPlaylist: nil, tracks: store.tracks, palette: palette, compact: compactTables)
+            PlaylistDetailView(store: store, session: session, playlist: pl, smartPlaylist: nil, tracks: session.visibleTracks, palette: palette, compact: compactTables)
         case .smartPlaylist(let spid):
             let sp = store.smartPlaylists.first(where: { $0.id == spid })
-            PlaylistDetailView(store: store, playlist: nil, smartPlaylist: sp, tracks: store.tracks, palette: palette, compact: compactTables)
+            PlaylistDetailView(store: store, session: session, playlist: nil, smartPlaylist: sp, tracks: session.visibleTracks, palette: palette, compact: compactTables)
         }
     }
 
@@ -908,7 +958,7 @@ public struct LibraryWindowView: View {
 
             Spacer()
 
-            Button(action: playSelectedTracks) {
+            Button(action: { session.playVisibleTracks() }) {
                 Label("播放", systemImage: "play.fill")
             }
             .buttonStyle(.bordered)
@@ -916,14 +966,14 @@ public struct LibraryWindowView: View {
             .controlSize(.small)
 
             Button("+ 加入歌单") {
-                store.addToPlaylistTrackIDs = Array(store.selectedTrackIDs)
+                session.addVisibleTracksToPlaylist()
             }
             .buttonStyle(.bordered)
             .tint(.white)
             .controlSize(.small)
 
             Button("批量刮削标签") {
-                store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
+                session.scrapeVisibleTracks()
             }
             .buttonStyle(.borderedProminent)
             .tint(palette.accent)
@@ -944,25 +994,6 @@ public struct LibraryWindowView: View {
         .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
         .padding(.horizontal, 24)
         .padding(.bottom, 12)
-    }
-
-    private func playSelectedTracks() {
-        let selectedSet = store.selectedTrackIDs
-        let ordered = currentVisibleTracks.filter { selectedSet.contains($0.id) }
-        if let first = ordered.first {
-            store.playTrack(first, inQueue: ordered)
-            return
-        }
-        let ids = Array(selectedSet)
-        let db = store.database
-        Task.detached(priority: .userInitiated) { [store] in
-            let fetched = db.fetchTracksWithLyrics(ids: ids)
-            await MainActor.run {
-                if let first = fetched.first {
-                    store.playTrack(first, inQueue: fetched)
-                }
-            }
-        }
     }
 }
 
@@ -997,6 +1028,7 @@ public struct LibrarySlimStatusBar: View {
     }
 
     public var body: some View {
+        let bus = store.commandBus
         VStack(spacing: 0) {
             // Top-edge draggable progress hairline (isolated clock observer)
             DockScrubberBar(
@@ -1007,7 +1039,7 @@ public struct LibrarySlimStatusBar: View {
                 restingThickness: 2.5,
                 hoveredThickness: 4.5
             ) { targetSec in
-                store.seek(to: targetSec)
+                bus.seek(to: targetSec)
             }
 
             HStack(spacing: 14) {
@@ -1072,7 +1104,7 @@ public struct LibrarySlimStatusBar: View {
                                 .lineLimit(1)
 
                             if let track = store.currentTrack {
-                                Button(action: { store.toggleFavorite(for: track) }) {
+                                Button(action: { bus.toggleFavorite(for: track) }) {
                                     Image(systemName: track.isFavorite ? "heart.fill" : "heart")
                                         .font(.system(size: 12.5))
                                         .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : palette.secondaryText)
@@ -1106,17 +1138,17 @@ public struct LibrarySlimStatusBar: View {
                     DockTimeReadout(clock: store.clock, showDuration: false, color: palette.secondaryText)
                         .frame(width: 36, alignment: .trailing)
 
-                    Button(action: { store.isShuffled.toggle() }) {
+                    Button(action: { bus.toggleShuffle() }) {
                         Image(systemName: "shuffle")
                             .font(.system(size: 11.5))
-                            .foregroundColor(store.isShuffled ? palette.accent : palette.secondaryText)
+                            .foregroundColor(bus.isShuffled ? palette.accent : palette.secondaryText)
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(store.isShuffled ? "关闭随机播放" : "开启随机播放")
+                    .help(bus.isShuffled ? "关闭随机播放" : "开启随机播放")
 
-                    Button(action: { store.playPreviousTrack() }) {
+                    Button(action: { bus.previousTrack() }) {
                         Image(systemName: "backward.fill")
                             .font(.system(size: 14))
                             .foregroundColor(palette.primaryText)
@@ -1126,8 +1158,8 @@ public struct LibrarySlimStatusBar: View {
                     .buttonStyle(.plain)
                     .help("上一曲")
 
-                    Button(action: { store.togglePlayPause() }) {
-                        Image(systemName: store.playbackState == .playing ? "pause.circle.fill" : "play.circle.fill")
+                    Button(action: { bus.playPause() }) {
+                        Image(systemName: bus.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                             .font(.system(size: 34))
                             .foregroundColor(palette.accent)
                             .contentShape(Circle())
@@ -1135,7 +1167,7 @@ public struct LibrarySlimStatusBar: View {
                     .buttonStyle(.plain)
                     .help("播放 / 暂停")
 
-                    Button(action: { store.playNextTrack() }) {
+                    Button(action: { bus.nextTrack() }) {
                         Image(systemName: "forward.fill")
                             .font(.system(size: 14))
                             .foregroundColor(palette.primaryText)
@@ -1145,15 +1177,15 @@ public struct LibrarySlimStatusBar: View {
                     .buttonStyle(.plain)
                     .help("下一曲")
 
-                    Button(action: { store.cycleRepeatMode() }) {
-                        Image(systemName: store.repeatMode.icon)
+                    Button(action: { bus.cycleRepeatMode() }) {
+                        Image(systemName: bus.repeatMode.icon)
                             .font(.system(size: 11.5))
-                            .foregroundColor(store.repeatMode == .off ? palette.secondaryText : palette.accent)
+                            .foregroundColor(bus.repeatMode == .off ? palette.secondaryText : palette.accent)
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("循环模式：\(store.repeatMode.rawValue)")
+                    .help("循环模式：\(bus.repeatMode.rawValue)")
 
                     DockTimeReadout(clock: store.clock, showDuration: true, color: palette.secondaryText)
                         .frame(width: 36, alignment: .leading)
@@ -1166,11 +1198,10 @@ public struct LibrarySlimStatusBar: View {
                     CompactEQPillButton(store: store, accent: palette.accent, isLight: palette.isLight)
 
                     DockVolumeControlView(
-                        volume: Binding(get: { store.volume }, set: { store.setVolume($0) }),
+                        store: store,
                         accent: palette.accent,
                         secondaryText: palette.secondaryText,
-                        sliderWidth: 74,
-                        onToggleMute: { store.toggleMute() }
+                        sliderWidth: 74
                     )
 
                     DesktopLyricsBadgeButton(
@@ -1206,7 +1237,9 @@ public struct LibrarySlimStatusBar: View {
     }
 
     private func handleCoverTap() {
-        if isModernSingleWindow {
+        if store.activeSkin.isModernDeck {
+            store.commandBus.openImmersiveLyrics()
+        } else if isModernSingleWindow {
             withAnimation(.easeInOut(duration: 0.24)) {
                 store.showImmersiveView = true
             }

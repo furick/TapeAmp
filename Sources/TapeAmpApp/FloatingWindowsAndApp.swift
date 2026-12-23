@@ -108,6 +108,19 @@ private struct DesktopLyricsOverlayView: View {
 
 public struct MiniPlayerContentView: View {
     @ObservedObject var store: TapeAmpStore
+
+    public init(store: TapeAmpStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        SkinRegistry.shared.descriptor(for: store.activeSkin).makeMiniView(store)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+public struct ModernMiniCapsuleView: View {
+    @ObservedObject var store: TapeAmpStore
     @Environment(\.colorScheme) private var systemColorScheme
 
     public init(store: TapeAmpStore) {
@@ -115,28 +128,7 @@ public struct MiniPlayerContentView: View {
     }
 
     public var body: some View {
-        switch store.activeSkin {
-        case .cassetteDeck:
-            PalmWalkmanMiniView(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .cdPlayer:
-            CDMiniPlayerView(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .gbcAtomicPurple:
-            GBCMiniHandheldView(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .gbPocketGreen:
-            GBPocketMiniHandheldView(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .gbDMG01:
-            GBDMGMiniHandheldView(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .winampClassic:
-            WinampDeckView(store: store, shadeMode: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        default:
-            modernMiniCapsule
-        }
+        modernMiniCapsule
     }
 
     private var modernMiniCapsule: some View {
@@ -524,7 +516,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             case .liquidGlass, .ambientGlow: return .modern
             case .hifiStudio: return .hifi
             case .cassetteDeck: return .walkman
-            case .cdPlayer: return .cdPlayer
+            case .cdMuji, .cdDiscman, .cd100: return .cdPlayer
             case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return .handheld
             case .winampClassic: return .winamp
             }
@@ -1120,21 +1112,11 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         return r
     }
 
-    // MARK: - Single-Window Smooth Mini-Mode Morph (All 9 Skins!)
+    // MARK: - Single-Window Smooth Mini-Mode Morph (All 11 Skins!)
 
     private func preferredMiniSize(for skin: SkinKind) -> NSSize {
-        switch skin {
-        case .cassetteDeck:
-            return NSSize(width: 344, height: 192)
-        case .cdPlayer:
-            return NSSize(width: 468, height: 84)
-        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
-            return NSSize(width: 266, height: 446)
-        case .winampClassic:
-            return NSSize(width: 412, height: 26)
-        default:
-            return NSSize(width: 468, height: 82)
-        }
+        let sz = SkinRegistry.shared.descriptor(for: skin).miniWindowSize
+        return NSSize(width: sz.width, height: sz.height)
     }
 
     public func toggleMiniMode() {

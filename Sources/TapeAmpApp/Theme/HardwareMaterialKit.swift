@@ -163,91 +163,90 @@ public struct HardwareMaterialProfile: Sendable {
                 isShellLight: false
             )
 
-        case .cdPlayer:
-            switch cdPlayerStyle {
-            case .muji:
-                return HardwareMaterialProfile(
-                    isHardware: true,
-                    texture: .matteABS,
-                    shellBase: Color(hex: "#F3F1EC"),
-                    shellSecondary: Color(hex: "#E6E3DC"),
-                    shellTopBevel: Color.white.opacity(0.85),
-                    shellBottomShadow: Color.black.opacity(0.14),
-                    seamColor: Color.black.opacity(0.12),
-                    bezelDarkFrame: Color(hex: "#D5D1C8"),
-                    screenBg: Color(hex: "#FAF9F6"),
-                    screenSidebarBg: Color(hex: "#EFECE5"),
-                    screenPrimaryText: Color(hex: "#1E293B"),
-                    screenSecondaryText: Color(hex: "#64748B"),
-                    screenActiveBg: Color(hex: "#D97706").opacity(0.16),
-                    screenActiveText: Color(hex: "#B45309"),
-                    isLCDMonochrome: false,
-                    lcdPixelGridOpacity: 0,
-                    keycapBg: Color(hex: "#FAF8F4"),
-                    keycapActiveBg: Color(hex: "#EAE6DD"),
-                    keycapText: Color(hex: "#475569"),
-                    keycapActiveText: Color(hex: "#0F172A"),
-                    keycapBorder: Color.black.opacity(0.14),
-                    ledAccent: Color(hex: "#D97706"),
-                    toggleLedAccent: Color(hex: "#D97706"),
-                    isShellLight: true
-                )
-            case .cd100:
-                // 1982 Champagne Brushed-Silver Aluminum + Crisp Dark Glass Emerald VFD Screen
-                return HardwareMaterialProfile(
-                    isHardware: true,
-                    texture: .brushedAluminum,
-                    shellBase: Color(hex: "#D8DCE2"),
-                    shellSecondary: Color(hex: "#C5CBD4"),
-                    shellTopBevel: Color.white.opacity(0.80),
-                    shellBottomShadow: Color(hex: "#7A8290").opacity(0.45),
-                    seamColor: Color(hex: "#64748B").opacity(0.35),
-                    bezelDarkFrame: Color(hex: "#2B313B"),
-                    screenBg: Color(hex: "#10171B"),
-                    screenSidebarBg: Color(hex: "#151F24"),
-                    screenPrimaryText: Color(hex: "#D1FAE5"),
-                    screenSecondaryText: Color(hex: "#6EE7B7").opacity(0.72),
-                    screenActiveBg: Color(hex: "#16A34A").opacity(0.28),
-                    screenActiveText: Color(hex: "#4ADE80"),
-                    isLCDMonochrome: false,
-                    lcdPixelGridOpacity: 0.025,
-                    keycapBg: Color(hex: "#E4E7EC"),
-                    keycapActiveBg: Color(hex: "#CBD2DC"),
-                    keycapText: Color(hex: "#334155"),
-                    keycapActiveText: Color(hex: "#0F172A"),
-                    keycapBorder: Color(hex: "#8A94A6").opacity(0.65),
-                    ledAccent: Color(hex: "#16A34A"),
-                    toggleLedAccent: Color(hex: "#22C55E"),
-                    isShellLight: true
-                )
-            case .discman:
-                return HardwareMaterialProfile(
-                    isHardware: true,
-                    texture: .brushedAluminum,
-                    shellBase: Color(hex: "#222732"),
-                    shellSecondary: Color(hex: "#181C24"),
-                    shellTopBevel: Color.white.opacity(0.16),
-                    shellBottomShadow: Color.black.opacity(0.55),
-                    seamColor: Color.white.opacity(0.10),
-                    bezelDarkFrame: Color(hex: "#0F131A"),
-                    screenBg: Color(hex: "#121721"),
-                    screenSidebarBg: Color(hex: "#181F2C"),
-                    screenPrimaryText: Color(hex: "#E2E8F0"),
-                    screenSecondaryText: Color(hex: "#94A3B8"),
-                    screenActiveBg: Color(hex: "#38BDF8").opacity(0.20),
-                    screenActiveText: Color(hex: "#38BDF8"),
-                    isLCDMonochrome: false,
-                    lcdPixelGridOpacity: 0.015,
-                    keycapBg: Color(hex: "#2B3240"),
-                    keycapActiveBg: Color(hex: "#1C222D"),
-                    keycapText: Color(hex: "#CBD5E1"),
-                    keycapActiveText: Color(hex: "#38BDF8"),
-                    keycapBorder: Color.white.opacity(0.14),
-                    ledAccent: Color(hex: "#38BDF8"),
-                    toggleLedAccent: Color(hex: "#38BDF8"),
-                    isShellLight: false
-                )
-            }
+        case .cdMuji:
+            return HardwareMaterialProfile(
+                isHardware: true,
+                texture: .matteABS,
+                shellBase: Color(hex: "#F3F1EC"),
+                shellSecondary: Color(hex: "#E6E3DC"),
+                shellTopBevel: Color.white.opacity(0.85),
+                shellBottomShadow: Color.black.opacity(0.14),
+                seamColor: Color.black.opacity(0.12),
+                bezelDarkFrame: Color(hex: "#D5D1C8"),
+                screenBg: Color(hex: "#FAF9F6"),
+                screenSidebarBg: Color(hex: "#EFECE5"),
+                screenPrimaryText: Color(hex: "#1E293B"),
+                screenSecondaryText: Color(hex: "#64748B"),
+                screenActiveBg: Color(hex: "#D97706").opacity(0.16),
+                screenActiveText: Color(hex: "#B45309"),
+                isLCDMonochrome: false,
+                lcdPixelGridOpacity: 0,
+                keycapBg: Color(hex: "#FAF8F4"),
+                keycapActiveBg: Color(hex: "#EAE6DD"),
+                keycapText: Color(hex: "#475569"),
+                keycapActiveText: Color(hex: "#0F172A"),
+                keycapBorder: Color.black.opacity(0.14),
+                ledAccent: Color(hex: "#D97706"),
+                toggleLedAccent: Color(hex: "#D97706"),
+                isShellLight: true
+            )
+
+        case .cd100:
+            // 1982 Champagne Brushed-Silver Aluminum + Crisp Dark Glass Emerald VFD Screen
+            return HardwareMaterialProfile(
+                isHardware: true,
+                texture: .brushedAluminum,
+                shellBase: Color(hex: "#D8DCE2"),
+                shellSecondary: Color(hex: "#C5CBD4"),
+                shellTopBevel: Color.white.opacity(0.80),
+                shellBottomShadow: Color(hex: "#7A8290").opacity(0.45),
+                seamColor: Color(hex: "#64748B").opacity(0.35),
+                bezelDarkFrame: Color(hex: "#2B313B"),
+                screenBg: Color(hex: "#10171B"),
+                screenSidebarBg: Color(hex: "#151F24"),
+                screenPrimaryText: Color(hex: "#D1FAE5"),
+                screenSecondaryText: Color(hex: "#6EE7B7").opacity(0.72),
+                screenActiveBg: Color(hex: "#16A34A").opacity(0.28),
+                screenActiveText: Color(hex: "#4ADE80"),
+                isLCDMonochrome: false,
+                lcdPixelGridOpacity: 0.025,
+                keycapBg: Color(hex: "#E4E7EC"),
+                keycapActiveBg: Color(hex: "#CBD2DC"),
+                keycapText: Color(hex: "#334155"),
+                keycapActiveText: Color(hex: "#0F172A"),
+                keycapBorder: Color(hex: "#8A94A6").opacity(0.65),
+                ledAccent: Color(hex: "#16A34A"),
+                toggleLedAccent: Color(hex: "#22C55E"),
+                isShellLight: true
+            )
+
+        case .cdDiscman:
+            return HardwareMaterialProfile(
+                isHardware: true,
+                texture: .brushedAluminum,
+                shellBase: Color(hex: "#222732"),
+                shellSecondary: Color(hex: "#181C24"),
+                shellTopBevel: Color.white.opacity(0.16),
+                shellBottomShadow: Color.black.opacity(0.55),
+                seamColor: Color.white.opacity(0.10),
+                bezelDarkFrame: Color(hex: "#0F131A"),
+                screenBg: Color(hex: "#121721"),
+                screenSidebarBg: Color(hex: "#181F2C"),
+                screenPrimaryText: Color(hex: "#E2E8F0"),
+                screenSecondaryText: Color(hex: "#94A3B8"),
+                screenActiveBg: Color(hex: "#38BDF8").opacity(0.20),
+                screenActiveText: Color(hex: "#38BDF8"),
+                isLCDMonochrome: false,
+                lcdPixelGridOpacity: 0.015,
+                keycapBg: Color(hex: "#2B3240"),
+                keycapActiveBg: Color(hex: "#1C222D"),
+                keycapText: Color(hex: "#CBD5E1"),
+                keycapActiveText: Color(hex: "#38BDF8"),
+                keycapBorder: Color.white.opacity(0.14),
+                ledAccent: Color(hex: "#38BDF8"),
+                toggleLedAccent: Color(hex: "#38BDF8"),
+                isShellLight: false
+            )
 
         case .cassetteDeck:
             if walkmanColorway.isDay {
@@ -1161,7 +1160,7 @@ public struct HardwareDualBayPeripheralView: View {
             .help(isLibOpen ? "收起右侧宽幅曲库工作台 (⌘L)" : "向右展开宽幅曲库工作台 (⌘L)")
 
             if isLibOpen {
-                Text(store.activeSkin.hardwareConsoleLabel(walkmanColorway: store.walkmanColorway, cdPlayerStyle: store.cdPlayerStyle))
+                Text(SkinRegistry.shared.descriptor(for: store.activeSkin).consoleLabel(store: store))
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .tracking(1.1)
                     .foregroundColor(mat.keycapText.opacity(0.68))
