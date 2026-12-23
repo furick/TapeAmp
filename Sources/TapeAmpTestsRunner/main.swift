@@ -728,7 +728,7 @@ func runV2Tests() async {
         try testOutputDeviceFollowSystemAndSeamlessSwitch()
     }
 
-    await runTest("Bundled 8 HD Hardware Skin Plates Integrity & Walkman Day/Night Cutout Alpha Verification") {
+    await runTest("Bundled 12 HD Hardware Skin Plates Integrity (Walkman Cutout + iPod Classic Pixel-Lock)") {
         try testBundledHardwareSkinPlatesIntegrity()
     }
 
@@ -2222,6 +2222,10 @@ func testBundledHardwareSkinPlatesIntegrity() throws {
     let expectedPlates = [
         "skin_walkman_day_shell.png",
         "skin_walkman_night_shell.png",
+        "skin_ipod_classic_silver_shell.png",
+        "skin_ipod_classic_black_shell.png",
+        "skin_ipod_nano_blue_shell.png",
+        "skin_ipod_shuffle_silver_shell.png",
         "skin_cd_muji_shell.png",
         "skin_cd_discman_shell.png",
         "skin_cd_100_shell.png",
@@ -2231,6 +2235,7 @@ func testBundledHardwareSkinPlatesIntegrity() throws {
     ]
 
     var walkmanSizes: [(Int, Int)] = []
+    var ipodClassicSizes: [(Int, Int)] = []
     for name in expectedPlates {
         let url = skinsDir.appendingPathComponent(name)
         try assertTrue(FileManager.default.fileExists(atPath: url.path), "Missing required HD plate: \(name)")
@@ -2238,11 +2243,14 @@ func testBundledHardwareSkinPlatesIntegrity() throws {
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             throw TestFailure(message: "Failed to decode HD skin plate PNG: \(name)")
         }
-        try assertTrue(cg.width >= 500 && cg.height >= 500, "Plate \(name) too low-res: \(cg.width)x\(cg.height)")
+        try assertTrue(min(cg.width, cg.height) >= 340 && max(cg.width, cg.height) >= 500, "Plate \(name) too low-res: \(cg.width)x\(cg.height)")
 
-        if name.hasPrefix("skin_walkman_") {
-            walkmanSizes.append((cg.width, cg.height))
-            // Verify transparent outer corner AND transparent cutout cassette window center AND opaque metal bezel
+        if name.hasPrefix("skin_walkman_") || name.hasPrefix("skin_ipod_") {
+            if name.hasPrefix("skin_walkman_") {
+                walkmanSizes.append((cg.width, cg.height))
+            } else if name.hasPrefix("skin_ipod_classic_") {
+                ipodClassicSizes.append((cg.width, cg.height))
+            }
             let w = cg.width, h = cg.height
             var rgba = [UInt8](repeating: 0, count: w * h * 4)
             let cs = CGColorSpaceCreateDeviceRGB()
@@ -2257,15 +2265,25 @@ func testBundledHardwareSkinPlatesIntegrity() throws {
                 let y = max(0, min(h - 1, Int(Double(h) * ny)))
                 return rgba[(y * w + x) * 4 + 3]
             }
-            try assertTrue(alphaAt(0.005, 0.005) == 0, "\(name) outer top-left corner must be transparent")
-            try assertTrue(alphaAt(0.49, 0.43) == 0, "\(name) cassette window interior must be alpha-cutout transparent")
-            try assertTrue(alphaAt(0.50, 0.12) >= 245, "\(name) top metal bezel must be opaque")
-            try assertTrue(alphaAt(0.50, 0.77) >= 245, "\(name) transport button bay must be opaque")
+
+            if name.hasPrefix("skin_walkman_") {
+                try assertTrue(alphaAt(0.005, 0.005) == 0, "\(name) outer top-left corner must be transparent")
+                try assertTrue(alphaAt(0.49, 0.43) == 0, "\(name) cassette window interior must be alpha-cutout transparent")
+                try assertTrue(alphaAt(0.50, 0.12) >= 245, "\(name) top metal bezel must be opaque")
+                try assertTrue(alphaAt(0.50, 0.77) >= 245, "\(name) transport button bay must be opaque")
+            } else {
+                // All iPod plates must have transparent outer corner cutout and opaque center hardware body
+                try assertTrue(alphaAt(0.003, 0.003) == 0, "\(name) outer top-left corner must be transparent")
+                try assertTrue(alphaAt(0.50, 0.50) >= 245, "\(name) hardware center must be opaque")
+            }
         }
     }
     try assertEqual(walkmanSizes.count, 2, "Expected both Walkman Day & Night plates")
     try assertEqual(walkmanSizes[0].0, walkmanSizes[1].0, "Walkman Day & Night plates must be pixel-locked in width")
     try assertEqual(walkmanSizes[0].1, walkmanSizes[1].1, "Walkman Day & Night plates must be pixel-locked in height")
+    try assertEqual(ipodClassicSizes.count, 2, "Expected both iPod Classic Silver & Black plates")
+    try assertEqual(ipodClassicSizes[0].0, ipodClassicSizes[1].0, "iPod Classic Silver & Black plates must be pixel-locked in width")
+    try assertEqual(ipodClassicSizes[0].1, ipodClassicSizes[1].1, "iPod Classic Silver & Black plates must be pixel-locked in height")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

@@ -299,6 +299,9 @@ public struct DeckCommandBus {
         case .cassetteDeck:
             let nextMode: LibraryAppearanceMode = store.walkmanColorway.isDay ? .dark : .light
             store.setAppearanceMode(nextMode, systemScheme: resolvedSystem)
+        case .ipodClassic:
+            let nextMode: LibraryAppearanceMode = store.ipodClassicFinish.isDay ? .dark : .light
+            store.setAppearanceMode(nextMode, systemScheme: resolvedSystem)
         case .liquidGlass:
             let currentlyDark = store.resolvedColorScheme(systemScheme: resolvedSystem) == .dark
             let nextMode: LibraryAppearanceMode = currentlyDark ? .light : .dark

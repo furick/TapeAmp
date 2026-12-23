@@ -88,6 +88,7 @@ public struct LibraryWindowView: View {
             colorScheme: effectiveColorScheme,
             walkmanColorway: store.walkmanColorway,
             cdPlayerStyle: store.cdPlayerStyle,
+            ipodClassicFinish: store.ipodClassicFinish,
             ambientPrimary: store.ambientPrimaryColor,
             ambientAccent: store.ambientAccentColor,
             custom: store.customTheme

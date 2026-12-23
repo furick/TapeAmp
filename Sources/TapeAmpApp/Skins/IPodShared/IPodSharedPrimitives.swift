@@ -1,0 +1,1303 @@
+import SwiftUI
+import AppKit
+import TapeAmpAudio
+import TapeAmpLibrary
+
+// ============================================================================
+// TapeAmp iPod Shared Tactile Primitives (`Skins/IPodShared/`)
+// - Whole-chassis hover scroll & trackpad interpreter (`IPodChassisScrollCatcher`)
+//   strictly respecting macOS system scroll direction:
+//     * 向上翻页 (scrollingDeltaY > 0) -> 逆时针 (-1, CCW)
+//     * 向下翻页 (scrollingDeltaY < 0) -> 顺时针 (+1, CW)
+// - Tactile Click Wheel motion controller & annulus-clipped encoder/comet/bead
+//   overlay (`IPodWheelMotionController` + `IPodClickWheelMotionOverlay`) with
+//   native Force Touch haptic micro-ticks and strict 0 Hz idle energy guard
+// - True polar circular drag Click Wheel (`IPodClickWheelSurface`) &
+//   Shuffle 5-way metallic pad (`IPodShufflePadSurface`)
+// - Authentic 2007 Aqua OS status bar, blue-crystal bars, reflective artwork
+// ============================================================================
+
+public enum IPodWheelZone: Equatable, Sendable {
+    case none
+    case center
+    case top      // MENU (Classic/Nano) or Volume + (Shuffle)
+    case bottom   // Play/Pause (Classic/Nano) or Volume - (Shuffle)
+    case left     // Previous
+    case right    // Next
+    case ringSpin // Active circular rotation drag on Click Wheel
+}
+
+// MARK: - 1. System-Direction Scroll Interpreter (Mouse Wheel + Trackpad)
+
+/// Pure stateful interpreter converting macOS scroll events into Click Wheel steps & continuous degrees.
+/// Direction rule (strictly follows macOS system scroll direction):
+///   - 向上翻页 (`scrollingDeltaY > 0`) -> 逆时针 (negative step / negative angle delta)
+///   - 向下翻页 (`scrollingDeltaY < 0`) -> 顺时针 (positive step / positive angle delta)
+public struct IPodScrollDeltaInterpreter: Sendable {
+    public var trackpadPointsPerStep: Double
+    public var trackpadDegreesPerPoint: Double
+    public var discreteDegreesPerStep: Double
+    private var preciseAccumulator: Double = 0
+
+    public init(
+        trackpadPointsPerStep: Double = 18.0,
+        trackpadDegreesPerPoint: Double = 1.45,
+        discreteDegreesPerStep: Double = 26.0
+    ) {
+        self.trackpadPointsPerStep = trackpadPointsPerStep
+        self.trackpadDegreesPerPoint = trackpadDegreesPerPoint
+        self.discreteDegreesPerStep = discreteDegreesPerStep
+    }
+
+    public struct Output: Equatable, Sendable {
+        /// Signed discrete wheel ticks: positive = clockwise (向下翻页), negative = counter-clockwise (向上翻页).
+        public let steps: Int
+        /// Continuous visual angular delta in degrees (positive = CW, negative = CCW); nil for discrete stepped mouse bursts.
+        public let continuousAngleDeltaDeg: Double?
+        /// True when produced by a stepped mouse wheel detent (so UI animates a crisp spring sweep).
+        public let isDiscreteNotch: Bool
+    }
+
+    public mutating func resetAccumulator() {
+        preciseAccumulator = 0
+    }
+
+    /// Processes a single scroll sample.
+    /// - Parameters:
+    ///   - scrollingDeltaY: macOS system-adjusted vertical delta (`> 0` = 向上翻页, `< 0` = 向下翻页).
+    ///   - scrollingDeltaX: macOS system-adjusted horizontal delta (`> 0` = 向左翻页, `< 0` = 向右翻页).
+    ///   - hasPreciseDeltas: true for trackpad / Magic Mouse, false for stepped mouse wheel.
+    ///   - isMomentum: true during trackpad post-flick inertia phase.
+    ///   - isGestureBegin: true on `.began` phase to start a crisp fresh gesture.
+    public mutating func consume(
+        scrollingDeltaY: Double,
+        scrollingDeltaX: Double,
+        hasPreciseDeltas: Bool,
+        isMomentum: Bool = false,
+        isGestureBegin: Bool = false
+    ) -> Output? {
+        if isGestureBegin {
+            preciseAccumulator = 0
+        }
+
+        // Convert macOS scroll direction into Click Wheel clockwise-positive delta:
+        //   向下翻页 (scrollingDeltaY < 0) => pageForward > 0 => Clockwise (+1)
+        //   向上翻页 (scrollingDeltaY > 0) => pageForward < 0 => Counter-Clockwise (-1)
+        let pageForward: Double
+        if abs(scrollingDeltaY) >= abs(scrollingDeltaX) {
+            pageForward = -scrollingDeltaY
+        } else {
+            pageForward = -scrollingDeltaX
+        }
+
+        guard abs(pageForward) > 0.0005 else { return nil }
+
+        if hasPreciseDeltas {
+            // Trackpad / Magic Mouse: smooth continuous visual rotation + dampened inertia
+            let damped = isMomentum ? (pageForward * 0.55) : pageForward
+            let angleDelta = damped * trackpadDegreesPerPoint
+            preciseAccumulator += damped
+
+            var emittedSteps = 0
+            while preciseAccumulator >= trackpadPointsPerStep {
+                preciseAccumulator -= trackpadPointsPerStep
+                emittedSteps += 1
+            }
+            while preciseAccumulator <= -trackpadPointsPerStep {
+                preciseAccumulator += trackpadPointsPerStep
+                emittedSteps -= 1
+            }
+
+            return Output(
+                steps: emittedSteps,
+                continuousAngleDeltaDeg: angleDelta,
+                isDiscreteNotch: false
+            )
+        } else {
+            // Discrete mouse scroll wheel:
+            // macOS often reports ±0.1 for a single slow detent; guarantee 1 physical notch = >= 1 crisp Click Wheel tick!
+            preciseAccumulator = 0
+            let mag = abs(pageForward)
+            let count = max(1, min(4, Int(round(mag >= 1.0 ? mag : 1.0))))
+            let signedSteps = pageForward > 0 ? count : -count
+            return Output(
+                steps: signedSteps,
+                continuousAngleDeltaDeg: Double(signedSteps) * discreteDegreesPerStep,
+                isDiscreteNotch: true
+            )
+        }
+    }
+}
+
+// MARK: - 2. Tactile Click Wheel Motion Controller (Strict 0 Hz Idle Guard)
+
+@MainActor
+public final class IPodWheelMotionController: ObservableObject {
+    /// Current luminous rotor angle in degrees (flipped screen coords: + = clockwise, - = counter-clockwise).
+    @Published public var wheelAngleDeg: Double = -90.0
+    /// Controls view mounting so the rotor smoothly fades to 0 before unmounting for strict 0 Hz idle.
+    @Published public var isRotorMounted: Bool = false
+    /// 0.0 at rest -> 1.0 while spinning/scrolling -> smoothly animates back to 0.0 before unmount.
+    @Published public var activityOpacity: Double = 0.0
+    /// +1 clockwise, -1 counter-clockwise (determines comet tail direction).
+    @Published public var spinDirection: Int = 1
+    /// Brief detent bevel shimmer (0 -> 1 -> 0) triggered on every discrete Click Wheel tick.
+    @Published public var tickPulse: Double = 0.0
+    /// Active pressed cardinal/center button zone for subtle tactile press shadow.
+    @Published public var activeZone: IPodWheelZone = .none
+
+    private var fadeOutTask: Task<Void, Never>?
+    private var pulseResetTask: Task<Void, Never>?
+    private var lastHapticTime: TimeInterval = 0
+
+    public init() {}
+
+    /// Smooth continuous angular update from trackpad / Magic Mouse two-finger scroll.
+    public func applyTrackpadScroll(angleDeltaDeg: Double, emittedSteps: Int) {
+        if abs(angleDeltaDeg) > 0.01 {
+            spinDirection = angleDeltaDeg >= 0 ? 1 : -1
+            wheelAngleDeg += angleDeltaDeg
+        }
+        revealActivity()
+        if emittedSteps != 0 {
+            fireDetentFeedback(direction: emittedSteps > 0 ? 1 : -1)
+        }
+    }
+
+    /// Crisp spring sweep for stepped mouse scroll wheel notches.
+    public func applyDiscreteNotch(steps: Int, degreesPerStep: Double = 26.0) {
+        guard steps != 0 else { return }
+        let dir = steps > 0 ? 1 : -1
+        spinDirection = dir
+        revealActivity()
+        withAnimation(.interactiveSpring(response: 0.17, dampingFraction: 0.80)) {
+            wheelAngleDeg += Double(steps) * degreesPerStep
+        }
+        fireDetentFeedback(direction: dir)
+    }
+
+    /// Direct 1:1 cursor angle tracking during circular mouse drag on the Click Wheel.
+    public func applyDirectDrag(angleRadians: Double, deltaRadians: Double, emittedSteps: Int) {
+        if abs(deltaRadians) > 0.0001 {
+            spinDirection = deltaRadians >= 0 ? 1 : -1
+        }
+        let targetDeg = angleRadians * 180.0 / .pi
+        // Keep angle unwrapped near current wheelAngleDeg so SwiftUI never spins 360° across the ±180° seam
+        let diff = atan2(sin((targetDeg - wheelAngleDeg) * .pi / 180.0), cos((targetDeg - wheelAngleDeg) * .pi / 180.0)) * 180.0 / .pi
+        wheelAngleDeg += diff
+        revealActivity()
+        if emittedSteps != 0 {
+            fireDetentFeedback(direction: emittedSteps > 0 ? 1 : -1)
+        }
+    }
+
+    /// Subtle haptic feedback for physical button clicks (`MENU`, `⏮`, `⏭`, `⏯`, Center).
+    public func fireButtonHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    /// Brief cardinal highlight pulse (used on Shuffle hover scroll to show `+` / `-` lighting up).
+    public func flashZone(_ zone: IPodWheelZone) {
+        activeZone = zone
+        fadeOutTask?.cancel()
+        fadeOutTask = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self.activeZone == zone {
+                    self.activeZone = .none
+                }
+            }
+        }
+    }
+
+    public func cancelAll() {
+        fadeOutTask?.cancel()
+        pulseResetTask?.cancel()
+    }
+
+    private func revealActivity() {
+        if !isRotorMounted {
+            isRotorMounted = true
+        }
+        if activityOpacity < 0.99 {
+            withAnimation(.easeOut(duration: 0.10)) {
+                activityOpacity = 1.0
+            }
+        }
+        fadeOutTask?.cancel()
+        fadeOutTask = Task {
+            try? await Task.sleep(nanoseconds: 460_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.34)) {
+                    self.activityOpacity = 0.0
+                }
+            }
+            try? await Task.sleep(nanoseconds: 360_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self.activityOpacity <= 0.001 {
+                    self.isRotorMounted = false
+                }
+            }
+        }
+    }
+
+    private func fireDetentFeedback(direction: Int) {
+        spinDirection = direction
+        let now = Date.timeIntervalSinceReferenceDate
+        if now - lastHapticTime >= 0.028 {
+            lastHapticTime = now
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+
+        tickPulse = 1.0
+        pulseResetTask?.cancel()
+        pulseResetTask = Task {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    self.tickPulse = 0.0
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 3. Whole-Chassis Hover Scroll Monitor (`IPodChassisScrollCatcher`)
+
+/// Transparent AppKit local `.scrollWheel` event monitor scoped STRICTLY to the iPod chassis frame:
+/// - `hitTest` returns `nil`, so borderless window dragging, LCD clicks, Cover Flow taps, and
+///   ProgressControlSlot drags pass through with ZERO interference!
+/// - Fires whenever the pointer hovers ANYWHERE over the iPod chassis (screen, shell, or Click Wheel)
+///   and scrolls with mouse wheel or trackpad — even before clicking to focus the window.
+/// - Does NOT intercept scrolling when pointer is over the right Option 2A Companion Console,
+///   popovers, menus, or modal sheets.
+public struct IPodChassisScrollCatcher: NSViewRepresentable {
+    public var isEnabled: Bool
+    public var onScrollOutput: (IPodScrollDeltaInterpreter.Output) -> Void
+
+    public init(
+        isEnabled: Bool = true,
+        onScrollOutput: @escaping (IPodScrollDeltaInterpreter.Output) -> Void
+    ) {
+        self.isEnabled = isEnabled
+        self.onScrollOutput = onScrollOutput
+    }
+
+    public func makeNSView(context: Context) -> IPodChassisScrollCatcherNSView {
+        let v = IPodChassisScrollCatcherNSView()
+        v.isEnabled = isEnabled
+        v.onScrollOutput = onScrollOutput
+        return v
+    }
+
+    public func updateNSView(_ nsView: IPodChassisScrollCatcherNSView, context: Context) {
+        nsView.isEnabled = isEnabled
+        nsView.onScrollOutput = onScrollOutput
+    }
+}
+
+public final class IPodChassisScrollCatcherNSView: NSView {
+    var isEnabled: Bool = true
+    var onScrollOutput: ((IPodScrollDeltaInterpreter.Output) -> Void)?
+
+    private var interpreter = IPodScrollDeltaInterpreter()
+    private var monitor: Any?
+
+    public override var isOpaque: Bool { false }
+    public override var mouseDownCanMoveWindow: Bool { true }
+
+    /// Never steal clicks or window-drag hits!
+    public override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            removeMonitor()
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            installMonitorIfNeeded()
+        } else {
+            removeMonitor()
+        }
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    private func installMonitorIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, self.isEnabled, !self.isHiddenOrHasHiddenAncestor,
+                  let hostWindow = self.window,
+                  hostWindow.isVisible,
+                  hostWindow.attachedSheet == nil,
+                  event.window === hostWindow else {
+                return event
+            }
+
+            let localPoint = self.convert(event.locationInWindow, from: nil)
+            guard self.bounds.contains(localPoint) else {
+                return event
+            }
+
+            let out = self.interpreter.consume(
+                scrollingDeltaY: Double(event.scrollingDeltaY),
+                scrollingDeltaX: Double(event.scrollingDeltaX),
+                hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+                isMomentum: !event.momentumPhase.isEmpty,
+                isGestureBegin: event.phase == .began
+            )
+            if let out {
+                self.onScrollOutput?(out)
+            }
+            // Consume scroll event inside the iPod chassis so nothing beneath jumps
+            return nil
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}
+
+// MARK: - 4. True Polar Click Wheel Surface (Classic & Nano)
+
+/// Authentic AppKit polar Click Wheel surface:
+/// - `hitTest` returns `nil` outside the circular wheel so the surrounding aluminum shell drags the borderless window smoothly!
+/// - `mouseDownCanMoveWindow = false` inside the wheel so circular drags & clicks NEVER move the window.
+/// - Dragging clockwise/counter-clockwise around the ring emits discrete rotation steps (`+1` / `-1`) AND continuous pointer angle.
+/// - Tapping the 4 cardinal quadrants triggers `MENU`, `⏮`, `⏭`, `⏯`; tapping center triggers select (double-tap triggers secondary action).
+public struct IPodClickWheelSurface: NSViewRepresentable {
+    public var innerRadiusRatio: CGFloat
+    public var degreesPerStep: Double
+    public var onRotateStep: (Int) -> Void
+    public var onDirectDragUpdate: ((Double, Double, Int) -> Void)?
+    public var onTopClick: () -> Void
+    public var onBottomClick: () -> Void
+    public var onLeftClick: () -> Void
+    public var onRightClick: () -> Void
+    public var onCenterClick: () -> Void
+    public var onCenterDoubleClick: (() -> Void)?
+    public var onActiveZoneChanged: ((IPodWheelZone) -> Void)?
+
+    public init(
+        innerRadiusRatio: CGFloat,
+        degreesPerStep: Double = 14.0,
+        onRotateStep: @escaping (Int) -> Void,
+        onDirectDragUpdate: ((Double, Double, Int) -> Void)? = nil,
+        onTopClick: @escaping () -> Void,
+        onBottomClick: @escaping () -> Void,
+        onLeftClick: @escaping () -> Void,
+        onRightClick: @escaping () -> Void,
+        onCenterClick: @escaping () -> Void,
+        onCenterDoubleClick: (() -> Void)? = nil,
+        onActiveZoneChanged: ((IPodWheelZone) -> Void)? = nil
+    ) {
+        self.innerRadiusRatio = innerRadiusRatio
+        self.degreesPerStep = degreesPerStep
+        self.onRotateStep = onRotateStep
+        self.onDirectDragUpdate = onDirectDragUpdate
+        self.onTopClick = onTopClick
+        self.onBottomClick = onBottomClick
+        self.onLeftClick = onLeftClick
+        self.onRightClick = onRightClick
+        self.onCenterClick = onCenterClick
+        self.onCenterDoubleClick = onCenterDoubleClick
+        self.onActiveZoneChanged = onActiveZoneChanged
+    }
+
+    public func makeNSView(context: Context) -> IPodClickWheelNSView {
+        let v = IPodClickWheelNSView()
+        apply(to: v)
+        return v
+    }
+
+    public func updateNSView(_ nsView: IPodClickWheelNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to v: IPodClickWheelNSView) {
+        v.innerRadiusRatio = innerRadiusRatio
+        v.degreesPerStep = degreesPerStep
+        v.onRotateStep = onRotateStep
+        v.onDirectDragUpdate = onDirectDragUpdate
+        v.onTopClick = onTopClick
+        v.onBottomClick = onBottomClick
+        v.onLeftClick = onLeftClick
+        v.onRightClick = onRightClick
+        v.onCenterClick = onCenterClick
+        v.onCenterDoubleClick = onCenterDoubleClick
+        v.onActiveZoneChanged = onActiveZoneChanged
+    }
+}
+
+public final class IPodClickWheelNSView: NSView {
+    var innerRadiusRatio: CGFloat = 0.37
+    var degreesPerStep: Double = 14.0
+    var onRotateStep: ((Int) -> Void)?
+    var onDirectDragUpdate: ((Double, Double, Int) -> Void)?
+    var onTopClick: (() -> Void)?
+    var onBottomClick: (() -> Void)?
+    var onLeftClick: (() -> Void)?
+    var onRightClick: (() -> Void)?
+    var onCenterClick: (() -> Void)?
+    var onCenterDoubleClick: (() -> Void)?
+    var onActiveZoneChanged: ((IPodWheelZone) -> Void)?
+
+    private var downPoint: NSPoint = .zero
+    private var downZone: IPodWheelZone = .none
+    private var isSpinning = false
+    private var lastAngle: Double = 0
+    private var accumulatedRadians: Double = 0
+    private var lastCenterTapTime: TimeInterval = 0
+
+    public override var isFlipped: Bool { true }
+    public override var isOpaque: Bool { false }
+    public override var mouseDownCanMoveWindow: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// Pass-through clicks outside the circular wheel boundary so the surrounding aluminum shell can drag the window!
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        let rx = max(1, bounds.width * 0.5)
+        let ry = max(1, bounds.height * 0.5)
+        let nx = (local.x - rx) / rx
+        let ny = (local.y - ry) / ry
+        return (nx * nx + ny * ny) <= 1.04 ? self : nil
+    }
+
+    private func classifyPoint(_ pt: NSPoint) -> (zone: IPodWheelZone, radiusNorm: Double, angle: Double) {
+        let rx = max(1, bounds.width * 0.5)
+        let ry = max(1, bounds.height * 0.5)
+        let nx = Double((pt.x - rx) / rx)
+        let ny = Double((pt.y - ry) / ry)
+        let r = hypot(nx, ny)
+        let angle = atan2(ny, nx) // Flipped coordinates: top = -pi/2, right = 0, bottom = +pi/2, left = +-pi
+        if r <= Double(innerRadiusRatio) {
+            return (.center, r, angle)
+        }
+        if r > 1.04 {
+            return (.none, r, angle)
+        }
+        let deg = angle * 180.0 / .pi
+        if deg >= -135 && deg < -45 {
+            return (.top, r, angle)
+        } else if deg >= -45 && deg < 45 {
+            return (.right, r, angle)
+        } else if deg >= 45 && deg < 135 {
+            return (.bottom, r, angle)
+        } else {
+            return (.left, r, angle)
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let info = classifyPoint(pt)
+        downPoint = pt
+        downZone = info.zone
+        isSpinning = false
+        lastAngle = info.angle
+        accumulatedRadians = 0
+        onActiveZoneChanged?(info.zone)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard downZone != .none, downZone != .center else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let travel = hypot(pt.x - downPoint.x, pt.y - downPoint.y)
+        let info = classifyPoint(pt)
+        guard info.radiusNorm > Double(innerRadiusRatio) * 0.65 else { return }
+
+        if !isSpinning && travel >= 5.5 {
+            isSpinning = true
+            lastAngle = info.angle
+            accumulatedRadians = 0
+            onActiveZoneChanged?(.ringSpin)
+        }
+
+        if isSpinning {
+            var delta = info.angle - lastAngle
+            if delta > .pi { delta -= 2.0 * .pi }
+            if delta < -.pi { delta += 2.0 * .pi }
+            lastAngle = info.angle
+            accumulatedRadians += delta
+
+            let stepRad = max(0.08, degreesPerStep * .pi / 180.0)
+            var emitted = 0
+            while accumulatedRadians >= stepRad {
+                accumulatedRadians -= stepRad
+                emitted += 1
+            }
+            while accumulatedRadians <= -stepRad {
+                accumulatedRadians += stepRad
+                emitted -= 1
+            }
+
+            onDirectDragUpdate?(info.angle, delta, emitted)
+            if emitted != 0 {
+                onRotateStep?(emitted)
+            }
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let endInfo = classifyPoint(pt)
+        let wasSpinning = isSpinning
+        let startedZone = downZone
+
+        isSpinning = false
+        downZone = .none
+        onActiveZoneChanged?(.none)
+
+        guard !wasSpinning else { return }
+
+        switch startedZone {
+        case .center where endInfo.zone == .center:
+            let now = Date.timeIntervalSinceReferenceDate
+            if let onDouble = onCenterDoubleClick, (now - lastCenterTapTime) <= NSEvent.doubleClickInterval {
+                lastCenterTapTime = 0
+                onDouble()
+            } else {
+                lastCenterTapTime = now
+                onCenterClick?()
+            }
+        case .top where endInfo.zone == .top:
+            onTopClick?()
+        case .bottom where endInfo.zone == .bottom:
+            onBottomClick?()
+        case .left where endInfo.zone == .left:
+            onLeftClick?()
+        case .right where endInfo.zone == .right:
+            onRightClick?()
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - 5. Shuffle 5-Way Concentric Control Pad Surface
+
+/// AppKit circular 5-way pad specifically calibrated for iPod Shuffle 4th Gen:
+/// - Pass-through outside ring so aluminum body drags the window cleanly.
+/// - Top `+` / Bottom `-` volume taps, Left `⏮` / Right `⏭` track taps, Center `⏯` play/pause (double-click favorite).
+public struct IPodShufflePadSurface: NSViewRepresentable {
+    public var innerRadiusRatio: CGFloat
+    public var onVolumeStep: (Float) -> Void
+    public var onPrevious: () -> Void
+    public var onNext: () -> Void
+    public var onPlayPause: () -> Void
+    public var onCenterDoubleClick: (() -> Void)?
+    public var onActiveZoneChanged: ((IPodWheelZone) -> Void)?
+
+    public init(
+        innerRadiusRatio: CGFloat = 0.625,
+        onVolumeStep: @escaping (Float) -> Void,
+        onPrevious: @escaping () -> Void,
+        onNext: @escaping () -> Void,
+        onPlayPause: @escaping () -> Void,
+        onCenterDoubleClick: (() -> Void)? = nil,
+        onActiveZoneChanged: ((IPodWheelZone) -> Void)? = nil
+    ) {
+        self.innerRadiusRatio = innerRadiusRatio
+        self.onVolumeStep = onVolumeStep
+        self.onPrevious = onPrevious
+        self.onNext = onNext
+        self.onPlayPause = onPlayPause
+        self.onCenterDoubleClick = onCenterDoubleClick
+        self.onActiveZoneChanged = onActiveZoneChanged
+    }
+
+    public func makeNSView(context: Context) -> IPodShufflePadNSView {
+        let v = IPodShufflePadNSView()
+        apply(to: v)
+        return v
+    }
+
+    public func updateNSView(_ nsView: IPodShufflePadNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to v: IPodShufflePadNSView) {
+        v.innerRadiusRatio = innerRadiusRatio
+        v.onVolumeStep = onVolumeStep
+        v.onPrevious = onPrevious
+        v.onNext = onNext
+        v.onPlayPause = onPlayPause
+        v.onCenterDoubleClick = onCenterDoubleClick
+        v.onActiveZoneChanged = onActiveZoneChanged
+    }
+}
+
+public final class IPodShufflePadNSView: NSView {
+    var innerRadiusRatio: CGFloat = 0.625
+    var onVolumeStep: ((Float) -> Void)?
+    var onPrevious: (() -> Void)?
+    var onNext: (() -> Void)?
+    var onPlayPause: (() -> Void)?
+    var onCenterDoubleClick: (() -> Void)?
+    var onActiveZoneChanged: ((IPodWheelZone) -> Void)?
+
+    private var downZone: IPodWheelZone = .none
+    private var lastCenterTapTime: TimeInterval = 0
+
+    public override var isFlipped: Bool { true }
+    public override var isOpaque: Bool { false }
+    public override var mouseDownCanMoveWindow: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        let rx = max(1, bounds.width * 0.5)
+        let ry = max(1, bounds.height * 0.5)
+        let nx = (local.x - rx) / rx
+        let ny = (local.y - ry) / ry
+        return (nx * nx + ny * ny) <= 1.03 ? self : nil
+    }
+
+    private func classify(_ pt: NSPoint) -> IPodWheelZone {
+        let rx = max(1, bounds.width * 0.5)
+        let ry = max(1, bounds.height * 0.5)
+        let nx = Double((pt.x - rx) / rx)
+        let ny = Double((pt.y - ry) / ry)
+        let r = hypot(nx, ny)
+        if r <= Double(innerRadiusRatio) { return .center }
+        if r > 1.03 { return .none }
+        let deg = atan2(ny, nx) * 180.0 / .pi
+        if deg >= -135 && deg < -45 { return .top }
+        if deg >= -45 && deg < 45 { return .right }
+        if deg >= 45 && deg < 135 { return .bottom }
+        return .left
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        downZone = classify(pt)
+        onActiveZoneChanged?(downZone)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let endZone = classify(pt)
+        let started = downZone
+        downZone = .none
+        onActiveZoneChanged?(.none)
+        guard started == endZone else { return }
+
+        switch started {
+        case .center:
+            let now = Date.timeIntervalSinceReferenceDate
+            if let onDouble = onCenterDoubleClick, (now - lastCenterTapTime) <= NSEvent.doubleClickInterval {
+                lastCenterTapTime = 0
+                onDouble()
+            } else {
+                lastCenterTapTime = now
+                onPlayPause?()
+            }
+        case .top:
+            onVolumeStep?(0.06)
+        case .bottom:
+            onVolumeStep?(-0.06)
+        case .left:
+            onPrevious?()
+        case .right:
+            onNext?()
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - 6. Click Wheel Precision Rotary Motion & Tactile Press Overlay
+
+/// Annulus mask strictly confining Click Wheel rotary effects to the ring between `innerRatio` and `1.0`.
+public struct IPodWheelAnnulusShape: Shape {
+    public let innerRatio: CGFloat
+
+    public init(innerRatio: CGFloat) {
+        self.innerRatio = innerRatio
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let d = min(rect.width, rect.height)
+        let outer = CGRect(x: rect.midX - d * 0.5, y: rect.midY - d * 0.5, width: d, height: d)
+        let innerD = d * innerRatio
+        let inner = CGRect(x: rect.midX - innerD * 0.5, y: rect.midY - innerD * 0.5, width: innerD, height: innerD)
+        path.addEllipse(in: outer)
+        path.addEllipse(in: inner)
+        return path
+    }
+}
+
+/// Multi-layered tactile Click Wheel visual feedback (strictly 0 Hz / zero draws when idle):
+/// - Rotating 24-tick precision encoder marks (gives unmistakable rotational speed & direction!)
+/// - Directional glossy comet arc sweeping behind the leading spin angle
+/// - Orbiting fingertip luminous touch bead + inner/outer detent chamfer pulse
+/// - Crisp translucent depression mask on cardinal/center button clicks
+public struct IPodClickWheelMotionOverlay: View {
+    @ObservedObject public var motion: IPodWheelMotionController
+    public let innerRatio: CGFloat
+    public let isDarkWheel: Bool
+    public let accentColor: Color
+
+    public init(
+        motion: IPodWheelMotionController,
+        innerRatio: CGFloat,
+        isDarkWheel: Bool,
+        accentColor: Color = Color(hex: "#1d72e8")
+    ) {
+        self.motion = motion
+        self.innerRatio = innerRatio
+        self.isDarkWheel = isDarkWheel
+        self.accentColor = accentColor
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let minDim = min(w, h)
+            let centerD = minDim * innerRatio
+            let ink = isDarkWheel ? Color.white : Color.black
+
+            ZStack {
+                // Active Rotary Motion Layers (GPU-rotated via `.rotationEffect`; unmounted & 0 Hz at rest!)
+                if motion.isRotorMounted {
+                    let ringTrackR = minDim * (innerRatio + 1.0) * 0.25
+                    let ringThickness = max(4, minDim * (1.0 - innerRatio) * 0.5)
+                    let isCW = motion.spinDirection >= 0
+
+                    ZStack {
+                        // Rotating Rotor Group (0° = 3 o'clock; GPU rotates smoothly at 60/120Hz!)
+                        ZStack {
+                            // Layer A: Directional specular comet arc trailing behind 0° leading edge
+                            Circle()
+                                .fill(
+                                    AngularGradient(
+                                        gradient: Gradient(stops: isCW
+                                            ? [
+                                                .init(color: .clear, location: 0.00),
+                                                .init(color: .clear, location: 0.62),
+                                                .init(color: accentColor.opacity(isDarkWheel ? 0.16 : 0.13), location: 0.78),
+                                                .init(color: accentColor.opacity(isDarkWheel ? 0.48 : 0.40), location: 0.96),
+                                                .init(color: (isDarkWheel ? Color(hex: "#bae6fd") : Color(hex: "#38bdf8")).opacity(0.70), location: 1.00)
+                                            ]
+                                            : [
+                                                .init(color: (isDarkWheel ? Color(hex: "#bae6fd") : Color(hex: "#38bdf8")).opacity(0.70), location: 0.00),
+                                                .init(color: accentColor.opacity(isDarkWheel ? 0.48 : 0.40), location: 0.04),
+                                                .init(color: accentColor.opacity(isDarkWheel ? 0.16 : 0.13), location: 0.22),
+                                                .init(color: .clear, location: 0.38),
+                                                .init(color: .clear, location: 1.00)
+                                            ]
+                                        ),
+                                        center: .center,
+                                        angle: .zero
+                                    )
+                                )
+
+                            // Layer B: Static 24-tick precision optical encoder ring rotated smoothly on GPU
+                            Canvas { ctx, size in
+                                let cx = size.width * 0.5
+                                let cy = size.height * 0.5
+                                let outerR = min(size.width, size.height) * 0.488
+                                let innerR = min(size.width, size.height) * (innerRatio * 0.5 + 0.015)
+                                let tickColor = isDarkWheel ? Color(hex: "#e2e8f0") : Color(hex: "#1e3a8a")
+
+                                for i in 0..<24 {
+                                    let rad = Double(i) * 15.0 * .pi / 180.0
+                                    let major = (i % 6 == 0)
+                                    let len = (outerR - innerR) * (major ? 0.30 : 0.17)
+                                    let r1 = outerR - 1.5
+                                    let r0 = r1 - len
+                                    var p = Path()
+                                    p.move(to: CGPoint(x: cx + CGFloat(cos(rad)) * r0, y: cy + CGFloat(sin(rad)) * r0))
+                                    p.addLine(to: CGPoint(x: cx + CGFloat(cos(rad)) * r1, y: cy + CGFloat(sin(rad)) * r1))
+                                    ctx.stroke(
+                                        p,
+                                        with: .color(tickColor.opacity(major ? (isDarkWheel ? 0.48 : 0.38) : (isDarkWheel ? 0.24 : 0.20))),
+                                        style: StrokeStyle(lineWidth: major ? 1.5 : 0.95, lineCap: .round)
+                                    )
+                                }
+                            }
+
+                            // Layer C: Orbiting fingertip luminous glow bead locked at leading 0° edge
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        colors: [
+                                            (isDarkWheel ? Color.white : Color(hex: "#60a5fa")).opacity(0.78),
+                                            accentColor.opacity(isDarkWheel ? 0.45 : 0.32),
+                                            .clear
+                                        ],
+                                        center: .center,
+                                        startRadius: 1,
+                                        endRadius: ringThickness * 0.62
+                                    )
+                                )
+                                .frame(width: ringThickness * 1.24, height: ringThickness * 1.24)
+                                .offset(x: ringTrackR, y: 0)
+                        }
+                        .rotationEffect(.degrees(motion.wheelAngleDeg))
+
+                        // Layer D: Tactile detent bevel shimmer pulsing on each discrete step
+                        Circle()
+                            .strokeBorder(
+                                accentColor.opacity((isDarkWheel ? 0.22 : 0.16) + motion.tickPulse * (isDarkWheel ? 0.48 : 0.36)),
+                                lineWidth: 1.5 + CGFloat(motion.tickPulse) * 0.8
+                            )
+                            .frame(width: minDim - 1, height: minDim - 1)
+
+                        Circle()
+                            .stroke(
+                                (isDarkWheel ? Color(hex: "#bae6fd") : accentColor)
+                                    .opacity((isDarkWheel ? 0.22 : 0.18) + motion.tickPulse * 0.45),
+                                lineWidth: 1.2 + CGFloat(motion.tickPulse) * 0.8
+                            )
+                            .frame(width: centerD + 2, height: centerD + 2)
+                    }
+                    .frame(width: minDim, height: minDim)
+                    .clipShape(IPodWheelAnnulusShape(innerRatio: innerRatio), style: FillStyle(eoFill: true))
+                    .opacity(motion.activityOpacity)
+                }
+
+                // Cardinal & Center Button Tactile Press Depression
+                if motion.activeZone == .center {
+                    Circle()
+                        .fill(ink.opacity(isDarkWheel ? 0.20 : 0.15))
+                        .overlay(
+                            Circle()
+                                .stroke(accentColor.opacity(0.35), lineWidth: 1.2)
+                        )
+                        .frame(width: centerD, height: centerD)
+                } else if motion.activeZone == .top || motion.activeZone == .bottom || motion.activeZone == .left || motion.activeZone == .right {
+                    let offsetDist = minDim * (innerRatio + 1.0) * 0.25
+                    let offset: CGSize = {
+                        switch motion.activeZone {
+                        case .top: return CGSize(width: 0, height: -offsetDist)
+                        case .bottom: return CGSize(width: 0, height: offsetDist)
+                        case .left: return CGSize(width: -offsetDist, height: 0)
+                        case .right: return CGSize(width: offsetDist, height: 0)
+                        default: return .zero
+                        }
+                    }()
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [ink.opacity(isDarkWheel ? 0.24 : 0.17), .clear],
+                                center: .center,
+                                startRadius: 1,
+                                endRadius: minDim * 0.22
+                            )
+                        )
+                        .frame(width: minDim * 0.44, height: minDim * 0.44)
+                        .offset(offset)
+                        .clipShape(IPodWheelAnnulusShape(innerRatio: innerRatio), style: FillStyle(eoFill: true))
+                }
+            }
+            .frame(width: w, height: h)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Simple cardinal/center tactile press overlay for Shuffle's 5-way metallic pad.
+public struct IPodWheelTactileFeedbackOverlay: View {
+    public let activeZone: IPodWheelZone
+    public let innerRatio: CGFloat
+    public let isDarkWheel: Bool
+
+    public init(activeZone: IPodWheelZone, innerRatio: CGFloat, isDarkWheel: Bool) {
+        self.activeZone = activeZone
+        self.innerRatio = innerRatio
+        self.isDarkWheel = isDarkWheel
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let minDim = min(w, h)
+            let centerD = minDim * innerRatio
+            let ink = isDarkWheel ? Color.white : Color.black
+
+            ZStack {
+                if activeZone == .center {
+                    Circle()
+                        .fill(ink.opacity(isDarkWheel ? 0.18 : 0.14))
+                        .frame(width: centerD, height: centerD)
+                } else if activeZone == .top || activeZone == .bottom || activeZone == .left || activeZone == .right {
+                    let offsetDist = minDim * (innerRatio + 1.0) * 0.25
+                    let offset: CGSize = {
+                        switch activeZone {
+                        case .top: return CGSize(width: 0, height: -offsetDist)
+                        case .bottom: return CGSize(width: 0, height: offsetDist)
+                        case .left: return CGSize(width: -offsetDist, height: 0)
+                        case .right: return CGSize(width: offsetDist, height: 0)
+                        default: return .zero
+                        }
+                    }()
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [ink.opacity(isDarkWheel ? 0.22 : 0.16), .clear],
+                                center: .center,
+                                startRadius: 1,
+                                endRadius: minDim * 0.22
+                            )
+                        )
+                        .frame(width: minDim * 0.44, height: minDim * 0.44)
+                        .offset(offset)
+                        .clipShape(IPodWheelAnnulusShape(innerRatio: innerRatio), style: FillStyle(eoFill: true))
+                }
+            }
+            .frame(width: w, height: h)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 7. Classic 2007 iPod OS Status Bar & Glossy Blue-Crystal Meters
+
+public struct IPodOSStatusBar: View {
+    public let title: String
+    public let isPlaying: Bool
+    public let isDark: Bool
+    public let specTag: String?
+    public let compact: Bool
+
+    public init(title: String, isPlaying: Bool, isDark: Bool, specTag: String? = nil, compact: Bool = false) {
+        self.title = title
+        self.isPlaying = isPlaying
+        self.isDark = isDark
+        self.specTag = specTag
+        self.compact = compact
+    }
+
+    public var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: isPlaying ? "play.fill" : "pause.fill")
+                .font(.system(size: compact ? 6.5 : 7.5, weight: .bold))
+                .foregroundColor(isDark ? Color(hex: "#38bdf8") : Color(hex: "#1d72e8"))
+
+            Text(title)
+                .font(.system(size: compact ? 8.5 : 9.5, weight: .bold))
+                .foregroundColor(isDark ? Color(hex: "#f1f5f9") : Color(hex: "#111827"))
+                .lineLimit(1)
+
+            Spacer(minLength: 2)
+
+            if let specTag, !specTag.isEmpty, !compact {
+                Text(specTag)
+                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(isDark ? Color(hex: "#94a3b8") : Color(hex: "#4b5563"))
+                    .lineLimit(1)
+            }
+
+            // Iconic glossy green battery pill
+            HStack(spacing: 1) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#86efac"), Color(hex: "#22c55e"), Color(hex: "#15803d")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: compact ? 11 : 14, height: compact ? 6 : 7)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .stroke(isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.45), lineWidth: 0.7)
+                    )
+                RoundedRectangle(cornerRadius: 0.5)
+                    .fill(isDark ? Color.white.opacity(0.55) : Color.black.opacity(0.5))
+                    .frame(width: 1.4, height: compact ? 3 : 3.6)
+            }
+        }
+        .padding(.horizontal, compact ? 5 : 7)
+        .frame(height: compact ? 15 : 18)
+        .background(
+            LinearGradient(
+                colors: isDark
+                    ? [Color(hex: "#334155"), Color(hex: "#1e293b"), Color(hex: "#0f172a")]
+                    : [Color(hex: "#ffffff"), Color(hex: "#e5e9f0"), Color(hex: "#cfd6e1")],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.22))
+                .frame(height: 0.75)
+        }
+    }
+}
+
+/// Glossy 2007 Aqua blue-crystal progress / volume bar with optional scrub diamond cursor.
+public struct IPodCrystalMeterBar: View {
+    public let value: Double // 0...1
+    public let showScrubDiamond: Bool
+    public let isDark: Bool
+    public let height: CGFloat
+
+    public init(value: Double, showScrubDiamond: Bool = false, isDark: Bool = false, height: CGFloat = 7) {
+        self.value = value
+        self.showScrubDiamond = showScrubDiamond
+        self.isDark = isDark
+        self.height = height
+    }
+
+    public var body: some View {
+        let clamped = max(0.0, min(1.0, value))
+        GeometryReader { geo in
+            let w = geo.size.width
+            let fillW = max(0, w * CGFloat(clamped))
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: height * 0.35)
+                    .fill(
+                        LinearGradient(
+                            colors: isDark
+                                ? [Color(hex: "#0f172a"), Color(hex: "#1e293b")]
+                                : [Color(hex: "#d5dbe4"), Color(hex: "#f3f6fa")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: height * 0.35)
+                            .stroke(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.22), lineWidth: 0.6)
+                    )
+
+                if !showScrubDiamond {
+                    RoundedRectangle(cornerRadius: height * 0.35)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(hex: "#7dd3fc"), Color(hex: "#2563eb"), Color(hex: "#1d4ed8")],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(
+                            VStack(spacing: 0) {
+                                Color.white.opacity(0.45).frame(height: max(1.5, height * 0.32))
+                                Spacer(minLength: 0)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: height * 0.35))
+                        )
+                        .frame(width: fillW)
+                } else {
+                    RoundedRectangle(cornerRadius: height * 0.35)
+                        .fill(Color(hex: "#2563eb").opacity(0.28))
+                        .frame(width: fillW)
+
+                    Rectangle()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(hex: "#bae6fd"), Color(hex: "#1d72e8")],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(Rectangle().stroke(Color.white.opacity(0.8), lineWidth: 0.7))
+                        .frame(width: height + 1.5, height: height + 1.5)
+                        .rotationEffect(.degrees(45))
+                        .position(x: max(height * 0.6, min(w - height * 0.6, fillW)), y: height * 0.5)
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// Classic 2007 reflective album cover art (zero animation overhead, 0 Hz static).
+public struct IPodReflectiveCoverView: View {
+    public let artwork: NSImage?
+    public let size: CGFloat
+    public let reflectionHeight: CGFloat
+    public let tilted3D: Bool
+    public let isDark: Bool
+
+    public init(
+        artwork: NSImage?,
+        size: CGFloat,
+        reflectionHeight: CGFloat = 14,
+        tilted3D: Bool = false,
+        isDark: Bool = false
+    ) {
+        self.artwork = artwork
+        self.size = size
+        self.reflectionHeight = reflectionHeight
+        self.tilted3D = tilted3D
+        self.isDark = isDark
+    }
+
+    @ViewBuilder
+    private var artContent: some View {
+        if let artwork {
+            Image(nsImage: artwork)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fill)
+                .frame(width: size, height: size)
+                .clipped()
+        } else {
+            ZStack {
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(hex: "#1e293b"), Color(hex: "#0f172a")]
+                        : [Color(hex: "#cbd5e1"), Color(hex: "#94a3b8")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.34, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.75))
+            }
+            .frame(width: size, height: size)
+        }
+    }
+
+    public var body: some View {
+        VStack(spacing: 1) {
+            artContent
+                .overlay(
+                    Rectangle()
+                        .stroke(Color.black.opacity(isDark ? 0.55 : 0.22), lineWidth: 0.6)
+                )
+                .shadow(color: .black.opacity(0.24), radius: 3, y: 1.5)
+
+            if reflectionHeight > 0 {
+                artContent
+                    .scaleEffect(x: 1, y: -1)
+                    .frame(width: size, height: reflectionHeight, alignment: .top)
+                    .clipped()
+                    .opacity(0.28)
+                    .mask(
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
+        }
+        .rotation3DEffect(
+            .degrees(tilted3D ? 16 : 0),
+            axis: (x: 0, y: 1, z: 0),
+            perspective: 0.45
+        )
+    }
+}
+
+/// Subtle LCD top glass diagonal sheen + recessed inner shadow (strictly 0 Hz).
+public struct IPodLCDGlassFinishOverlay: View {
+    public let cornerRadius: CGFloat
+    public init(cornerRadius: CGFloat = 2) {
+        self.cornerRadius = cornerRadius
+    }
+
+    public var body: some View {
+        ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: Color.white.opacity(0.11), location: 0.0),
+                    .init(color: Color.white.opacity(0.03), location: 0.38),
+                    .init(color: Color.clear, location: 0.41),
+                    .init(color: Color.clear, location: 1.0)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(Color.black.opacity(0.42), lineWidth: 1.0)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .allowsHitTesting(false)
+    }
+}
+
+/// Strictly 0 Hz guarded 12-band compact audio spectrum view (used on Nano spectrum mode).
+public struct IPodLiveMicroSpectrumView: View {
+    @ObservedObject var store: TapeAmpStore
+    public let accent: Color
+    public let height: CGFloat
+
+    public init(store: TapeAmpStore, accent: Color = Color(hex: "#38bdf8"), height: CGFloat = 46) {
+        self.store = store
+        self.accent = accent
+        self.height = height
+    }
+
+    public var body: some View {
+        if store.shouldAnimateVisuals && store.playbackState == .playing {
+            IPodLiveMicroSpectrumActive(clock: store.clock, accent: accent, height: height)
+        } else {
+            HStack(alignment: .bottom, spacing: 3) {
+                ForEach(0..<12, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(accent.opacity(0.24))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 3)
+                }
+            }
+            .frame(height: height, alignment: .bottom)
+        }
+    }
+}
+
+private struct IPodLiveMicroSpectrumActive: View {
+    @ObservedObject var clock: PlaybackClockStore
+    let accent: Color
+    let height: CGFloat
+
+    var body: some View {
+        let bands = clock.meterSnapshot.spectrumBands
+        HStack(alignment: .bottom, spacing: 3) {
+            ForEach(0..<12, id: \.self) { idx in
+                let srcIdx = min(max(0, bands.count - 1), Int(Double(idx) * Double(max(1, bands.count)) / 12.0))
+                let level = bands.isEmpty ? 0.05 : Double(max(0.05, min(1.0, bands[srcIdx])))
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#bae6fd"), accent, Color(hex: "#1d4ed8")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(3, CGFloat(level) * height))
+            }
+        }
+        .frame(height: height, alignment: .bottom)
+    }
+}
+
+/// Clean monospaced MM:SS / H:MM:SS clock formatter shared across all 3 iPod skins.
+public func ipodFormatClock(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+    let total = Int(seconds.rounded(.down))
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    if h > 0 {
+        return String(format: "%d:%02d:%02d", h, m, s)
+    }
+    return String(format: "%d:%02d", m, s)
+}

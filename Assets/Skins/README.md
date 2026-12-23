@@ -6,12 +6,18 @@
 
 | 皮肤视图 | 底图文件名 | 尺寸 / 纵横比 |
 | :--- | :--- | :--- |
+| `WalkmanHDPlateView.swift` (银蓝日间) | `skin_walkman_day_shell.png` | `669 × 702` (`0.9530` · 镂空磁带窗) |
+| `WalkmanHDPlateView.swift` (黑金夜间) | `skin_walkman_night_shell.png` | `669 × 702` (`0.9530` · 逐像素锁定) |
+| `IPodClassicDeckView.swift` (阳极银日间) | `skin_ipod_classic_silver_shell.png` | `584 × 974` (`0.5996`) |
+| `IPodClassicDeckView.swift` (曜石黑夜间) | `skin_ipod_classic_black_shell.png` | `584 × 974` (`0.5996` · 逐像素锁定) |
+| `IPodNanoDeckView.swift` (电光湖蓝) | `skin_ipod_nano_blue_shell.png` | `364 × 922` (`0.3948`) |
+| `IPodShuffleDeckView.swift` (金属银方块) | `skin_ipod_shuffle_silver_shell.png` | `580 × 553` (`1.0488`) |
 | `GBCAtomicPurpleView.swift` | `skin_gbc_atomic_purple_shell.png` | `603 × 1001` (`0.6024`) |
 | `GBPocketGreenView.swift` | `skin_gb_pocket_green_shell.png` | `576 × 942` (`0.6115`) |
 | `GBDMG01View.swift` | `skin_gb_dmg01_shell.png` | `652 × 1088` (`0.5993`) |
-| `CDPlayerSkinView.swift` (MUJI CPD-4) | `skin_cd_muji_shell.png` | `718 × 738` (`0.9729`) |
-| `CDPlayerSkinView.swift` (Discman) | `skin_cd_discman_shell.png` | `703 × 849` (`0.8280`) |
-| `CDPlayerSkinView.swift` (1982 CD100) | `skin_cd_100_shell.png` | `870 × 654` (`1.3303`) |
+| `CDMujiDeckView.swift` (MUJI CPD-4) | `skin_cd_muji_shell.png` | `718 × 738` (`0.9729`) |
+| `CDDiscmanDeckView.swift` (Discman) | `skin_cd_discman_shell.png` | `703 × 849` (`0.8280`) |
+| `CD100DeckView.swift` (1982 CD100) | `skin_cd_100_shell.png` | `870 × 654` (`1.3303`) |
 
 ## 热替换与坐标校准工作流
 

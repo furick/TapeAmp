@@ -2,12 +2,15 @@ import SwiftUI
 import AppKit
 import TapeAmpLibrary
 
-/// All TapeAmp native skins (2 Modern Single-Window + 9 Retro Hardware Skins = 11 Independent Top-Level Skins).
+/// All TapeAmp native skins (2 Modern Single-Window + 12 Retro Hardware Skins = 14 Independent Top-Level Skins).
 public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case liquidGlass = "液态琉璃"
     case ambientGlow = "封面流光"
     case hifiStudio = "HiFi 双 VU 功放"
     case cassetteDeck = "Walkman 磁带机"
+    case ipodClassic = "iPod Classic"
+    case ipodNano = "iPod Nano"
+    case ipodShuffle = "iPod Shuffle"
     case cdMuji = "MUJI 壁挂 CD"
     case cdDiscman = "Discman 随身 CD"
     case cd100 = "CD100 1982 台机"
@@ -24,6 +27,9 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .ambientGlow: return "随专辑封面主色动态渐变"
         case .hifiStudio: return "拉丝铝材前级、双模拟 VU 表与同风格曲库"
         case .cassetteDeck: return "高清镂空金属磁带机 · 支持银蓝日间 / 黑金夜间"
+        case .ipodClassic: return "阳极铝转盘与 3D 封面流 · 支持阳极银 / 曜石黑"
+        case .ipodNano: return "电光湖蓝修长铝壳 · 竖屏封面歌词与旋转转盘"
+        case .ipodShuffle: return "无屏阳极银背夹方块 · 同心圆键与实体拨片"
         case .cdMuji: return "极简哑白壁挂拉绳 · 裸露光盘旋转"
         case .cdDiscman: return "1984 便携金属掀盖 · 暗夜冷蓝光驱"
         case .cd100: return "1982 经典香槟银台机 · 翡翠 VFD 屏"
@@ -40,6 +46,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .ambientGlow: return "paintpalette"
         case .hifiStudio: return "dial.high"
         case .cassetteDeck: return "recordingtape"
+        case .ipodClassic, .ipodNano, .ipodShuffle: return "ipod"
         case .cdMuji, .cdDiscman, .cd100: return "opticaldisc"
         case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return "gamecontroller"
         case .winampClassic: return "waveform.badge.magnifyingglass"
@@ -52,6 +59,9 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .ambientGlow: return Color(hex: "#a855f7")
         case .hifiStudio: return Color(hex: "#38bdf8")
         case .cassetteDeck: return Color(hex: "#f97316")
+        case .ipodClassic: return Color(hex: "#94a3b8")
+        case .ipodNano: return Color(hex: "#0ea5e9")
+        case .ipodShuffle: return Color(hex: "#cbd5e1")
         case .cdMuji: return Color(hex: "#d97706")
         case .cdDiscman: return Color(hex: "#38bdf8")
         case .cd100: return Color(hex: "#16a34a")
@@ -64,11 +74,15 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var usesLiveMeters: Bool {
         switch self {
-        case .hifiStudio, .winampClassic, .cassetteDeck, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
+        case .hifiStudio, .winampClassic, .cassetteDeck, .ipodNano, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
             return true
         default:
             return false
         }
+    }
+
+    public var isIPod: Bool {
+        self == .ipodClassic || self == .ipodNano || self == .ipodShuffle
     }
 
     public var isHandheld: Bool {
@@ -105,9 +119,9 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     /// Explicit Day/Night capability: only skins with true Light/Dark visual variants expose appearance switching.
     public var supportsAppearanceMode: Bool {
         switch self {
-        case .liquidGlass, .cassetteDeck:
+        case .liquidGlass, .cassetteDeck, .ipodClassic:
             return true
-        case .ambientGlow, .hifiStudio, .cdMuji, .cdDiscman, .cd100, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01, .winampClassic:
+        case .ambientGlow, .hifiStudio, .ipodNano, .ipodShuffle, .cdMuji, .cdDiscman, .cd100, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01, .winampClassic:
             return false
         }
     }
@@ -118,7 +132,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var isDarkPreferred: Bool {
         switch self {
-        case .cassetteDeck, .cdMuji, .gbDMG01: return false
+        case .cassetteDeck, .ipodClassic, .ipodShuffle, .cdMuji, .gbDMG01: return false
         default: return true
         }
     }
@@ -126,6 +140,9 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
     /// Pure borderless bare-hardware chassis dimensions (excluding outer desktop shadow margin).
     public var soloHardwareChassisSize: CGSize {
         switch self {
+        case .ipodClassic: return CGSize(width: 316, height: 527)
+        case .ipodNano: return CGSize(width: 214, height: 542)
+        case .ipodShuffle: return CGSize(width: 280, height: 267)
         case .gbDMG01: return CGSize(width: 318, height: 552)
         case .gbPocketGreen: return CGSize(width: 312, height: 538)
         case .gbcAtomicPurple: return CGSize(width: 312, height: 544)
@@ -136,16 +153,20 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    /// Compact Option 2A companion console dimensions (matches bare hardware chassis height 1:1 for full-height sub-screen density).
+    /// Compact Option 2A companion console dimensions (matches bare hardware chassis height 1:1 for full-height sub-screen density;
+    /// iPod Shuffle uses a graceful 446pt height so queue/lyrics show 6+ full rows beside the compact aluminum square).
     public var compactPeripheralSize: CGSize {
-        CGSize(width: 316, height: soloHardwareChassisSize.height)
+        if self == .ipodShuffle {
+            return CGSize(width: 316, height: 446)
+        }
+        return CGSize(width: 316, height: soloHardwareChassisSize.height)
     }
 
     /// Fixed left sub-screen column width inside the expanded Option 2A horizontal dual-column console.
     public func hardwareSubScreenColumnWidth(forScreenWidth screenWidth: CGFloat) -> CGFloat {
         let isNarrow = screenWidth <= 1460
         switch self {
-        case .gbDMG01, .gbPocketGreen, .gbcAtomicPurple:
+        case .ipodClassic, .ipodNano, .ipodShuffle, .gbDMG01, .gbPocketGreen, .gbcAtomicPurple:
             return isNarrow ? 286 : 300
         case .cdMuji, .cdDiscman, .cd100:
             return isNarrow ? 276 : 292
@@ -161,6 +182,12 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         let isNarrow = screenWidth <= 1460
         let isWide = screenWidth >= 1640
         switch self {
+        case .ipodClassic:
+            return CGSize(width: isNarrow ? 920 : (isWide ? 984 : 960), height: 527)
+        case .ipodNano:
+            return CGSize(width: isNarrow ? 920 : (isWide ? 1000 : 968), height: 542)
+        case .ipodShuffle:
+            return CGSize(width: isNarrow ? 892 : (isWide ? 968 : 940), height: 504)
         case .gbDMG01:
             return CGSize(width: isNarrow ? 920 : (isWide ? 984 : 960), height: 552)
         case .gbPocketGreen:
@@ -198,6 +225,12 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return "DMG-01 · LINK CONSOLE"
         case .cassetteDeck:
             return "\(walkmanColorway.modelCode) · CONSOLE"
+        case .ipodClassic:
+            return "CLASSIC · DOCK CONSOLE"
+        case .ipodNano:
+            return "NANO · DOCK CONSOLE"
+        case .ipodShuffle:
+            return "SHUFFLE · DOCK CONSOLE"
         case .cdMuji:
             return "MUJI CPD-4 · CONSOLE"
         case .cdDiscman:
@@ -226,8 +259,8 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return NSSize(width: 920, height: 640)
         case .cdMuji, .cdDiscman, .cd100:
             return NSSize(width: 880, height: 630)
-        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
-            return NSSize(width: 840, height: 650)
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01, .ipodClassic, .ipodNano, .ipodShuffle:
+            return NSSize(width: 840, height: 640)
         case .winampClassic:
             return NSSize(width: 720, height: 560)
         }
@@ -243,8 +276,10 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return NSSize(width: 520, height: 580)
         case .cdMuji, .cdDiscman, .cd100:
             return NSSize(width: 470, height: 540)
-        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
-            return NSSize(width: 400, height: 560)
+        case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01, .ipodClassic, .ipodNano:
+            return NSSize(width: 400, height: 540)
+        case .ipodShuffle:
+            return NSSize(width: 312, height: 300)
         case .winampClassic:
             return NSSize(width: 412, height: 220)
         }
@@ -269,6 +304,39 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
             case .cd100: return .cd100
             }
         default: return .liquidGlass
+        }
+    }
+}
+
+/// 2 Pixel-Locked Anodized Aluminum Finishes for iPod Classic (Day Silver / Night Obsidian).
+public enum IPodClassicFinish: String, CaseIterable, Identifiable, Codable, Sendable {
+    case silverDay = "阳极银日间"
+    case obsidianNight = "曜石黑夜间"
+
+    public var id: String { rawValue }
+
+    public var isDay: Bool {
+        self == .silverDay
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .silverDay: return "阳极银"
+        case .obsidianNight: return "曜石黑"
+        }
+    }
+
+    public var modelCode: String {
+        switch self {
+        case .silverDay: return "CLASSIC SILVER"
+        case .obsidianNight: return "CLASSIC OBSIDIAN"
+        }
+    }
+
+    public var plateAssetName: String {
+        switch self {
+        case .silverDay: return "skin_ipod_classic_silver_shell"
+        case .obsidianNight: return "skin_ipod_classic_black_shell"
         }
     }
 }
@@ -497,6 +565,7 @@ public struct SkinPalette {
         colorScheme: ColorScheme = .dark,
         walkmanColorway: WalkmanColorway = .dayBlueSilver,
         cdPlayerStyle: CDPlayerStyle = .cd100,
+        ipodClassicFinish: IPodClassicFinish = .silverDay,
         ambientPrimary: Color,
         ambientAccent: Color,
         custom: CustomThemeSpec? = nil
@@ -713,6 +782,71 @@ public struct SkinPalette {
                 border: Color(hex: "#4ADE80").opacity(0.18),
                 useVibrancy: false,
                 isLight: false,
+                material: mat
+            )
+        case .ipodClassic:
+            let mat = HardwareMaterialProfile.resolve(skin: .ipodClassic, ipodClassicFinish: ipodClassicFinish)
+            if ipodClassicFinish.isDay {
+                return SkinPalette(
+                    windowBackground: mat.screenBg,
+                    sidebarBackground: mat.screenSidebarBg,
+                    cardSurface: Color.black.opacity(0.045),
+                    dockBackground: mat.shellSecondary,
+                    accent: Color(hex: "#1d72e8"),
+                    secondaryAccent: Color(hex: "#0284c7"),
+                    primaryText: mat.screenPrimaryText,
+                    secondaryText: mat.screenSecondaryText,
+                    border: Color.black.opacity(0.095),
+                    useVibrancy: false,
+                    isLight: true,
+                    material: mat
+                )
+            } else {
+                return SkinPalette(
+                    windowBackground: mat.screenBg,
+                    sidebarBackground: mat.screenSidebarBg,
+                    cardSurface: Color.white.opacity(0.065),
+                    dockBackground: mat.shellSecondary,
+                    accent: Color(hex: "#38bdf8"),
+                    secondaryAccent: Color(hex: "#60a5fa"),
+                    primaryText: mat.screenPrimaryText,
+                    secondaryText: mat.screenSecondaryText,
+                    border: Color.white.opacity(0.11),
+                    useVibrancy: false,
+                    isLight: false,
+                    material: mat
+                )
+            }
+        case .ipodNano:
+            let mat = HardwareMaterialProfile.resolve(skin: .ipodNano)
+            return SkinPalette(
+                windowBackground: mat.screenBg,
+                sidebarBackground: mat.screenSidebarBg,
+                cardSurface: Color.white.opacity(0.07),
+                dockBackground: mat.shellSecondary,
+                accent: Color(hex: "#38bdf8"),
+                secondaryAccent: Color(hex: "#0ea5e9"),
+                primaryText: mat.screenPrimaryText,
+                secondaryText: mat.screenSecondaryText,
+                border: Color(hex: "#38bdf8").opacity(0.18),
+                useVibrancy: false,
+                isLight: false,
+                material: mat
+            )
+        case .ipodShuffle:
+            let mat = HardwareMaterialProfile.resolve(skin: .ipodShuffle)
+            return SkinPalette(
+                windowBackground: mat.screenBg,
+                sidebarBackground: mat.screenSidebarBg,
+                cardSurface: Color.black.opacity(0.045),
+                dockBackground: mat.shellSecondary,
+                accent: Color(hex: "#111827"),
+                secondaryAccent: Color(hex: "#16a34a"),
+                primaryText: mat.screenPrimaryText,
+                secondaryText: mat.screenSecondaryText,
+                border: Color.black.opacity(0.09),
+                useVibrancy: false,
+                isLight: true,
                 material: mat
             )
         case .cdDiscman:

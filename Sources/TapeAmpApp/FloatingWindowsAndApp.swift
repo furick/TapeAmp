@@ -138,6 +138,7 @@ public struct ModernMiniCapsuleView: View {
             colorScheme: effScheme,
             walkmanColorway: store.walkmanColorway,
             cdPlayerStyle: store.cdPlayerStyle,
+            ipodClassicFinish: store.ipodClassicFinish,
             ambientPrimary: store.ambientPrimaryColor,
             ambientAccent: store.ambientAccentColor,
             custom: store.customTheme
@@ -507,6 +508,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         case modern
         case hifi
         case walkman
+        case ipod
         case cdPlayer
         case handheld
         case winamp
@@ -516,6 +518,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             case .liquidGlass, .ambientGlow: return .modern
             case .hifiStudio: return .hifi
             case .cassetteDeck: return .walkman
+            case .ipodClassic, .ipodNano, .ipodShuffle: return .ipod
             case .cdMuji, .cdDiscman, .cd100: return .cdPlayer
             case .gbcAtomicPurple, .gbPocketGreen, .gbDMG01: return .handheld
             case .winampClassic: return .winamp

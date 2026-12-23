@@ -195,6 +195,11 @@ public final class TapeAmpStore: ObservableObject {
             }
         }
     }
+    @Published public var ipodClassicFinish: IPodClassicFinish = .silverDay {
+        didSet {
+            UserDefaults.standard.set(ipodClassicFinish.rawValue, forKey: "com.tapeamp.ipodClassicFinish")
+        }
+    }
     @Published public var libraryAppearance: LibraryAppearanceMode = .system {
         didSet {
             UserDefaults.standard.set(libraryAppearance.rawValue, forKey: "com.tapeamp.libraryAppearance")
@@ -393,6 +398,11 @@ public final class TapeAmpStore: ObservableObject {
             } else if !effectiveDark && !walkmanColorway.isDay {
                 walkmanColorway = lastDayWalkmanColorway
             }
+        case .ipodClassic:
+            let desired: IPodClassicFinish = effectiveDark ? .obsidianNight : .silverDay
+            if ipodClassicFinish != desired {
+                ipodClassicFinish = desired
+            }
         default:
             break
         }
@@ -465,6 +475,10 @@ public final class TapeAmpStore: ObservableObject {
            let cd = CDPlayerStyle(rawValue: rawCD) {
             self.cdPlayerStyle = cd
             restoredCDStyle = cd
+        }
+        if let rawIPod = UserDefaults.standard.string(forKey: "com.tapeamp.ipodClassicFinish"),
+           let finish = IPodClassicFinish(rawValue: rawIPod) {
+            self.ipodClassicFinish = finish
         }
         let persistedRawSkin = UserDefaults.standard.string(forKey: "com.tapeamp.activeSkin")
         if let rawSkin = persistedRawSkin {

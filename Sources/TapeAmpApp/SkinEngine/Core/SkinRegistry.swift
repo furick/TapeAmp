@@ -4,7 +4,7 @@ import TapeAmpLibrary
 
 // ============================================================================
 // SkinEngine Core: SkinRegistry
-// Central @MainActor registry holding all 11 independent top-level TapeAmp skins.
+// Central @MainActor registry holding all 14 independent top-level TapeAmp skins.
 // Every skin is declared by a self-contained `TapeAmpSkinManifest` under
 // `Sources/TapeAmpApp/Skins/<Skin>/` — zero central `switch activeSkin` glue!
 // ============================================================================
@@ -43,16 +43,19 @@ public final class SkinRegistry {
         register(manifest.makeDescriptor())
     }
 
-    // MARK: - Built-In Manifest Registration (11 Independent Skins)
+    // MARK: - Built-In Manifest Registration (14 Independent Skins)
 
     private func registerBuiltInSkins() {
         // Modern Single-Window Skins (2)
         register(LiquidGlassSkinManifest.self)
         register(AmbientGlowSkinManifest.self)
 
-        // Independent Borderless Hardware Skins with Option 2A Companion Console (8)
+        // Independent Borderless Hardware Skins with Option 2A Companion Console (11)
         register(HiFiStudioSkinManifest.self)
         register(WalkmanSkinManifest.self)
+        register(IPodClassicSkinManifest.self)
+        register(IPodNanoSkinManifest.self)
+        register(IPodShuffleSkinManifest.self)
         register(CDMujiSkinManifest.self)
         register(CDDiscmanSkinManifest.self)
         register(CD100SkinManifest.self)

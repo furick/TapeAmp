@@ -1071,7 +1071,7 @@ public struct SkinSwitcherPopoverView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
 
-            // Quick Day/Night HD Finish Switcher inside Skin Popover for Walkman
+            // Quick Day/Night HD Finish Switcher inside Skin Popover for Walkman & iPod Classic
             if store.activeSkin == .cassetteDeck {
                 HStack(spacing: 6) {
                     let isDay = store.walkmanColorway.isDay
@@ -1095,6 +1095,35 @@ public struct SkinSwitcherPopoverView: View {
                     .padding(.vertical, 4.5)
                     .frame(maxWidth: .infinity)
                     .background(!isDay ? Color(hex: "#d97706") : Color.primary.opacity(0.06))
+                    .foregroundColor(!isDay ? .white : .primary)
+                    .cornerRadius(6)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+            } else if store.activeSkin == .ipodClassic {
+                HStack(spacing: 6) {
+                    let isDay = store.ipodClassicFinish.isDay
+                    Button("阳极银") {
+                        store.ipodClassicFinish = .silverDay
+                    }
+                    .font(.system(size: 10.5, weight: isDay ? .bold : .medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .frame(maxWidth: .infinity)
+                    .background(isDay ? Color(hex: "#1d72e8") : Color.primary.opacity(0.06))
+                    .foregroundColor(isDay ? .white : .primary)
+                    .cornerRadius(6)
+                    .buttonStyle(.plain)
+
+                    Button("曜石黑") {
+                        store.ipodClassicFinish = .obsidianNight
+                    }
+                    .font(.system(size: 10.5, weight: !isDay ? .bold : .medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .frame(maxWidth: .infinity)
+                    .background(!isDay ? Color(hex: "#334155") : Color.primary.opacity(0.06))
                     .foregroundColor(!isDay ? .white : .primary)
                     .cornerRadius(6)
                     .buttonStyle(.plain)

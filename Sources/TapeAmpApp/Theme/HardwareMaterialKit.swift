@@ -73,7 +73,8 @@ public struct HardwareMaterialProfile: Sendable {
     public static func resolve(
         skin: SkinKind,
         walkmanColorway: WalkmanColorway = .dayBlueSilver,
-        cdPlayerStyle: CDPlayerStyle = .cd100
+        cdPlayerStyle: CDPlayerStyle = .cd100,
+        ipodClassicFinish: IPodClassicFinish = .silverDay
     ) -> HardwareMaterialProfile {
         switch skin {
         case .gbDMG01:
@@ -306,6 +307,119 @@ public struct HardwareMaterialProfile: Sendable {
                     isShellLight: false
                 )
             }
+
+        case .ipodClassic:
+            if ipodClassicFinish.isDay {
+                return HardwareMaterialProfile(
+                    isHardware: true,
+                    texture: .brushedAluminum,
+                    shellBase: Color(hex: "#E1E2E6"),
+                    shellSecondary: Color(hex: "#CFD2D8"),
+                    shellTopBevel: Color.white.opacity(0.86),
+                    shellBottomShadow: Color(hex: "#7C828E").opacity(0.42),
+                    seamColor: Color(hex: "#6B7280").opacity(0.32),
+                    bezelDarkFrame: Color(hex: "#B5BAC3"),
+                    screenBg: Color(hex: "#F5F7FB"),
+                    screenSidebarBg: Color(hex: "#E8ECF3"),
+                    screenPrimaryText: Color(hex: "#111827"),
+                    screenSecondaryText: Color(hex: "#4B5563"),
+                    screenActiveBg: Color(hex: "#1D72E8").opacity(0.16),
+                    screenActiveText: Color(hex: "#1D72E8"),
+                    isLCDMonochrome: false,
+                    lcdPixelGridOpacity: 0,
+                    keycapBg: Color(hex: "#F2F3F6"),
+                    keycapActiveBg: Color(hex: "#D6DAE2"),
+                    keycapText: Color(hex: "#374151"),
+                    keycapActiveText: Color(hex: "#1D72E8"),
+                    keycapBorder: Color(hex: "#9CA3AF").opacity(0.55),
+                    ledAccent: Color(hex: "#1D72E8"),
+                    toggleLedAccent: Color(hex: "#22C55E"),
+                    isShellLight: true
+                )
+            } else {
+                return HardwareMaterialProfile(
+                    isHardware: true,
+                    texture: .brushedAluminum,
+                    shellBase: Color(hex: "#1E2026"),
+                    shellSecondary: Color(hex: "#14161B"),
+                    shellTopBevel: Color.white.opacity(0.15),
+                    shellBottomShadow: Color.black.opacity(0.62),
+                    seamColor: Color.white.opacity(0.10),
+                    bezelDarkFrame: Color(hex: "#0B0D11"),
+                    screenBg: Color(hex: "#10131A"),
+                    screenSidebarBg: Color(hex: "#161A23"),
+                    screenPrimaryText: Color(hex: "#F8FAFC"),
+                    screenSecondaryText: Color(hex: "#94A3B8"),
+                    screenActiveBg: Color(hex: "#38BDF8").opacity(0.20),
+                    screenActiveText: Color(hex: "#38BDF8"),
+                    isLCDMonochrome: false,
+                    lcdPixelGridOpacity: 0,
+                    keycapBg: Color(hex: "#272A32"),
+                    keycapActiveBg: Color(hex: "#181A20"),
+                    keycapText: Color(hex: "#CBD5E1"),
+                    keycapActiveText: Color(hex: "#38BDF8"),
+                    keycapBorder: Color.white.opacity(0.14),
+                    ledAccent: Color(hex: "#38BDF8"),
+                    toggleLedAccent: Color(hex: "#38BDF8"),
+                    isShellLight: false
+                )
+            }
+
+        case .ipodNano:
+            return HardwareMaterialProfile(
+                isHardware: true,
+                texture: .brushedAluminum,
+                shellBase: Color(hex: "#0C86C6"),
+                shellSecondary: Color(hex: "#076396"),
+                shellTopBevel: Color(hex: "#7DD3FC").opacity(0.45),
+                shellBottomShadow: Color.black.opacity(0.45),
+                seamColor: Color(hex: "#03456B").opacity(0.55),
+                bezelDarkFrame: Color(hex: "#0A1929"),
+                screenBg: Color(hex: "#0D1724"),
+                screenSidebarBg: Color(hex: "#122133"),
+                screenPrimaryText: Color(hex: "#F0F9FF"),
+                screenSecondaryText: Color(hex: "#93C5FD"),
+                screenActiveBg: Color(hex: "#38BDF8").opacity(0.22),
+                screenActiveText: Color(hex: "#7DD3FC"),
+                isLCDMonochrome: false,
+                lcdPixelGridOpacity: 0,
+                keycapBg: Color(hex: "#1094D8"),
+                keycapActiveBg: Color(hex: "#075B8A"),
+                keycapText: Color(hex: "#E0F2FE"),
+                keycapActiveText: Color.white,
+                keycapBorder: Color(hex: "#05476E").opacity(0.80),
+                ledAccent: Color(hex: "#38BDF8"),
+                toggleLedAccent: Color(hex: "#4ADE80"),
+                isShellLight: false
+            )
+
+        case .ipodShuffle:
+            return HardwareMaterialProfile(
+                isHardware: true,
+                texture: .brushedAluminum,
+                shellBase: Color(hex: "#DDDFE4"),
+                shellSecondary: Color(hex: "#CBCED5"),
+                shellTopBevel: Color.white.opacity(0.88),
+                shellBottomShadow: Color(hex: "#787E8B").opacity(0.42),
+                seamColor: Color(hex: "#6B7280").opacity(0.32),
+                bezelDarkFrame: Color(hex: "#B3B8C2"),
+                screenBg: Color(hex: "#F4F5F8"),
+                screenSidebarBg: Color(hex: "#E7E9EF"),
+                screenPrimaryText: Color(hex: "#111827"),
+                screenSecondaryText: Color(hex: "#4B5563"),
+                screenActiveBg: Color(hex: "#111827").opacity(0.12),
+                screenActiveText: Color(hex: "#111827"),
+                isLCDMonochrome: false,
+                lcdPixelGridOpacity: 0,
+                keycapBg: Color(hex: "#F0F1F4"),
+                keycapActiveBg: Color(hex: "#D4D7DF"),
+                keycapText: Color(hex: "#374151"),
+                keycapActiveText: Color(hex: "#111827"),
+                keycapBorder: Color(hex: "#9CA3AF").opacity(0.55),
+                ledAccent: Color(hex: "#16A34A"),
+                toggleLedAccent: Color(hex: "#22C55E"),
+                isShellLight: true
+            )
 
         case .hifiStudio:
             return HardwareMaterialProfile(
