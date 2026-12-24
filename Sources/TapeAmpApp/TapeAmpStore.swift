@@ -42,15 +42,65 @@ public enum RightPanelMode: Equatable, Sendable {
     case comments(String)
 }
 
+/// Isolated ~0.2 Hz active lyric line store so scrolling/desktop lyrics never wake on 30 Hz meters or 10 Hz clock ticks.
+@MainActor
+public final class LyricClockStore: ObservableObject {
+    @Published public var activeLyricIndex: Int?
+}
+
+/// Isolated playback progress store (never fires on 30 Hz audio level meters).
+@MainActor
+public final class ProgressClockStore: ObservableObject {
+    @Published public var currentTime: Double = 0
+    @Published public var duration: Double = 0
+}
+
+/// Isolated 1 Hz integer-second clock store for `MM:SS` text labels.
+@MainActor
+public final class SecondClockStore: ObservableObject {
+    @Published public var elapsedSecond: Int = 0
+    @Published public var durationSecond: Int = 0
+}
+
 /// High-frequency (10–30 Hz) playback clock, level meters & active lyric index isolated from `TapeAmpStore`.
 /// Only tiny leaf views (scrubber, digital clock, VU/spectrum, Walkman bay, lyrics) observe this object,
 /// dropping full-library SwiftUI diffing during playback from 30 Hz -> 0 Hz!
 @MainActor
 public final class PlaybackClockStore: ObservableObject {
-    @Published public var currentTime: Double = 0
-    @Published public var duration: Double = 0
+    public let progress = ProgressClockStore()
+    public let second = SecondClockStore()
+    public let lyric = LyricClockStore()
+
+    @Published public var currentTime: Double = 0 {
+        didSet {
+            if abs(progress.currentTime - currentTime) > 0.001 {
+                progress.currentTime = currentTime
+            }
+            let whole = max(0, Int(currentTime.rounded(.down)))
+            if second.elapsedSecond != whole {
+                second.elapsedSecond = whole
+            }
+        }
+    }
+    @Published public var duration: Double = 0 {
+        didSet {
+            if abs(progress.duration - duration) > 0.001 {
+                progress.duration = duration
+            }
+            let whole = max(0, Int(duration.rounded(.down)))
+            if second.durationSecond != whole {
+                second.durationSecond = whole
+            }
+        }
+    }
     @Published public var meterSnapshot: AudioMeterSnapshot = .silent
-    @Published public var activeLyricIndex: Int?
+    @Published public var activeLyricIndex: Int? {
+        didSet {
+            if lyric.activeLyricIndex != activeLyricIndex {
+                lyric.activeLyricIndex = activeLyricIndex
+            }
+        }
+    }
 }
 
 @MainActor
@@ -145,6 +195,11 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var artists: [ArtistSummary] = []
     @Published public var playHistory: [PlayHistoryEntry] = []
     @Published public var libraryDataRevision: UInt64 = 0
+    @Published public var librarySortRevision: UInt64 = 0
+    @Published public var sortPreferences: PerViewLibrarySortPreferences = PerViewLibrarySortPreferences()
+    @Published public private(set) var appliedSortPreferences: PerViewLibrarySortPreferences = PerViewLibrarySortPreferences()
+    @Published public private(set) var appliedSortOrder: LibrarySortOrder = .defaultOrder
+    public private(set) var libraryContentRevision: UInt64 = 0
     @Published public var playlists: [PlaylistRecord] = []
     @Published public var smartPlaylists: [SmartPlaylistRecord] = []
     @Published public var watchedFolders: [String] = []
@@ -314,6 +369,9 @@ public final class TapeAmpStore: ObservableObject {
             if isMainWindowVisible != isPlayerWindowVisible {
                 isMainWindowVisible = isPlayerWindowVisible
             }
+            if isPlayerWindowVisible {
+                flushLatestPlaybackClockToUI()
+            }
             updateMeterActivation()
         }
     }
@@ -322,15 +380,28 @@ public final class TapeAmpStore: ObservableObject {
             if isPlayerWindowVisible != isMainWindowVisible {
                 isPlayerWindowVisible = isMainWindowVisible
             }
+            if isMainWindowVisible {
+                flushLatestPlaybackClockToUI()
+            }
             updateMeterActivation()
         }
     }
     @Published public var isLibraryWindowVisible: Bool = false
     @Published public var isWindowOccluded: Bool = false {
-        didSet { updateMeterActivation() }
+        didSet {
+            if !isWindowOccluded {
+                flushLatestPlaybackClockToUI()
+            }
+            updateMeterActivation()
+        }
     }
     @Published public var isMiniPlayerVisible: Bool = false {
-        didSet { updateMeterActivation() }
+        didSet {
+            if isMiniPlayerVisible {
+                flushLatestPlaybackClockToUI()
+            }
+            updateMeterActivation()
+        }
     }
     @Published public var showSkinPopover: Bool = false
     @Published public var librarySkinPopoverToggleToken: Int = 0
@@ -360,6 +431,13 @@ public final class TapeAmpStore: ObservableObject {
     public var onAppIconStyleChanged: ((AppIconStyle) -> Void)?
 
     private var meterTimer: Timer?
+    private var meterTimerInterval: TimeInterval = 0
+    /// Tracks whether TapeAmp is the frontmost macOS application (non-@Published to avoid full-tree diffs on focus switch).
+    public private(set) var isAppActive: Bool = NSApp.isActive
+    /// Authoritative playback position/duration kept up-to-date at 0 UI cost even when window is hidden/occluded.
+    public private(set) var latestPlaybackTime: Double = 0
+    public private(set) var latestPlaybackDuration: Double = 0
+    private var latestActiveLyricIndex: Int?
     private var lastBannerTask: Task<Void, Never>?
     private var rawCurrentLyricsText: String = ""
     private var cachedNowPlayingArtworkData: Data?
@@ -376,6 +454,7 @@ public final class TapeAmpStore: ObservableObject {
     private var libraryDataVersion: UInt64 = 0
     private var trackReloadGeneration: UInt64 = 0
     private var lastLoadedTracksKey: String = ""
+    private var latestPlaybackGeneration: UInt64 = 0
 
     /// True ONLY when UI animation loops (Walkman 3D CADisplayLink / VU / Spectrum) are allowed to tick.
     /// Strictly enforces Energy Hard Rule #1: 0 Hz when occluded, minimized, hidden, or paused!
@@ -523,6 +602,11 @@ public final class TapeAmpStore: ObservableObject {
         if UserDefaults.standard.object(forKey: "com.tapeamp.autoSwitchEQByDevice") != nil {
             self.autoSwitchEQByDevice = UserDefaults.standard.bool(forKey: "com.tapeamp.autoSwitchEQByDevice")
         }
+        if let rawSortPrefs = UserDefaults.standard.data(forKey: "com.tapeamp.perViewSortPreferences"),
+           let restoredSort = try? JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: rawSortPrefs) {
+            self.sortPreferences = restoredSort
+            self.appliedSortPreferences = restoredSort
+        }
         if let rawDSP = UserDefaults.standard.data(forKey: "com.tapeamp.dspConfig"),
            let restoredDSP = try? JSONDecoder().decode(DSPConfiguration.self, from: rawDSP) {
             self.dspConfig = restoredDSP
@@ -619,6 +703,12 @@ public final class TapeAmpStore: ObservableObject {
         audioEngine.onStatusUpdate = { [weak self] update in
             Task { @MainActor in
                 guard let self else { return }
+                if update.generation > 0 {
+                    if update.generation < self.latestPlaybackGeneration {
+                        return
+                    }
+                    self.latestPlaybackGeneration = update.generation
+                }
                 let stateChanged = (self.playbackState != update.state)
                 if stateChanged {
                     self.playbackState = update.state
@@ -626,12 +716,28 @@ public final class TapeAmpStore: ObservableObject {
                 if update.state == .playing {
                     self.consecutiveUnreachableSkips = 0
                 }
-                // Write high-frequency clock updates ONLY to isolated `clock` (never wakes main library views!)
-                if update.currentTime >= 0, abs(self.clock.currentTime - update.currentTime) > 0.015 {
-                    self.clock.currentTime = update.currentTime
+                // Track authoritative playback position at zero UI cost even when occluded/hidden/closed.
+                if update.currentTime >= 0 {
+                    self.latestPlaybackTime = update.currentTime
                 }
-                if update.duration >= 0, abs(self.clock.duration - update.duration) > 0.01 {
-                    self.clock.duration = update.duration
+                if update.duration >= 0 {
+                    self.latestPlaybackDuration = update.duration
+                }
+
+                // Publish UI clock strictly under Energy & Background Guardrails:
+                // - Occluded / hidden / minimized / closed (`!shouldAnimateVisuals`): 0 Hz UI clock publishing!
+                // - Non-frontmost visible (`!isAppActive && !isMiniPlayerVisible`): throttled to 2 Hz (0.5s delta)
+                // - Frontmost or floating Mini Player: smooth 10 Hz (0.05s delta)
+                if self.shouldAnimateVisuals {
+                    let timeThreshold: Double = (self.isAppActive || self.isMiniPlayerVisible) ? 0.05 : 0.5
+                    if update.currentTime >= 0,
+                       abs(self.clock.currentTime - update.currentTime) >= timeThreshold
+                        || (update.currentTime == 0 && self.clock.currentTime != 0) {
+                        self.clock.currentTime = update.currentTime
+                    }
+                    if update.duration >= 0, abs(self.clock.duration - update.duration) > 0.01 {
+                        self.clock.duration = update.duration
+                    }
                 }
                 if let fmt = update.streamFormat, self.currentStreamFormat != fmt {
                     self.currentStreamFormat = fmt
@@ -644,6 +750,9 @@ public final class TapeAmpStore: ObservableObject {
                 }
                 self.updateActiveLyricLine()
                 if stateChanged {
+                    if self.shouldAnimateVisuals {
+                        self.flushLatestPlaybackClockToUI()
+                    }
                     self.syncNowPlaying()
                     self.updateMeterActivation()
                 }
@@ -797,25 +906,64 @@ public final class TapeAmpStore: ObservableObject {
         updateMeterActivation()
     }
 
-    public func updateMeterActivation() {
-        let needsMeter = shouldAnimateVisuals && (activeSkin.usesLiveMeters || isMiniPlayerVisible)
-        audioEngine.meterEngine.isEnabled = needsMeter
-        if needsMeter {
-            startMeterTimer()
-        } else {
-            stopMeterTimer()
-            if playbackState != .playing {
-                clock.meterSnapshot = .silent
-            }
+    /// Updates frontmost activation state without triggering full-store view diffs; throttles background timers cleanly.
+    public func setAppActive(_ active: Bool) {
+        guard isAppActive != active else { return }
+        isAppActive = active
+        if active {
+            flushLatestPlaybackClockToUI()
+        }
+        updateMeterActivation()
+    }
+
+    /// Immediately reconciles UI clocks and active lyric line from authoritative playback state on focus/un-occlusion.
+    public func flushLatestPlaybackClockToUI() {
+        if latestPlaybackDuration >= 0, abs(clock.duration - latestPlaybackDuration) > 0.01 {
+            clock.duration = latestPlaybackDuration
+        }
+        if latestPlaybackTime >= 0, abs(clock.currentTime - latestPlaybackTime) > 0.01 {
+            clock.currentTime = latestPlaybackTime
+        }
+        if clock.activeLyricIndex != latestActiveLyricIndex {
+            clock.activeLyricIndex = latestActiveLyricIndex
         }
     }
 
-    private func startMeterTimer() {
-        guard meterTimer == nil else { return }
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+    /// Desired meter polling interval: 30 Hz when frontmost/mini, 8 Hz when non-frontmost visible, 0 Hz when occluded/paused.
+    public var desiredMeterTimerInterval: TimeInterval? {
+        guard shouldAnimateVisuals && (activeSkin.usesLiveMeters || isMiniPlayerVisible) else {
+            return nil
+        }
+        return (isAppActive || isMiniPlayerVisible) ? (1.0 / 30.0) : (1.0 / 8.0)
+    }
+
+    public func updateMeterActivation() {
+        guard let interval = desiredMeterTimerInterval else {
+            audioEngine.meterEngine.isEnabled = false
+            stopMeterTimer()
+            if playbackState != .playing && clock.meterSnapshot != .silent {
+                clock.meterSnapshot = .silent
+            }
+            return
+        }
+        audioEngine.meterEngine.isEnabled = true
+        startMeterTimer(interval: interval)
+    }
+
+    private func startMeterTimer(interval: TimeInterval) {
+        if meterTimer != nil && abs(meterTimerInterval - interval) < 0.001 {
+            return
+        }
+        stopMeterTimer()
+        meterTimerInterval = interval
+        // Runs directly on Main RunLoop via `MainActor.assumeIsolated` (zero per-tick Task allocation or queue buildup!)
+        meterTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.shouldAnimateVisuals else { return }
-                self.clock.meterSnapshot = self.audioEngine.meterEngine.latestSnapshot()
+                let next = self.audioEngine.meterEngine.latestSnapshot()
+                if next != self.clock.meterSnapshot {
+                    self.clock.meterSnapshot = next
+                }
             }
         }
     }
@@ -823,6 +971,7 @@ public final class TapeAmpStore: ObservableObject {
     private func stopMeterTimer() {
         meterTimer?.invalidate()
         meterTimer = nil
+        meterTimerInterval = 0
     }
 
     // MARK: - Unified Library Refresh & Roon Focus Filtering
@@ -839,7 +988,7 @@ public final class TapeAmpStore: ObservableObject {
         )
     }
 
-    public func refreshLibraryState() {
+    public func refreshLibraryState(isFilterOrSortChange: Bool = false) {
         syncFilterOnlineSources()
         libraryRefreshGeneration &+= 1
         libraryDataVersion &+= 1
@@ -847,9 +996,10 @@ public final class TapeAmpStore: ObservableObject {
         let gen = libraryRefreshGeneration
         let db = self.database
         let filter = self.libraryFilter
+        let sortPrefs = self.sortPreferences
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let snap = db.fetchLibraryRefreshSnapshot(filter: filter)
+            let snap = db.fetchLibraryRefreshSnapshot(filter: filter, sortPreferences: sortPrefs)
             await MainActor.run { [weak self] in
                 guard let self, self.libraryRefreshGeneration == gen else { return }
                 self.watchedFolders = snap.watchedFolders
@@ -862,7 +1012,13 @@ public final class TapeAmpStore: ObservableObject {
                 self.playHistory = snap.playHistory
                 self.folderTrees = snap.folderTrees
                 self.allFilteredTracks = snap.filteredTracks
+                self.appliedSortOrder = filter.sortOrder
+                self.appliedSortPreferences = sortPrefs
                 self.libraryDataRevision &+= 1
+                self.libraryContentRevision &+= 1
+                if isFilterOrSortChange {
+                    self.librarySortRevision &+= 1
+                }
                 self.reloadTracksForCurrentDestination(force: true)
             }
         }
@@ -902,37 +1058,218 @@ public final class TapeAmpStore: ObservableObject {
         }
     }
 
+    // MARK: - Per-View Bidirectional Sorting (0-SQLite Instant Re-Sort + Persistence)
+
+    public func activeSortSpec(for context: LibrarySortContext) -> LibrarySortSpec {
+        sortPreferences[context]
+    }
+
+    public func appliedSortSpec(for context: LibrarySortContext) -> LibrarySortSpec {
+        appliedSortPreferences[context]
+    }
+
+    /// Selects a sort field for the given view; clicking the already-active field flips ascending <-> descending.
+    public func setSortField(_ field: LibrarySortField, for context: LibrarySortContext) {
+        let current = sortPreferences[context]
+        let next: LibrarySortSpec = (current.field == field)
+            ? current.toggledDirection()
+            : LibrarySortSpec(field: field, direction: field.defaultDirection)
+        applySortSpec(next, for: context)
+    }
+
+    /// Explicitly sets ascending or descending direction for the active sort field in `context`.
+    public func setSortDirection(_ direction: LibrarySortDirection, for context: LibrarySortContext) {
+        let current = sortPreferences[context]
+        guard current.direction != direction else { return }
+        applySortSpec(LibrarySortSpec(field: current.field, direction: direction), for: context)
+    }
+
+    /// One-click direction flip (`↑` <-> `↓`) for the current view's active sort field.
+    public func toggleSortDirection(for context: LibrarySortContext) {
+        applySortSpec(sortPreferences[context].toggledDirection(), for: context)
+    }
+
+    /// One-click A–Z alphabetical index toggle pill.
+    public func toggleAlphabetSort(for context: LibrarySortContext) {
+        let current = sortPreferences[context]
+        if current.supportsAlphabetIndex(for: context) {
+            let fallback: LibrarySortSpec = (context == .artists)
+                ? LibrarySortSpec(field: .trackCount, direction: .descending)
+                : LibrarySortSpec(field: .addedAt, direction: .descending)
+            applySortSpec(fallback, for: context)
+        } else {
+            applySortSpec(LibrarySortSpec(field: .title, direction: .ascending), for: context)
+        }
+    }
+
+    public func resetSort(for context: LibrarySortContext) {
+        applySortSpec(.defaultSpec(for: context), for: context)
+    }
+
+    private func persistSortPreferences() {
+        if let encoded = try? JSONEncoder().encode(sortPreferences) {
+            UserDefaults.standard.set(encoded, forKey: "com.tapeamp.perViewSortPreferences")
+        }
+    }
+
+    private func applySortSpec(_ spec: LibrarySortSpec, for context: LibrarySortContext) {
+        guard sortPreferences[context] != spec else { return }
+        sortPreferences[context] = spec
+        persistSortPreferences()
+
+        libraryRefreshGeneration &+= 1
+        trackReloadGeneration &+= 1
+        let gen = libraryRefreshGeneration
+        let dest = destination
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch context {
+        case .artists:
+            if artists.count <= 2000 {
+                self.artists = LibrarySorter.sortArtists(artists, by: spec)
+                self.appliedSortPreferences.artists = spec
+                self.libraryDataVersion &+= 1
+                self.libraryDataRevision &+= 1
+                self.librarySortRevision &+= 1
+                return
+            }
+            let curArtists = artists
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sorted = LibrarySorter.sortArtists(curArtists, by: spec)
+                await MainActor.run { [weak self] in
+                    guard let self, self.libraryRefreshGeneration == gen else { return }
+                    self.artists = sorted
+                    self.appliedSortPreferences.artists = spec
+                    self.libraryDataVersion &+= 1
+                    self.libraryDataRevision &+= 1
+                    self.librarySortRevision &+= 1
+                }
+            }
+
+        case .albums:
+            let curAlbums = albums
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sorted = LibrarySorter.sortAlbums(curAlbums, by: spec)
+                await MainActor.run { [weak self] in
+                    guard let self, self.libraryRefreshGeneration == gen else { return }
+                    self.albums = sorted
+                    self.appliedSortPreferences.albums = spec
+                    self.libraryDataVersion &+= 1
+                    self.libraryDataRevision &+= 1
+                    self.librarySortRevision &+= 1
+                }
+            }
+
+        case .tracks:
+            let curAllTracks = allFilteredTracks
+            let curTracks = tracks
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sortedAll = LibrarySorter.sortTracks(curAllTracks, by: spec)
+                let sortedActive: [TrackRecord]?
+                if !q.isEmpty || dest == .favorites {
+                    sortedActive = LibrarySorter.sortTracks(curTracks, by: spec)
+                } else if dest == .allTracks {
+                    sortedActive = sortedAll
+                } else {
+                    sortedActive = nil
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.libraryRefreshGeneration == gen else { return }
+                    self.libraryDataVersion &+= 1
+                    self.allFilteredTracks = sortedAll
+                    if let sortedActive {
+                        self.tracks = sortedActive
+                        if q.isEmpty && dest == .allTracks {
+                            self.lastLoadedTracksKey = "\(self.libraryDataVersion)|allTracks|\(spec.signature)"
+                        } else {
+                            self.lastLoadedTracksKey = "\(self.libraryDataVersion)|\(dest)|\(q)|\(self.libraryFilter.genre ?? "")|\(self.libraryFilter.sourceScope)|\(self.libraryFilter.specFilter.rawValue)|\(spec.signature)|\(self.libraryFilter.hideOfflineRemote)"
+                        }
+                    }
+                    self.appliedSortPreferences.tracks = spec
+                    self.libraryDataRevision &+= 1
+                    self.librarySortRevision &+= 1
+                }
+            }
+        }
+    }
+
     public func applyLibraryFilter(_ mutate: (inout LibraryQueryFilter) -> Void) {
+        let previous = libraryFilter
         mutate(&libraryFilter)
-        refreshLibraryState()
+        guard libraryFilter != previous else { return }
+
+        var prevNormalized = previous
+        prevNormalized.sortOrder = libraryFilter.sortOrder
+        let isSortOnlyChange = (prevNormalized == libraryFilter) && (previous.sortOrder != libraryFilter.sortOrder)
+
+        // Legacy compatibility path when caller mutates `libraryFilter.sortOrder` directly (e.g. Winamp ML)
+        if isSortOnlyChange {
+            let ctx: LibrarySortContext
+            switch destination {
+            case .albums: ctx = .albums
+            case .artists: ctx = .artists
+            default: ctx = .tracks
+            }
+            appliedSortOrder = libraryFilter.sortOrder
+            applySortSpec(libraryFilter.sortOrder.toSortSpec(for: ctx), for: ctx)
+            return
+        }
+
+        // Fast filtered projection path (skips playlists/stats/folderTrees/playHistory SQL queries!)
+        syncFilterOnlineSources()
+        libraryRefreshGeneration &+= 1
+        libraryDataVersion &+= 1
+        lastLoadedTracksKey = ""
+        let gen = libraryRefreshGeneration
+        let db = self.database
+        let filter = self.libraryFilter
+        let sortPrefs = self.sortPreferences
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let proj = db.fetchFilteredLibraryProjection(filter: filter, sortPreferences: sortPrefs)
+            await MainActor.run { [weak self] in
+                guard let self, self.libraryRefreshGeneration == gen else { return }
+                self.availableGenres = proj.availableGenres
+                self.albums = proj.albums
+                self.artists = proj.artists
+                self.allFilteredTracks = proj.filteredTracks
+                self.appliedSortOrder = filter.sortOrder
+                self.appliedSortPreferences = sortPrefs
+                self.libraryDataRevision &+= 1
+                self.libraryContentRevision &+= 1
+                self.librarySortRevision &+= 1
+                self.reloadTracksForCurrentDestination(force: true)
+            }
+        }
     }
 
     public func resetLibraryFilter() {
-        libraryFilter.genre = nil
-        libraryFilter.sourceScope = .all
-        libraryFilter.specFilter = .all
-        libraryFilter.sortOrder = .defaultOrder
-        refreshLibraryState()
+        applyLibraryFilter { filter in
+            filter.genre = nil
+            filter.sourceScope = .all
+            filter.specFilter = .all
+        }
     }
 
     public func reloadTracksForCurrentDestination(force: Bool = false) {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = destination
+        let trackSort = sortPreferences.tracks
         // Clicking 专辑 / 艺术家 / 历史播放 does NOT need to query track rows in SQLite!
         if q.isEmpty && (dest == .albums || dest == .artists || dest == .playHistory) {
             return
         }
         // Clicking 全部歌曲 with empty search instantly uses pre-computed single-pass `allFilteredTracks` (0ms SQLite!)
         if q.isEmpty && dest == .allTracks && !allFilteredTracks.isEmpty {
-            let cacheKey = "\(libraryDataVersion)|allTracks"
-            if lastLoadedTracksKey != cacheKey {
+            let cacheKey = "\(libraryDataVersion)|allTracks|\(trackSort.signature)"
+            if force || lastLoadedTracksKey != cacheKey {
                 lastLoadedTracksKey = cacheKey
                 tracks = allFilteredTracks
             }
             return
         }
 
-        let cacheKey = "\(libraryDataVersion)|\(dest)|\(q)|\(libraryFilter.genre ?? "")|\(libraryFilter.sourceScope)|\(libraryFilter.specFilter.rawValue)|\(libraryFilter.sortOrder.rawValue)|\(libraryFilter.hideOfflineRemote)"
+        let cacheKey = "\(libraryDataVersion)|\(dest)|\(q)|\(libraryFilter.genre ?? "")|\(libraryFilter.sourceScope)|\(libraryFilter.specFilter.rawValue)|\(trackSort.signature)|\(libraryFilter.hideOfflineRemote)"
         if !force && cacheKey == lastLoadedTracksKey && !tracks.isEmpty {
             return
         }
@@ -946,13 +1283,15 @@ public final class TapeAmpStore: ObservableObject {
         Task.detached(priority: .userInitiated) { [weak self] in
             let loaded: [TrackRecord]
             if !q.isEmpty {
-                loaded = db.searchTracks(query: q).filter { filter.matchesTrack($0) }
+                let matched = db.searchTracks(query: q).filter { filter.matchesTrack($0) }
+                loaded = LibrarySorter.sortTracks(matched, by: trackSort)
             } else {
                 switch dest {
                 case .albums, .artists, .allTracks:
-                    loaded = db.fetchTracks(filter: filter)
+                    loaded = db.fetchTracks(filter: filter, sortSpec: trackSort)
                 case .favorites:
-                    loaded = db.fetchFavorites().filter { filter.matchesTrack($0) }
+                    let favs = db.fetchFavorites().filter { filter.matchesTrack($0) }
+                    loaded = LibrarySorter.sortTracks(favs, by: trackSort)
                 case .playHistory:
                     loaded = []
                 case .localFolder(let rootPath):
@@ -973,6 +1312,7 @@ public final class TapeAmpStore: ObservableObject {
                 guard let self, self.trackReloadGeneration == gen else { return }
                 self.lastLoadedTracksKey = cacheKey
                 self.tracks = loaded
+                self.librarySortRevision &+= 1
             }
         }
     }
@@ -1166,12 +1506,27 @@ public final class TapeAmpStore: ObservableObject {
         startPlayingCurrentTrack(track)
     }
 
+    private var playAlbumRequestGeneration: UInt64 = 0
+
     /// Plays an entire album (used by Walkman / CD / Game Boy Rack & Album Wall); triggers hardware swap when active!
-    public func playAlbum(_ album: AlbumSummary, triggerTapeSwap: Bool = true) {
-        let albumTracks = database.fetchTracks(album: album.album, albumArtist: album.albumArtist)
-        guard let first = albumTracks.first else { return }
+    /// Fetches album tracks off the main thread so rapid clicks never block UI responsiveness.
+    public func playAlbum(_ album: AlbumSummary, shuffled: Bool = false, triggerTapeSwap: Bool = true) {
+        playAlbumRequestGeneration &+= 1
+        let gen = playAlbumRequestGeneration
+        let db = self.database
+        let albumName = album.album
+        let albumArtist = album.albumArtist
         let isSwapSkin = isHardwareSwapSkin(activeSkin)
-        playTrack(first, inQueue: albumTracks, triggerTapeSwap: triggerTapeSwap && isSwapSkin)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let fetched = db.fetchTracks(album: albumName, albumArtist: albumArtist)
+            let queue = shuffled ? fetched.shuffled() : fetched
+            guard let first = queue.first else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.playAlbumRequestGeneration == gen else { return }
+                self.playTrack(first, inQueue: queue, triggerTapeSwap: triggerTapeSwap && isSwapSkin)
+            }
+        }
     }
 
     public func playRemoteEntry(_ entry: RemoteEntry, source: RemoteSourceConfig, siblings: [RemoteEntry]) {
@@ -1206,6 +1561,9 @@ public final class TapeAmpStore: ObservableObject {
 
     private func startPlayingCurrentTrack(_ track: TrackRecord) {
         currentTrack = track
+        latestPlaybackTime = 0
+        latestPlaybackDuration = track.duration
+        latestActiveLyricIndex = nil
         clock.currentTime = 0
         clock.duration = track.duration
         lyricOffsetSeconds = 0
@@ -1338,6 +1696,9 @@ public final class TapeAmpStore: ObservableObject {
         queueIndex = nextIdx
         let nowTrack = playQueue[queueIndex]
         currentTrack = nowTrack
+        latestPlaybackTime = 0
+        latestPlaybackDuration = nowTrack.duration
+        latestActiveLyricIndex = nil
         clock.currentTime = 0
         clock.duration = nowTrack.duration
         lyricOffsetSeconds = 0
@@ -1406,7 +1767,7 @@ public final class TapeAmpStore: ObservableObject {
 
     public func playPreviousTrack() {
         guard !playQueue.isEmpty else { return }
-        if clock.currentTime > 4.0 {
+        if max(latestPlaybackTime, clock.currentTime) > 4.0 {
             seek(to: 0)
             return
         }
@@ -1419,7 +1780,9 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     public func seek(to seconds: Double) {
-        let clamped = max(0, min(clock.duration, seconds))
+        let effectiveDuration = max(latestPlaybackDuration, clock.duration)
+        let clamped = max(0, min(effectiveDuration, seconds))
+        latestPlaybackTime = clamped
         clock.currentTime = clamped
         audioEngine.seek(to: clamped)
         updateActiveLyricLine()
@@ -1586,6 +1949,7 @@ public final class TapeAmpStore: ObservableObject {
             )
         }
         libraryDataRevision &+= 1
+        libraryContentRevision &+= 1
         refreshLibraryState()
     }
 
@@ -1619,8 +1983,8 @@ public final class TapeAmpStore: ObservableObject {
             title: track.title,
             artist: track.artist,
             album: track.album,
-            duration: clock.duration,
-            elapsed: clock.currentTime,
+            duration: max(latestPlaybackDuration, clock.duration),
+            elapsed: latestPlaybackTime,
             isPlaying: playbackState == .playing,
             artworkData: cachedNowPlayingArtworkData
         )
@@ -2069,10 +2433,22 @@ public final class TapeAmpStore: ObservableObject {
                 localAudioPath: localPath
             )
             guard self.currentTrack?.id == trackID else { return }
-            withAnimation(.easeInOut(duration: 0.55)) {
+            guard self.currentDominantPalette != pal else { return }
+            let primaryCol = Color(red: pal.primaryR, green: pal.primaryG, blue: pal.primaryB)
+            let accentCol = Color(red: pal.accentR, green: pal.accentG, blue: pal.accentB)
+            let shouldAnimatePalette = self.shouldAnimateVisuals
+                && self.isAppActive
+                && (self.activeSkin == .ambientGlow || self.showImmersiveView)
+            if shouldAnimatePalette {
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    self.currentDominantPalette = pal
+                    self.ambientPrimaryColor = primaryCol
+                    self.ambientAccentColor = accentCol
+                }
+            } else {
                 self.currentDominantPalette = pal
-                self.ambientPrimaryColor = Color(red: pal.primaryR, green: pal.primaryG, blue: pal.primaryB)
-                self.ambientAccentColor = Color(red: pal.accentR, green: pal.accentG, blue: pal.accentB)
+                self.ambientPrimaryColor = primaryCol
+                self.ambientAccentColor = accentCol
             }
         }
     }
@@ -2126,9 +2502,17 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     private func updateActiveLyricLine() {
-        let idx = parsedLyrics.activeLineIndex(at: clock.currentTime, offsetSeconds: lyricOffsetSeconds)
-        if idx != clock.activeLyricIndex {
-            clock.activeLyricIndex = idx
+        let wantsVisibleLyrics = shouldAnimateVisuals || showDesktopLyrics || showMenuBarLyrics
+        guard wantsVisibleLyrics else { return }
+        let idx = parsedLyrics.activeLineIndex(at: latestPlaybackTime, offsetSeconds: lyricOffsetSeconds)
+        if idx != latestActiveLyricIndex {
+            latestActiveLyricIndex = idx
+            if shouldAnimateVisuals {
+                clock.activeLyricIndex = idx
+            } else if clock.lyric.activeLyricIndex != idx {
+                // Keep floating desktop/menubar lyrics synced at ~0.2 Hz without waking occluded main-window clock observers!
+                clock.lyric.activeLyricIndex = idx
+            }
             if showMenuBarLyrics {
                 onUpdateMenuBarLyric?(currentLyricLineText)
             }
@@ -2136,12 +2520,12 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     public var currentLyricLineText: String? {
-        guard let idx = clock.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
+        guard let idx = clock.lyric.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
         return parsedLyrics.lines[idx].text
     }
 
     public var currentLyricTranslationText: String? {
-        guard let idx = clock.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
+        guard let idx = clock.lyric.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
         return parsedLyrics.lines[idx].translation
     }
 

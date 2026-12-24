@@ -55,23 +55,48 @@ public struct PlayerDeckRootView: View {
                 let skin = store.activeSkin
                 let chassis = skin.soloHardwareChassisSize
                 let vAlign: VerticalAlignment = (skin == .ipodShuffle) ? .center : .top
+                let peripheralSize: CGSize = {
+                    if store.isHardwareLibraryExpanded {
+                        let baseExpanded = skin.expandedLibraryPeripheralSize(forScreenWidth: store.activeHardwareScreenWidth)
+                        return CGSize(
+                            width: max(780, baseExpanded.width + store.hardwareLibraryExtraWidth),
+                            height: max(468, baseExpanded.height + store.hardwareLibraryExtraHeight)
+                        )
+                    }
+                    return skin.compactPeripheralSize
+                }()
                 HStack(alignment: vAlign, spacing: store.isHardwarePeripheralHidden ? 0 : skin.hardwareCompanionGap) {
-                    // LEFT: Rock-solid fixed-origin bare hardware chassis (NEVER pushed left by companion resize!)
-                    hardwareSkinRootView
-                        .frame(width: chassis.width, height: chassis.height)
-                        .fixedSize()
-                        .overlay(alignment: .trailing) {
-                            if store.isHardwarePeripheralHidden {
-                                HardwareSideEdgePullTab(material: palette.material) {
-                                    store.isHardwarePeripheralHidden = false
-                                }
+                    // LEFT: Rock-solid fixed-origin bare hardware chassis isolated by O(1) LayoutIsolationBarrier
+                    // so 30 Hz live meters/clocks NEVER propagate explicitAlignment/sizeThatFits into the companion console,
+                    // AND `.fixedSize()` ensures companion expand/collapse never pushes the chassis left!
+                    LayoutIsolationBarrier {
+                        hardwareSkinRootView
+                    }
+                    .frame(width: chassis.width, height: chassis.height)
+                    .fixedSize()
+                    .overlay(alignment: .trailing) {
+                        if store.isHardwarePeripheralHidden {
+                            HardwareSideEdgePullTab(material: palette.material) {
+                                store.isHardwarePeripheralHidden = false
                             }
                         }
+                    }
 
-                    // RIGHT: Option 2A Companion Console fills remaining window width cleanly (zero HStack overflow!)
+                    // RIGHT: Option 2A Companion Console isolated by O(1) LayoutIsolationBarrier with flexible lower bound
+                    // so transient window-resize frames never overflow the HStack or shift the left hardware chassis!
                     if !store.isHardwarePeripheralHidden {
-                        HardwareDualBayPeripheralView(store: store, palette: palette)
-                            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                        LayoutIsolationBarrier {
+                            HardwareDualBayPeripheralView(store: store, palette: palette)
+                        }
+                        .frame(
+                            minWidth: 0,
+                            idealWidth: peripheralSize.width,
+                            maxWidth: peripheralSize.width,
+                            minHeight: 0,
+                            idealHeight: peripheralSize.height,
+                            maxHeight: peripheralSize.height,
+                            alignment: .topLeading
+                        )
                     }
                 }
                 .padding(skin.hardwareShadowMargin)

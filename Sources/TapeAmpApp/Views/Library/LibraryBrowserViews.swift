@@ -14,6 +14,7 @@ public struct AsyncArtworkView: View {
     public var bucket: ArtworkCache.SizeBucket = .wall
 
     @State private var image: NSImage?
+    @State private var loadedKey: String = ""
 
     public init(
         artworkKey: String,
@@ -32,7 +33,8 @@ public struct AsyncArtworkView: View {
     }
 
     public var body: some View {
-        let displayImg = image ?? ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket)
+        let memHit = ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket)
+        let displayImg = memHit ?? (loadedKey == artworkKey ? image : nil)
         Group {
             if let displayImg {
                 Image(nsImage: displayImg)
@@ -54,18 +56,21 @@ public struct AsyncArtworkView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .task(id: artworkKey) {
-            if let hit = ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket) {
-                image = hit
+            if ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket) != nil {
+                // Already rendered synchronously via `memHit`; avoid redundant `@State` churn inside LazyVStack cells.
                 return
             }
-            image = nil
+            if ArtworkCache.shared.isKnownMissing(key: artworkKey) {
+                return
+            }
             let loaded = await ArtworkCache.shared.loadImage(
                 key: artworkKey,
                 localAudioPath: localAudioPath,
                 remoteCoverURL: remoteCoverURL,
                 bucket: bucket
             )
-            if !Task.isCancelled {
+            if !Task.isCancelled, let loaded {
+                loadedKey = artworkKey
                 image = loaded
             }
         }
@@ -162,6 +167,10 @@ public struct AlbumWallView: View {
     let palette: SkinPalette
     public var compact: Bool = false
 
+    @State private var activeJumpLetter: String? = nil
+    @State private var hudLetter: String? = nil
+    @State private var hudDismissTask: Task<Void, Never>? = nil
+
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,
@@ -174,37 +183,112 @@ public struct AlbumWallView: View {
         self.compact = compact
     }
 
+    private var showAlphabetBar: Bool {
+        store.appliedSortSpec(for: .albums).supportsAlphabetIndex(for: .albums)
+            && !session.albumAlphabetIndex.sections.isEmpty
+    }
+
+    private func triggerJump(to requested: String, proxy: ScrollViewProxy, showHUD: Bool) -> Bool {
+        let index = session.albumAlphabetIndex
+        guard let target = AlphabetScrollAnchor.resolveTargetLetter(
+            requested: requested,
+            availableLetters: index.availableLetters
+        ) else {
+            return false
+        }
+        activeJumpLetter = target
+        withAnimation(.easeOut(duration: 0.16)) {
+            proxy.scrollTo(AlphabetScrollAnchor.sectionID(target), anchor: .top)
+        }
+        if showHUD {
+            hudLetter = target
+            hudDismissTask?.cancel()
+            hudDismissTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    hudLetter = nil
+                }
+            }
+        }
+        return true
+    }
+
     public var body: some View {
         if let album = session.selectedAlbum {
             albumDetailView(album)
         } else {
             let visibleAlbums = session.filteredAlbums
-            VStack(spacing: 0) {
-                if store.activeSkin == .cassetteDeck {
-                    walkmanRackModeBar(count: visibleAlbums.count)
-                }
+            let alphaIndex = session.albumAlphabetIndex
+            let useAlpha = showAlphabetBar
 
-                if visibleAlbums.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: emptyAlbumIconName)
-                            .font(.system(size: 32))
-                            .foregroundColor(palette.secondaryText.opacity(0.45))
-                        Text("当前筛选条件下暂无专辑")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundColor(palette.secondaryText)
-                        if store.libraryFilter.hasActiveFilters || store.libraryFilter.genre != nil || !store.searchQuery.isEmpty {
-                            Button("重置全部筛选") {
-                                store.searchQuery = ""
-                                store.resetLibraryFilter()
+            ScrollViewReader { scrollProxy in
+                ZStack {
+                    VStack(spacing: 0) {
+                        if useAlpha {
+                            let albumsSort = store.appliedSortSpec(for: .albums)
+                            HorizontalAlphabetJumpBar(
+                                availableLetters: alphaIndex.availableLetters,
+                                countsByLetter: alphaIndex.countsByLetter,
+                                activeLetter: activeJumpLetter,
+                                fieldBadge: albumsSort.alphabetIndexFieldBadge(for: .albums),
+                                palette: palette,
+                                compact: compact,
+                                descending: albumsSort.direction == .descending
+                            ) { letter in
+                                _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(palette.accent)
-                            .controlSize(.small)
+                        }
+
+                        if store.activeSkin == .cassetteDeck {
+                            walkmanRackModeBar(count: visibleAlbums.count)
+                        }
+
+                        if visibleAlbums.isEmpty {
+                            VStack(spacing: 12) {
+                                Image(systemName: emptyAlbumIconName)
+                                    .font(.system(size: 32))
+                                    .foregroundColor(palette.secondaryText.opacity(0.45))
+                                Text("当前筛选条件下暂无专辑")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundColor(palette.secondaryText)
+                                if store.libraryFilter.hasActiveFilters || store.libraryFilter.genre != nil || !store.searchQuery.isEmpty {
+                                    Button("重置全部筛选") {
+                                        store.searchQuery = ""
+                                        store.resetLibraryFilter()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(palette.accent)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            LayoutIsolationBarrier {
+                                albumShowcaseBody(visibleAlbums, alphaIndex: useAlpha ? alphaIndex : nil)
+                            }
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    albumShowcaseBody(visibleAlbums)
+
+                    if let hud = hudLetter {
+                        AlphabetJumpHUDView(
+                            letter: hud,
+                            count: alphaIndex.countsByLetter[hud] ?? 0,
+                            palette: palette
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
+                }
+                .background(
+                    KeyboardAlphabetJumpMonitor(isEnabled: useAlpha) { letter in
+                        triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
+                    }
+                )
+                .onChange(of: session.albumListRenderGeneration) { _, _ in
+                    activeJumpLetter = nil
+                }
+                .onDisappear {
+                    hudDismissTask?.cancel()
                 }
             }
         }
@@ -266,10 +350,14 @@ public struct AlbumWallView: View {
     }
 
     @ViewBuilder
-    private func albumShowcaseBody(_ visibleAlbums: [AlbumSummary]) -> some View {
+    private func albumShowcaseBody(
+        _ visibleAlbums: [AlbumSummary],
+        alphaIndex: LibraryAlphabetIndex<AlbumSummary>?
+    ) -> some View {
         let hPad: CGFloat = compact ? 16 : 24
         let descriptor = SkinRegistry.shared.descriptor(for: store.activeSkin)
         let bus = store.commandBus
+        let renderGen = session.albumListRenderGeneration
 
         switch store.activeSkin {
         case .cassetteDeck:
@@ -278,7 +366,7 @@ public struct AlbumWallView: View {
                 ScrollView {
                     let cols = [GridItem(.adaptive(minimum: compact ? 196 : 228, maximum: 280), spacing: 12)]
                     LazyVGrid(columns: cols, spacing: 12) {
-                        ForEach(visibleAlbums) { album in
+                        albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                             let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
                             CassetteCaseAlbumCardView(
                                 album: album,
@@ -290,6 +378,7 @@ public struct AlbumWallView: View {
                             )
                         }
                     }
+                    .id(renderGen)
                     .padding(.horizontal, hPad)
                     .padding(.top, 10)
                     .padding(.bottom, 28)
@@ -299,7 +388,7 @@ public struct AlbumWallView: View {
                 ScrollView {
                     let cols = [GridItem(.adaptive(minimum: 54, maximum: 68), spacing: 10)]
                     LazyVGrid(columns: cols, spacing: 14) {
-                        ForEach(visibleAlbums) { album in
+                        albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                             let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
                             CassetteSpineAlbumCardView(
                                 album: album,
@@ -311,6 +400,7 @@ public struct AlbumWallView: View {
                             )
                         }
                     }
+                    .id(renderGen)
                     .padding(.horizontal, hPad)
                     .padding(.top, 14)
                     .padding(.bottom, 28)
@@ -319,7 +409,7 @@ public struct AlbumWallView: View {
             case .list:
                 ScrollView {
                     LazyVStack(spacing: 5) {
-                        ForEach(visibleAlbums) { album in
+                        albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                             let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
                             CassetteListAlbumRowView(
                                 album: album,
@@ -331,6 +421,7 @@ public struct AlbumWallView: View {
                             )
                         }
                     }
+                    .id(renderGen)
                     .padding(.horizontal, hPad)
                     .padding(.top, 8)
                     .padding(.bottom, 28)
@@ -341,7 +432,7 @@ public struct AlbumWallView: View {
             ScrollView {
                 let cols = [GridItem(.adaptive(minimum: compact ? 132 : 148, maximum: 176), spacing: 14)]
                 LazyVGrid(columns: cols, spacing: 16) {
-                    ForEach(visibleAlbums) { album in
+                    albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                         let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
                         if let cardBuilder = descriptor.makeAlbumCardView {
                             cardBuilder(
@@ -364,6 +455,7 @@ public struct AlbumWallView: View {
                         }
                     }
                 }
+                .id(renderGen)
                 .padding(.horizontal, hPad)
                 .padding(.top, 12)
                 .padding(.bottom, 28)
@@ -379,7 +471,7 @@ public struct AlbumWallView: View {
                 ScrollView {
                     let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: colSpacing)]
                     LazyVGrid(columns: cols, spacing: rowSpacing) {
-                        ForEach(visibleAlbums) { album in
+                        albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                             let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
                             cardBuilder(
                                 album,
@@ -391,6 +483,7 @@ public struct AlbumWallView: View {
                             )
                         }
                     }
+                    .id(renderGen)
                     .padding(.horizontal, hPad)
                     .padding(.top, 12)
                     .padding(.bottom, 28)
@@ -400,7 +493,7 @@ public struct AlbumWallView: View {
                     let cardMin: CGFloat = compact ? 136 : 158
                     let cols = [GridItem(.adaptive(minimum: cardMin, maximum: compact ? 168 : 192), spacing: compact ? 14 : 20)]
                     LazyVGrid(columns: cols, spacing: compact ? 18 : 22) {
-                        ForEach(visibleAlbums) { album in
+                        albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                             AlbumCardItemView(
                                 album: album,
                                 palette: palette,
@@ -411,10 +504,40 @@ public struct AlbumWallView: View {
                             )
                         }
                     }
+                    .id(renderGen)
                     .padding(.horizontal, hPad)
                     .padding(.top, 12)
                     .padding(.bottom, 28)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func albumGridEntries<Card: View>(
+        visibleAlbums: [AlbumSummary],
+        alphaIndex: LibraryAlphabetIndex<AlbumSummary>?,
+        @ViewBuilder card: @escaping (AlbumSummary) -> Card
+    ) -> some View {
+        if let alphaIndex, !alphaIndex.sections.isEmpty {
+            ForEach(alphaIndex.sections) { section in
+                Section {
+                    ForEach(section.items) { album in
+                        card(album)
+                    }
+                } header: {
+                    AlphabetSectionHeaderView(
+                        letter: section.letter,
+                        count: section.items.count,
+                        palette: palette,
+                        compact: compact
+                    )
+                    .id(AlphabetScrollAnchor.sectionID(section.letter))
+                }
+            }
+        } else {
+            ForEach(visibleAlbums) { album in
+                card(album)
             }
         }
     }
@@ -463,27 +586,44 @@ public struct AlbumWallView: View {
                 .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        if let badge = album.hiResBadge {
-                            Text("HI-RES · \(badge)")
-                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color(hex: "#f59e0b").opacity(0.18))
-                                .foregroundColor(Color(hex: "#fbbf24"))
-                                .cornerRadius(5)
+                    if album.hiResBadge != nil || !album.genre.isEmpty {
+                        HStack(spacing: 8) {
+                            if let badge = album.hiResBadge {
+                                Text("HI-RES · \(badge)")
+                                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(hex: "#f59e0b").opacity(0.18))
+                                    .foregroundColor(Color(hex: "#fbbf24"))
+                                    .cornerRadius(5)
+                            }
+                            if !album.genre.isEmpty {
+                                Text(album.genre)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(palette.secondaryText)
+                            }
                         }
-                        Text(album.genre)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(palette.secondaryText)
                     }
                     Text(album.album)
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(palette.primaryText)
                         .lineLimit(2)
-                    Text("\(album.albumArtist) · \(album.year > 0 ? "\(String(album.year)) · " : "")\(album.trackCount) 首 · \(formatClock(album.totalDuration))")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(palette.secondaryText)
+                    HStack(spacing: 4) {
+                        Button(action: { session.openArtistByName(album.albumArtist) }) {
+                            Text(album.albumArtist)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(palette.accent)
+                                .lineLimit(1)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看艺术家「\(album.albumArtist)」主页")
+
+                        Text("· \(album.year > 0 ? "\(String(album.year)) · " : "")\(album.trackCount) 首 · \(formatClock(album.totalDuration))")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(palette.secondaryText)
+                            .lineLimit(1)
+                    }
 
                     HStack(spacing: 10) {
                         Button(action: {
@@ -979,7 +1119,8 @@ private struct CDDiscAlbumCardView: View {
 // GBDMG01CartridgeCard.swift, GBPocketCartridgeCard.swift, and GBCAtomicCartridgeCard.swift.
 
 // ============================================================================
-// 2. Circular Artist Wall + Artist Detail Page (Apple Music / Roon Style)
+// 2. Artist Browser: Desktop Master-Detail Split View (Apple Music / Swinsian)
+//    + Compact Drill-Down — Showing BOTH All Albums & All Tracks!
 // ============================================================================
 
 public struct ArtistBrowserView: View {
@@ -987,6 +1128,10 @@ public struct ArtistBrowserView: View {
     @ObservedObject var session: LibrarySessionController
     let palette: SkinPalette
     public var compact: Bool = false
+
+    @State private var activeJumpLetter: String? = nil
+    @State private var hudLetter: String? = nil
+    @State private var hudDismissTask: Task<Void, Never>? = nil
 
     public init(
         store: TapeAmpStore,
@@ -1000,114 +1145,1114 @@ public struct ArtistBrowserView: View {
         self.compact = compact
     }
 
-    public var body: some View {
-        if let artist = session.selectedArtist {
-            artistDetailView(artist)
-        } else {
-            ScrollView {
-                let cols = [GridItem(.adaptive(minimum: 132, maximum: 158), spacing: 20)]
-                LazyVGrid(columns: cols, spacing: 24) {
-                    ForEach(session.filteredArtists) { artist in
-                        VStack(spacing: 10) {
-                            AsyncArtworkView(
-                                artworkKey: artist.sampleArtworkKey,
-                                localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
-                                remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
-                                size: 118,
-                                cornerRadius: 59
-                            )
-                            .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
+    private var showAlphabetBar: Bool {
+        store.appliedSortSpec(for: .artists).supportsAlphabetIndex(for: .artists)
+            && !session.artistAlphabetIndex.sections.isEmpty
+    }
 
-                            VStack(spacing: 2) {
-                                Text(artist.name)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(palette.primaryText)
-                                    .lineLimit(1)
-                                Text("\(artist.albumCount) 张专辑 · \(artist.trackCount) 首")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(palette.secondaryText)
+    private func triggerJump(to requested: String, proxy: ScrollViewProxy, showHUD: Bool) -> Bool {
+        let index = session.artistAlphabetIndex
+        guard let target = AlphabetScrollAnchor.resolveTargetLetter(
+            requested: requested,
+            availableLetters: index.availableLetters
+        ) else {
+            return false
+        }
+        activeJumpLetter = target
+        withAnimation(.easeOut(duration: 0.16)) {
+            proxy.scrollTo(AlphabetScrollAnchor.sectionID(target), anchor: .top)
+        }
+        if showHUD {
+            hudLetter = target
+            hudDismissTask?.cancel()
+            hudDismissTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    hudLetter = nil
+                }
+            }
+        }
+        return true
+    }
+
+    public var body: some View {
+        if compact {
+            compactArtistBody
+        } else {
+            desktopMasterDetailBody
+        }
+    }
+
+    // MARK: - Desktop Master-Detail Split View (`!compact`)
+
+    private var desktopMasterDetailBody: some View {
+        let alphaIndex = session.artistAlphabetIndex
+        let useAlpha = showAlphabetBar
+
+        return ZStack {
+            VStack(spacing: 0) {
+                if session.filteredArtists.isEmpty {
+                    emptyArtistsView
+                } else {
+                    // Wrap ONLY the horizontal A–Z bar + Left Artist list inside ScrollViewReader so the Right Detail ScrollView stays completely isolated!
+                    ScrollViewReader { scrollProxy in
+                        VStack(spacing: 0) {
+                            if useAlpha {
+                                let artistsSort = store.appliedSortSpec(for: .artists)
+                                HorizontalAlphabetJumpBar(
+                                    availableLetters: alphaIndex.availableLetters,
+                                    countsByLetter: alphaIndex.countsByLetter,
+                                    activeLetter: activeJumpLetter,
+                                    fieldBadge: artistsSort.alphabetIndexFieldBadge(for: .artists),
+                                    palette: palette,
+                                    compact: false,
+                                    descending: artistsSort.direction == .descending
+                                ) { letter in
+                                    _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
+                                }
                             }
-                        }
-                        .frame(width: 132)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            session.selectArtist(artist)
+
+                            HStack(spacing: 0) {
+                                // Left Master Pane: Artist List (~228pt)
+                                VStack(spacing: 0) {
+                                    HStack(spacing: 6) {
+                                        Text("\(session.filteredArtists.count) 位艺术家")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(palette.secondaryText)
+                                        if let g = store.libraryFilter.genre {
+                                            Text("· \(g)")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundColor(palette.accent)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        let artistsSort = store.appliedSortSpec(for: .artists)
+                                        Button(action: { store.toggleSortDirection(for: .artists) }) {
+                                            HStack(spacing: 2.5) {
+                                                Text(artistsSort.field.shortLabel(for: .artists))
+                                                    .lineLimit(1)
+                                                Image(systemName: artistsSort.direction.iconName)
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                            }
+                                            .font(.system(size: 10))
+                                            .foregroundColor(palette.secondaryText.opacity(0.8))
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("点击翻转艺术家排序方向（\(artistsSort.field.directionLabel(artistsSort.direction))）")
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .overlay(Rectangle().fill(palette.border.opacity(0.6)).frame(height: 1), alignment: .bottom)
+
+                                    LayoutIsolationBarrier {
+                                        ScrollView {
+                                            LazyVStack(spacing: 2) {
+                                                if useAlpha {
+                                                    ForEach(alphaIndex.sections) { section in
+                                                        AlphabetSectionHeaderView(
+                                                            letter: section.letter,
+                                                            count: section.items.count,
+                                                            palette: palette,
+                                                            compact: true
+                                                        )
+                                                        .id(AlphabetScrollAnchor.sectionID(section.letter))
+
+                                                        ForEach(section.items) { artist in
+                                                            ArtistMasterRowView(
+                                                                artist: artist,
+                                                                isSelected: session.selectedArtist?.id == artist.id,
+                                                                palette: palette
+                                                            ) {
+                                                                session.selectArtist(artist)
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    ForEach(session.filteredArtists) { artist in
+                                                        ArtistMasterRowView(
+                                                            artist: artist,
+                                                            isSelected: session.selectedArtist?.id == artist.id,
+                                                            palette: palette
+                                                        ) {
+                                                            session.selectArtist(artist)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .id(session.artistListRenderGeneration)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .padding(.bottom, 20)
+                                        }
+                                    }
+                                }
+                                .frame(width: 228)
+                                .background(
+                                    KeyboardAlphabetJumpMonitor(isEnabled: useAlpha) { letter in
+                                        triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
+                                    }
+                                )
+
+                                Rectangle()
+                                    .fill(palette.border)
+                                    .frame(width: 1)
+
+                                // Right Detail Stage: Hero + All Albums + All Tracks
+                                if let artist = session.selectedArtist {
+                                    artistDetailStage(artist, showBackButton: false)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                } else {
+                                    VStack(spacing: 8) {
+                                        Image(systemName: "person.2")
+                                            .font(.system(size: 30))
+                                            .foregroundColor(palette.secondaryText.opacity(0.4))
+                                        Text("从左侧选择一位艺术家")
+                                            .font(.system(size: 13))
+                                            .foregroundColor(palette.secondaryText)
+                                    }
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
                         }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 18)
+            }
+
+            if let hud = hudLetter {
+                AlphabetJumpHUDView(
+                    letter: hud,
+                    count: alphaIndex.countsByLetter[hud] ?? 0,
+                    palette: palette
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
+        .onAppear {
+            session.ensureDefaultArtistSelectedIfNeeded(autoSelectFirst: true)
+        }
+        .onChange(of: session.filteredArtists.first?.id) { _, _ in
+            session.ensureDefaultArtistSelectedIfNeeded(autoSelectFirst: true)
+        }
+        .onChange(of: session.filteredArtists.count) { _, _ in
+            session.ensureDefaultArtistSelectedIfNeeded(autoSelectFirst: true)
+        }
+        .onChange(of: session.artistListRenderGeneration) { _, _ in
+            activeJumpLetter = nil
+        }
+        .onDisappear {
+            hudDismissTask?.cancel()
+        }
+    }
+
+    // MARK: - Compact Hardware Wing Body (`compact == true`)
+
+    private var compactArtistBody: some View {
+        Group {
+            if let artist = session.selectedArtist {
+                artistDetailStage(artist, showBackButton: true)
+            } else {
+                let alphaIndex = session.artistAlphabetIndex
+                let useAlpha = showAlphabetBar
+
+                ScrollViewReader { scrollProxy in
+                    ZStack {
+                        VStack(spacing: 0) {
+                            if useAlpha {
+                                let artistsSort = store.appliedSortSpec(for: .artists)
+                                HorizontalAlphabetJumpBar(
+                                    availableLetters: alphaIndex.availableLetters,
+                                    countsByLetter: alphaIndex.countsByLetter,
+                                    activeLetter: activeJumpLetter,
+                                    fieldBadge: artistsSort.alphabetIndexFieldBadge(for: .artists),
+                                    palette: palette,
+                                    compact: true,
+                                    descending: artistsSort.direction == .descending
+                                ) { letter in
+                                    _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
+                                }
+                            }
+
+                            if session.filteredArtists.isEmpty {
+                                emptyArtistsView
+                            } else {
+                                ScrollView {
+                                    let cols = [GridItem(.adaptive(minimum: 112, maximum: 138), spacing: 14)]
+                                    LazyVGrid(columns: cols, spacing: 18) {
+                                        if useAlpha {
+                                            ForEach(alphaIndex.sections) { section in
+                                                Section {
+                                                    ForEach(section.items) { artist in
+                                                        compactArtistGridCard(artist)
+                                                    }
+                                                } header: {
+                                                    AlphabetSectionHeaderView(
+                                                        letter: section.letter,
+                                                        count: section.items.count,
+                                                        palette: palette,
+                                                        compact: true
+                                                    )
+                                                    .id(AlphabetScrollAnchor.sectionID(section.letter))
+                                                }
+                                            }
+                                        } else {
+                                            ForEach(session.filteredArtists) { artist in
+                                                compactArtistGridCard(artist)
+                                            }
+                                        }
+                                    }
+                                    .id(session.artistListRenderGeneration)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 14)
+                                }
+                            }
+                        }
+
+                        if let hud = hudLetter {
+                            AlphabetJumpHUDView(
+                                letter: hud,
+                                count: alphaIndex.countsByLetter[hud] ?? 0,
+                                palette: palette
+                            )
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+                    }
+                    .background(
+                        KeyboardAlphabetJumpMonitor(isEnabled: useAlpha) { letter in
+                            triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
+                        }
+                    )
+                    .onChange(of: session.artistListRenderGeneration) { _, _ in
+                        activeJumpLetter = nil
+                    }
+                    .onDisappear {
+                        hudDismissTask?.cancel()
+                    }
+                }
             }
         }
     }
 
-    private func artistDetailView(_ artist: ArtistSummary) -> some View {
-        let artistTracks = session.loadedArtistTracks
+    private func compactArtistGridCard(_ artist: ArtistSummary) -> some View {
+        VStack(spacing: 8) {
+            AsyncArtworkView(
+                artworkKey: artist.sampleArtworkKey,
+                localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
+                remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
+                size: 92,
+                cornerRadius: 46
+            )
+            .shadow(color: .black.opacity(0.24), radius: 6, y: 3)
+
+            VStack(spacing: 2) {
+                Text(artist.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.primaryText)
+                    .lineLimit(1)
+                Text("\(artist.albumCount) 专辑 · \(artist.trackCount) 首")
+                    .font(.system(size: 10))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            session.selectArtist(artist)
+        }
+    }
+
+    private var emptyArtistsView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "person.2")
+                .font(.system(size: 32))
+                .foregroundColor(palette.secondaryText.opacity(0.45))
+            Text("当前筛选条件下暂无艺术家")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(palette.secondaryText)
+            if store.libraryFilter.hasActiveFilters || store.libraryFilter.genre != nil || !store.searchQuery.isEmpty {
+                Button("重置全部筛选") {
+                    store.searchQuery = ""
+                    store.resetLibraryFilter()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Artist Right Stage: (1) Artist Profile (`歌曲 | 专辑` Tabs) OR (2) Independent Album Detail Page
+
+    @ViewBuilder
+    private func artistDetailStage(_ artist: ArtistSummary, showBackButton: Bool) -> some View {
+        if let drilledAlbum = session.selectedArtistAlbum {
+            artistAlbumDetailPage(artist: artist, album: drilledAlbum, showArtistBack: showBackButton)
+        } else {
+            artistProfilePage(artist, showBackButton: showBackButton)
+        }
+    }
+
+    private func artistProfilePage(_ artist: ArtistSummary, showBackButton: Bool) -> some View {
+        let allArtistTracks = session.loadedArtistTracks
+        let artistAlbums = session.loadedArtistAlbums
         let bus = store.commandBus
+        let hPad: CGFloat = compact ? 14 : 22
+        let totalDuration = session.loadedArtistTotalDuration
+        let hasHiRes = session.loadedArtistHasHiRes
+        let albumCountDisplay = artistAlbums.isEmpty ? artist.albumCount : artistAlbums.count
+        let trackCountDisplay = allArtistTracks.isEmpty ? artist.trackCount : allArtistTracks.count
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if showBackButton {
+                HStack(spacing: 10) {
+                    Button(action: { session.selectArtist(nil) }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                            Text("返回艺术家")
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(palette.primaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(palette.cardSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+                .padding(.horizontal, hPad)
+                .padding(.top, 10)
+            }
+
+            // 1. Compact Artist Hero Header
+            HStack(alignment: .center, spacing: compact ? 12 : 16) {
+                AsyncArtworkView(
+                    artworkKey: artist.sampleArtworkKey,
+                    localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
+                    remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: compact ? 62 : 76,
+                    cornerRadius: compact ? 31 : 38,
+                    bucket: .player
+                )
+                .shadow(color: .black.opacity(0.26), radius: 8, y: 3)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(artist.name)
+                            .font(.system(size: compact ? 18 : 22, weight: .bold))
+                            .foregroundColor(palette.primaryText)
+                            .lineLimit(1)
+
+                        if hasHiRes {
+                            Text("HI-RES")
+                                .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color(hex: "#f59e0b").opacity(0.18))
+                                .foregroundColor(Color(hex: "#fbbf24"))
+                                .cornerRadius(4)
+                        }
+                    }
+
+                    Text("\(albumCountDisplay) 张专辑 · \(trackCountDisplay) 首曲目\(totalDuration > 0 ? " · 共 \(formatClock(totalDuration))" : "")")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.secondaryText)
+
+                    HStack(spacing: 6) {
+                        Button(action: {
+                            if let f = allArtistTracks.first {
+                                bus.playTrack(f, inQueue: allArtistTracks, triggerSwap: true)
+                            }
+                        }) {
+                            Label(store.activeRightPanel != nil ? "播放" : "播放全部", systemImage: "play.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(allArtistTracks.isEmpty)
+
+                        Button(action: {
+                            let shuffled = allArtistTracks.shuffled()
+                            if let f = shuffled.first {
+                                bus.playTrack(f, inQueue: shuffled, triggerSwap: true)
+                            }
+                        }) {
+                            Label(store.activeRightPanel != nil ? "随机" : "随机播放", systemImage: "shuffle")
+                                .font(.system(size: 11.5))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(allArtistTracks.isEmpty)
+
+                        Button(action: { store.addToPlaylistTrackIDs = allArtistTracks.map(\.id) }) {
+                            Label(store.activeRightPanel != nil ? "歌单" : "加入歌单", systemImage: "text.badge.plus")
+                                .font(.system(size: 11.5))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(allArtistTracks.isEmpty)
+
+                        if !compact && store.activeRightPanel == nil {
+                            SongPageScrapeButton(store: store, tracks: allArtistTracks)
+                        }
+                    }
+                    .padding(.top, 3)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, hPad)
+            .padding(.top, compact ? 10 : 14)
+            .padding(.bottom, 10)
+
+            // 2. QQ-Music / NetEase-Style Dual Tab Bar (`歌曲` | `专辑`) + Grid/List View Toggle
+            HStack(spacing: 20) {
+                ForEach(ArtistDetailTab.allCases) { tab in
+                    let active = session.selectedArtistTab == tab
+                    let countText = (tab == .tracks) ? "\(trackCountDisplay)" : "\(albumCountDisplay)"
+                    Button(action: {
+                        session.selectArtistTab(tab)
+                    }) {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 5) {
+                                Text(tab.rawValue)
+                                    .font(.system(size: 13.5, weight: active ? .bold : .medium))
+                                    .foregroundColor(active ? palette.primaryText : palette.secondaryText)
+                                Text(countText)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(active ? palette.accent : palette.secondaryText.opacity(0.75))
+                            }
+                            Capsule()
+                                .fill(active ? palette.accent : Color.clear)
+                                .frame(height: 2.5)
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.top, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+
+                Spacer()
+
+                // NetEase-style 2-mode view switcher (`网格` | `清单`) when browsing Albums tab
+                if session.selectedArtistTab == .albums {
+                    HStack(spacing: 2) {
+                        ForEach(ArtistAlbumLayoutMode.allCases) { mode in
+                            let active = session.artistAlbumLayoutMode == mode
+                            Button(action: {
+                                session.artistAlbumLayoutMode = mode
+                            }) {
+                                Image(systemName: mode.iconName)
+                                    .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                                    .foregroundColor(active ? (palette.isLCDMonochrome ? palette.invertedHighlightText : .white) : palette.secondaryText)
+                                    .frame(width: 28, height: 22)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(active ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent) : Color.clear)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help(mode == .grid ? "封面网格视图" : "紧凑清单视图")
+                        }
+                    }
+                    .padding(2.5)
+                    .background(palette.cardSurface)
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(palette.border, lineWidth: 0.7))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .padding(.bottom, 4)
+                }
+            }
+            .padding(.horizontal, hPad)
+            .overlay(Rectangle().fill(palette.border.opacity(0.65)).frame(height: 1), alignment: .bottom)
+
+            // 3. Full-Height Dedicated Tab Content (Zero albums blocking tracks, zero scrolling down!)
+            switch session.selectedArtistTab {
+            case .tracks:
+                if session.isLoadingArtistDetail && allArtistTracks.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载全部歌曲…")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    TrackListTableView(
+                        store: store,
+                        tracks: allArtistTracks,
+                        palette: palette,
+                        compact: compact,
+                        renderGeneration: session.trackListRenderGeneration
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+            case .albums:
+                if session.isLoadingArtistDetail && artistAlbums.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载全部专辑…")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if artistAlbums.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 28))
+                            .foregroundColor(palette.secondaryText.opacity(0.45))
+                        Text("当前筛选条件下暂无专辑")
+                            .font(.system(size: 13))
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if session.artistAlbumLayoutMode == .grid {
+                    LayoutIsolationBarrier {
+                        ScrollView {
+                            let cardMin: CGFloat = compact ? 122 : 148
+                            let cardMax: CGFloat = compact ? 152 : 186
+                            let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: compact ? 14 : 20)]
+                            LazyVGrid(columns: cols, spacing: compact ? 16 : 22) {
+                                ForEach(artistAlbums) { album in
+                                    ArtistAlbumGridCardView(
+                                        album: album,
+                                        cardSize: compact ? 126 : 154,
+                                        isPlayingAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist && store.playbackState == .playing,
+                                        palette: palette,
+                                        onOpenAlbum: { session.openArtistAlbum(album) },
+                                        onPlayAlbum: { playArtistAlbum(album) },
+                                        onScrapeAlbum: { session.scrapeAlbum(album) }
+                                    )
+                                }
+                            }
+                            .id("artist-albums-grid-\(artist.id)-\(artistAlbums.count)")
+                            .padding(.horizontal, hPad)
+                            .padding(.top, 14)
+                            .padding(.bottom, 28)
+                        }
+                    }
+                } else {
+                    LayoutIsolationBarrier {
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                ForEach(artistAlbums) { album in
+                                    ArtistAlbumListRowView(
+                                        album: album,
+                                        isCurrentAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist,
+                                        isPlaying: store.playbackState == .playing,
+                                        palette: palette,
+                                        compact: compact,
+                                        onOpenAlbum: { session.openArtistAlbum(album) },
+                                        onPlayAlbum: { playArtistAlbum(album) },
+                                        onScrapeAlbum: { session.scrapeAlbum(album) }
+                                    )
+                                }
+                            }
+                            .id("artist-albums-list-\(artist.id)-\(artistAlbums.count)")
+                            .padding(.horizontal, compact ? 10 : 18)
+                            .padding(.top, 10)
+                            .padding(.bottom, 28)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Independent Album Detail Page opened inside the Artist view (QQ Music Fig. 5 style; instant `<` return!).
+    private func artistAlbumDetailPage(
+        artist: ArtistSummary,
+        album: AlbumSummary,
+        showArtistBack: Bool
+    ) -> some View {
+        let albumTracks = session.loadedArtistAlbumTracks
+        let first = albumTracks.first
+        let bus = store.commandBus
+        let hPad: CGFloat = compact ? 14 : 24
+
         return VStack(spacing: 0) {
-            HStack {
-                Button(action: { session.selectArtist(nil) }) {
+            // Top Breadcrumb Bar (`周杰伦  >  十一月的萧邦`)
+            HStack(spacing: 8) {
+                if showArtistBack {
+                    Button(action: { session.selectArtist(nil) }) {
+                        Image(systemName: "person.2")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(palette.secondaryText)
+                            .frame(width: 24, height: 24)
+                            .background(palette.cardSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("返回艺术家列表")
+                }
+
+                Button(action: { session.closeArtistAlbum() }) {
                     HStack(spacing: 4) {
-                        Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                        Text("返回艺术家")
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(artist.name)
+                            .lineLimit(1)
                     }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(palette.primaryText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
                     .background(palette.cardSurface)
-                    .cornerRadius(8)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .help("返回「\(artist.name)」专辑列表 (⌘[)")
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(palette.secondaryText.opacity(0.6))
+
+                Text(album.album)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+
                 Spacer()
-                Button(action: { store.addToPlaylistTrackIDs = artistTracks.map(\.id) }) {
+
+                Button(action: { store.addToPlaylistTrackIDs = albumTracks.map(\.id) }) {
                     Label("加入歌单", systemImage: "text.badge.plus")
                         .font(.system(size: 11.5))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(artistTracks.isEmpty)
+                .disabled(albumTracks.isEmpty)
 
-                SongPageScrapeButton(store: store, tracks: artistTracks)
+                if !compact {
+                    SongPageScrapeButton(store: store, tracks: albumTracks)
+                }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, hPad)
             .padding(.top, 12)
 
-            HStack(spacing: 20) {
+            // Album Detail Hero
+            HStack(alignment: .bottom, spacing: compact ? 14 : 20) {
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: first?.originType == .local ? first?.filePath : (album.sampleFilePath.isEmpty ? nil : album.sampleFilePath),
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: compact ? 104 : 138,
+                    cornerRadius: 12,
+                    bucket: .player
+                )
+                .shadow(color: .black.opacity(0.30), radius: 12, y: 5)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if album.hiResBadge != nil || !album.genre.isEmpty {
+                        HStack(spacing: 8) {
+                            if let badge = album.hiResBadge {
+                                Text("HI-RES · \(badge)")
+                                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(hex: "#f59e0b").opacity(0.18))
+                                    .foregroundColor(Color(hex: "#fbbf24"))
+                                    .cornerRadius(5)
+                            }
+                            if !album.genre.isEmpty {
+                                Text(album.genre)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(palette.secondaryText)
+                            }
+                        }
+                    }
+
+                    Text(album.album)
+                        .font(.system(size: compact ? 19 : 23, weight: .bold))
+                        .foregroundColor(palette.primaryText)
+                        .lineLimit(2)
+
+                    Text("\(album.albumArtist) · \(album.year > 0 ? "\(String(album.year)) · " : "")\(album.trackCount) 首 · \(formatClock(album.totalDuration))")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.secondaryText)
+
+                    HStack(spacing: 10) {
+                        Button(action: {
+                            if let f = albumTracks.first {
+                                bus.playTrack(f, inQueue: albumTracks, triggerSwap: true)
+                            }
+                        }) {
+                            Label("播放专辑", systemImage: "play.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .disabled(albumTracks.isEmpty)
+
+                        Button(action: {
+                            let shuffled = albumTracks.shuffled()
+                            if let f = shuffled.first {
+                                bus.playTrack(f, inQueue: shuffled, triggerSwap: true)
+                            }
+                        }) {
+                            Label("随机播放", systemImage: "shuffle")
+                                .font(.system(size: 11.5))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(albumTracks.isEmpty)
+                    }
+                    .padding(.top, 4)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, hPad)
+            .padding(.vertical, compact ? 12 : 16)
+
+            if session.isLoadingArtistDetail && albumTracks.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载专辑曲目…")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.secondaryText)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TrackListTableView(
+                    store: store,
+                    tracks: albumTracks,
+                    palette: palette,
+                    compact: compact,
+                    renderGeneration: session.trackListRenderGeneration
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Plays an album directly from already-loaded artist tracks (0 SQLite calls on main thread) with fallback to async `playAlbum`.
+    private func playArtistAlbum(_ album: AlbumSummary) {
+        let inMemory = session.loadedArtistTracks
+            .filter { $0.album == album.album && $0.effectiveAlbumArtist == album.albumArtist }
+            .sorted { a, b in
+                if a.discNumber != b.discNumber { return a.discNumber < b.discNumber }
+                if a.trackNumber != b.trackNumber { return a.trackNumber < b.trackNumber }
+                return a.title < b.title
+            }
+        if let first = inMemory.first {
+            store.commandBus.playTrack(first, inQueue: inMemory, triggerSwap: true)
+        } else {
+            store.commandBus.playAlbum(album, triggerSwap: true)
+        }
+    }
+}
+
+/// Isolated left-pane artist row owning its own hover state for O(1) hover tracking.
+private struct ArtistMasterRowView: View {
+    let artist: ArtistSummary
+    let isSelected: Bool
+    let palette: SkinPalette
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let useLCDInvert = isSelected && palette.isLCDMonochrome
+        let titleFG: Color = useLCDInvert ? palette.invertedHighlightText : (isSelected ? palette.primaryText : palette.primaryText.opacity(0.92))
+        let subFG: Color = useLCDInvert ? palette.invertedHighlightText.opacity(0.85) : palette.secondaryText
+
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
                 AsyncArtworkView(
                     artworkKey: artist.sampleArtworkKey,
                     localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
                     remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: 108,
-                    cornerRadius: 54,
-                    bucket: .player
+                    size: 34,
+                    cornerRadius: 17
                 )
-                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(artist.name)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(palette.primaryText)
-                    Text("\(artist.albumCount) 张专辑 · \(artist.trackCount) 首无损曲目")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(palette.secondaryText)
-                    Button(action: {
-                        if let f = artistTracks.first { bus.playTrack(f, inQueue: artistTracks) }
-                    }) {
-                        Label("播放全部", systemImage: "play.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(palette.accent)
-                    .controlSize(.small)
-                    .padding(.top, 4)
-                    .disabled(artistTracks.isEmpty)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, compact ? 16 : 24)
-            .padding(.vertical, 16)
 
-            TrackListTableView(store: store, tracks: artistTracks, palette: palette, compact: compact)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(artist.name)
+                        .font(.system(size: 12.5, weight: isSelected ? .bold : .medium))
+                        .foregroundColor(titleFG)
+                        .lineLimit(1)
+                    Text("\(artist.albumCount) 专辑 · \(artist.trackCount) 首")
+                        .font(.system(size: 10))
+                        .foregroundColor(subFG)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 46)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        useLCDInvert
+                            ? palette.invertedHighlightBg
+                            : (isSelected ? palette.accent.opacity(0.18) : (isHovered ? palette.cardSurface : Color.clear))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isSelected && !useLCDInvert ? palette.accent.opacity(0.45) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// QQ-Music / NetEase-style Album Grid Card inside Artist's `专辑` Tab:
+/// - Single click opens independent Album Detail Page (zero scrolling down!)
+/// - Centered hover Play button (or double-click) plays the album directly in-place
+/// - Bottom-left track-count badge (`12 首`) + top-right Hi-Res pill
+private struct ArtistAlbumGridCardView: View {
+    let album: AlbumSummary
+    let cardSize: CGFloat
+    let isPlayingAlbum: Bool
+    let palette: SkinPalette
+    let onOpenAlbum: () -> Void
+    let onPlayAlbum: () -> Void
+    let onScrapeAlbum: () -> Void
+
+    @State private var isHovered = false
+    @State private var lastTapTime: CFAbsoluteTime = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: cardSize,
+                    cornerRadius: 11
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(isPlayingAlbum ? palette.accent : palette.border.opacity(0.45), lineWidth: isPlayingAlbum ? 2 : 0.7)
+                )
+                .shadow(color: .black.opacity(isHovered ? 0.34 : 0.20), radius: isHovered ? 12 : 6, y: isHovered ? 5 : 3)
+
+                if isHovered || isPlayingAlbum {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.black.opacity(isHovered ? 0.28 : 0.16))
+                        .allowsHitTesting(false)
+                }
+
+                // Top-right Hi-Res badge
+                if album.isHiRes {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text(album.primaryFormat == "DSF" || album.primaryFormat == "DFF" ? "DSD" : "24-bit")
+                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.65))
+                                .foregroundColor(Color(hex: "#fbbf24"))
+                                .cornerRadius(4)
+                                .padding(7)
+                        }
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Bottom-left track-count badge (QQ Music Fig. 4 style)
+                VStack {
+                    Spacer()
+                    HStack {
+                        Text("\(album.trackCount) 首")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.62))
+                            .cornerRadius(5)
+                            .padding(7)
+                        Spacer()
+                    }
+                }
+                .allowsHitTesting(false)
+
+                // Centered large Play button on hover (QQ Music Fig. 4 style)
+                if isHovered {
+                    Button(action: onPlayAlbum) {
+                        Image(systemName: isPlayingAlbum ? "waveform" : "play.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 42, height: 42)
+                            .background(palette.accent.opacity(0.94))
+                            .clipShape(Circle())
+                            .contentShape(Circle())
+                            .shadow(color: .black.opacity(0.42), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .help("立即播放整张专辑")
+                    .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                }
+            }
+            .frame(width: cardSize, height: cardSize)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(album.album)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(isPlayingAlbum ? palette.accent : palette.primaryText)
+                    .lineLimit(1)
+                Text(album.year > 0 ? String(album.year) : (album.genre.isEmpty ? album.primaryFormat : album.genre))
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: cardSize)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastTapTime <= NSEvent.doubleClickInterval {
+                lastTapTime = 0
+                onPlayAlbum()
+            } else {
+                lastTapTime = now
+                onOpenAlbum()
+            }
+        }
+        .contextMenu {
+            Button("查看专辑详情", action: onOpenAlbum)
+            Button("播放此专辑", action: onPlayAlbum)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+        }
+    }
+}
+
+/// NetEase-style Compact Album List Row (Fig. 6) inside Artist's `专辑` Tab for fast scanning of 40–150+ albums.
+private struct ArtistAlbumListRowView: View {
+    let album: AlbumSummary
+    let isCurrentAlbum: Bool
+    let isPlaying: Bool
+    let palette: SkinPalette
+    let compact: Bool
+    let onOpenAlbum: () -> Void
+    let onPlayAlbum: () -> Void
+    let onScrapeAlbum: () -> Void
+
+    @State private var isHovered = false
+    @State private var lastTapTime: CFAbsoluteTime = 0
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: 46,
+                    cornerRadius: 7
+                )
+                if isHovered {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.black.opacity(0.36))
+                    Button(action: onPlayAlbum) {
+                        Image(systemName: (isCurrentAlbum && isPlaying) ? "waveform" : "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 28, height: 28)
+                            .background(palette.accent)
+                            .clipShape(Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(width: 46, height: 46)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(album.album)
+                        .font(.system(size: 13, weight: isCurrentAlbum ? .bold : .semibold))
+                        .foregroundColor(isCurrentAlbum ? palette.accent : palette.primaryText)
+                        .lineLimit(1)
+
+                    if let badge = album.hiResBadge {
+                        Text(badge)
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color(hex: "#f59e0b").opacity(0.16))
+                            .foregroundColor(Color(hex: "#fbbf24"))
+                            .cornerRadius(4)
+                    }
+                }
+
+                if compact {
+                    Text("\(album.trackCount) 首\(album.year > 0 ? " · \(String(album.year))" : "")")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !compact {
+                Text("\(album.trackCount) 首")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 56, alignment: .trailing)
+
+                Text(album.year > 0 ? "发行年份：\(String(album.year))" : "—")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 110, alignment: .trailing)
+
+                Text(formatClock(album.totalDuration))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(palette.secondaryText.opacity(0.85))
+                    .frame(width: 48, alignment: .trailing)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(palette.secondaryText.opacity(isHovered ? 0.85 : 0.35))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 60)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isCurrentAlbum ? palette.accent.opacity(0.10) : (isHovered ? palette.cardSurface : Color.clear))
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastTapTime <= NSEvent.doubleClickInterval {
+                lastTapTime = 0
+                onPlayAlbum()
+            } else {
+                lastTapTime = now
+                onOpenAlbum()
+            }
+        }
+        .contextMenu {
+            Button("查看专辑详情", action: onOpenAlbum)
+            Button("播放此专辑", action: onPlayAlbum)
+            Divider()
+            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
         }
     }
 }
@@ -1255,105 +2400,254 @@ public struct TrackListTableView: View {
     public let palette: SkinPalette
     public var activeCustomPlaylistID: String? = nil
     public var compact: Bool = false
+    public var alphabetIndex: LibraryAlphabetIndex<TrackRecord>? = nil
+    public var alphabetFieldBadge: String = "歌名"
+    public var alphabetDescending: Bool = false
+    public var activeSortSpec: LibrarySortSpec? = nil
+    public var onSortColumn: ((LibrarySortField) -> Void)? = nil
+    public var renderGeneration: UInt64 = 0
+
+    @State private var activeJumpLetter: String? = nil
+    @State private var hudLetter: String? = nil
+    @State private var hudDismissTask: Task<Void, Never>? = nil
 
     public init(
         store: TapeAmpStore,
         tracks: [TrackRecord],
         palette: SkinPalette,
         activeCustomPlaylistID: String? = nil,
-        compact: Bool = false
+        compact: Bool = false,
+        alphabetIndex: LibraryAlphabetIndex<TrackRecord>? = nil,
+        alphabetFieldBadge: String = "歌名",
+        alphabetDescending: Bool = false,
+        activeSortSpec: LibrarySortSpec? = nil,
+        onSortColumn: ((LibrarySortField) -> Void)? = nil,
+        renderGeneration: UInt64 = 0
     ) {
         self.store = store
         self.tracks = tracks
         self.palette = palette
         self.activeCustomPlaylistID = activeCustomPlaylistID
         self.compact = compact
+        self.alphabetIndex = alphabetIndex
+        self.alphabetFieldBadge = alphabetFieldBadge
+        self.alphabetDescending = alphabetDescending
+        self.activeSortSpec = activeSortSpec
+        self.onSortColumn = onSortColumn
+        self.renderGeneration = renderGeneration
     }
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text("#")
-                    .frame(width: compact ? 24 : 30, alignment: .trailing)
-                Text(compact ? "歌曲 / 艺术家" : "歌曲 / 专辑")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if !compact {
-                    Text("艺术家")
-                        .frame(width: 132, alignment: .leading)
-                }
-                Text("规格")
-                    .frame(width: compact ? 104 : 110, alignment: .leading)
-                Text("时长")
-                    .frame(width: 42, alignment: .trailing)
-                Text("操作")
-                    .frame(width: compact ? 42 : 50, alignment: .trailing)
-            }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundColor(palette.secondaryText)
-            .padding(.horizontal, compact ? 16 : 24)
-            .padding(.vertical, 7)
-
-            Divider().opacity(0.18).padding(.horizontal, compact ? 16 : 24)
-
-            if tracks.isEmpty {
-                VStack(spacing: 10) {
-                    Text("暂无匹配的曲目")
-                        .font(.system(size: 13))
-                        .foregroundColor(palette.secondaryText)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(0..<tracks.count, id: \.self) { idx in
-                            if idx < tracks.count {
-                                let track = tracks[idx]
-                                TrackRowItemView(
-                                    track: track,
-                                    index: idx + 1,
-                                    resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
-                                    isCurrent: store.currentTrack?.id == track.id,
-                                    isPlaying: store.playbackState == .playing,
-                                    isSelected: store.selectedTrackIDs.contains(track.id),
-                                    isOffline: track.originType == .remote && (store.sourceReachability[track.sourceId] == .offline),
-                                    isCached: track.originType == .remote && store.isTrackPrefixCached(track),
-                                    palette: palette,
-                                    activeCustomPlaylistID: activeCustomPlaylistID,
-                                    compact: compact,
-                                    onSingleClick: {
-                                        let ids = NSEvent.modifierFlags.contains(.shift) ? tracks.map(\.id) : []
-                                        store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
-                                    },
-                                    onDoubleClick: {
-                                        store.commandBus.playTrack(track, inQueue: tracks)
-                                    },
-                                    onToggleFavorite: {
-                                        store.commandBus.toggleFavorite(for: track)
-                                    },
-                                    onAddToPlaylist: {
-                                        let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
-                                        store.addToPlaylistTrackIDs = ids
-                                    },
-                                    onRemoveFromPlaylist: { pid in
-                                        store.database.removeTrack(track.id, fromPlaylist: pid)
-                                        store.refreshLibraryState()
-                                    },
-                                    onOpenBatchStudio: {
-                                        let picked = store.selectedTrackIDs.contains(track.id)
-                                            ? tracks.filter { store.selectedTrackIDs.contains($0.id) }
-                                            : [track]
-                                        store.openBatchTagStudio(for: picked)
-                                    }
-                                )
-                            }
-                        }
-                    }
-                    .padding(.horizontal, compact ? 6 : 18)
-                    .padding(.vertical, 6)
-                    .padding(.bottom, 22)
+    private func triggerJump(to requested: String, proxy: ScrollViewProxy, showHUD: Bool) -> Bool {
+        guard let index = alphabetIndex,
+              let target = AlphabetScrollAnchor.resolveTargetLetter(
+                  requested: requested,
+                  availableLetters: index.availableLetters
+              ) else {
+            return false
+        }
+        activeJumpLetter = target
+        withAnimation(.easeOut(duration: 0.16)) {
+            proxy.scrollTo(AlphabetScrollAnchor.sectionID(target), anchor: .top)
+        }
+        if showHUD {
+            hudLetter = target
+            hudDismissTask?.cancel()
+            hudDismissTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    hudLetter = nil
                 }
             }
         }
+        return true
+    }
+
+    public var body: some View {
+        let activeAlpha = (alphabetIndex?.sections.isEmpty == false) ? alphabetIndex : nil
+
+        ScrollViewReader { scrollProxy in
+            ZStack {
+                VStack(spacing: 0) {
+                    if let activeAlpha {
+                        HorizontalAlphabetJumpBar(
+                            availableLetters: activeAlpha.availableLetters,
+                            countsByLetter: activeAlpha.countsByLetter,
+                            activeLetter: activeJumpLetter,
+                            fieldBadge: alphabetFieldBadge,
+                            palette: palette,
+                            compact: compact,
+                            descending: alphabetDescending
+                        ) { letter in
+                            _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("#")
+                            .frame(width: compact ? 24 : 30, alignment: .trailing)
+                        sortableHeaderColumn(
+                            title: compact ? "歌曲 / 艺术家" : "歌曲 / 专辑",
+                            field: .title,
+                            alignment: .leading
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if !compact {
+                            sortableHeaderColumn(title: "艺术家", field: .artist, alignment: .leading)
+                                .frame(width: 132, alignment: .leading)
+                        }
+                        sortableHeaderColumn(title: "规格", field: .audioSpec, alignment: .leading)
+                            .frame(width: compact ? 104 : 110, alignment: .leading)
+                        sortableHeaderColumn(title: "时长", field: .duration, alignment: .trailing)
+                            .frame(width: 48, alignment: .trailing)
+                        Text("操作")
+                            .frame(width: compact ? 42 : 50, alignment: .trailing)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
+                    .padding(.horizontal, compact ? 16 : 24)
+                    .padding(.vertical, 7)
+
+                    Divider().opacity(0.18).padding(.horizontal, compact ? 16 : 24)
+
+                    if tracks.isEmpty {
+                        VStack(spacing: 10) {
+                            Text("暂无匹配的曲目")
+                                .font(.system(size: 13))
+                                .foregroundColor(palette.secondaryText)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        LayoutIsolationBarrier {
+                            ScrollView {
+                                LazyVStack(spacing: 2) {
+                                    if let activeAlpha {
+                                        ForEach(activeAlpha.sections) { section in
+                                            AlphabetSectionHeaderView(
+                                                letter: section.letter,
+                                                count: section.items.count,
+                                                palette: palette,
+                                                compact: compact
+                                            )
+                                            .id(AlphabetScrollAnchor.sectionID(section.letter))
+
+                                            ForEach(Array(section.items.enumerated()), id: \.element.id) { offset, track in
+                                                trackRow(track, index: section.startIndex + offset + 1)
+                                            }
+                                        }
+                                    } else {
+                                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                                            trackRow(track, index: idx + 1)
+                                        }
+                                    }
+                                }
+                                .id(renderGeneration)
+                                .padding(.horizontal, compact ? 6 : 18)
+                                .padding(.vertical, 6)
+                                .padding(.bottom, 22)
+                            }
+                        }
+                    }
+                }
+
+                if let hud = hudLetter, let activeAlpha {
+                    AlphabetJumpHUDView(
+                        letter: hud,
+                        count: activeAlpha.countsByLetter[hud] ?? 0,
+                        palette: palette
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
+            .background(
+                KeyboardAlphabetJumpMonitor(isEnabled: activeAlpha != nil) { letter in
+                    triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
+                }
+            )
+            .onChange(of: renderGeneration) { _, _ in
+                activeJumpLetter = nil
+            }
+            .onDisappear {
+                hudDismissTask?.cancel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sortableHeaderColumn(
+        title: String,
+        field: LibrarySortField,
+        alignment: Alignment
+    ) -> some View {
+        if let onSortColumn {
+            let isActive = (activeSortSpec?.field == field)
+            Button(action: { onSortColumn(field) }) {
+                HStack(spacing: 3.5) {
+                    if alignment == .trailing {
+                        Spacer(minLength: 0)
+                    }
+                    Text(title)
+                        .lineLimit(1)
+                    if isActive, let dir = activeSortSpec?.direction {
+                        Image(systemName: dir.chevronName)
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(palette.accent)
+                    }
+                    if alignment == .leading {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .foregroundColor(isActive ? palette.primaryText : palette.secondaryText)
+                .font(.system(size: 11, weight: isActive ? .bold : .medium))
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("按「\(field.label(for: .tracks))」排序（再次点击翻转升序/降序）")
+        } else {
+            Text(title)
+                .lineLimit(1)
+        }
+    }
+
+    private func trackRow(_ track: TrackRecord, index: Int) -> some View {
+        TrackRowItemView(
+            track: track,
+            index: index,
+            resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
+            isCurrent: store.currentTrack?.id == track.id,
+            isPlaying: store.playbackState == .playing,
+            isSelected: store.selectedTrackIDs.contains(track.id),
+            isOffline: track.originType == .remote && (store.sourceReachability[track.sourceId] == .offline),
+            isCached: track.originType == .remote && store.isTrackPrefixCached(track),
+            palette: palette,
+            activeCustomPlaylistID: activeCustomPlaylistID,
+            compact: compact,
+            onSingleClick: {
+                let ids = NSEvent.modifierFlags.contains(.shift) ? tracks.map(\.id) : []
+                store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
+            },
+            onDoubleClick: {
+                store.commandBus.playTrack(track, inQueue: tracks)
+            },
+            onToggleFavorite: {
+                store.commandBus.toggleFavorite(for: track)
+            },
+            onAddToPlaylist: {
+                let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
+                store.addToPlaylistTrackIDs = ids
+            },
+            onRemoveFromPlaylist: { pid in
+                store.database.removeTrack(track.id, fromPlaylist: pid)
+                store.refreshLibraryState()
+            },
+            onOpenBatchStudio: {
+                let picked = store.selectedTrackIDs.contains(track.id)
+                    ? tracks.filter { store.selectedTrackIDs.contains($0.id) }
+                    : [track]
+                store.openBatchTagStudio(for: picked)
+            }
+        )
     }
 }
 
@@ -1461,7 +2755,7 @@ private struct TrackRowItemView: View {
             Text(formatClock(track.duration))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(palette.secondaryText)
-                .frame(width: 42, alignment: .trailing)
+                .frame(width: 48, alignment: .trailing)
 
             HStack(spacing: 6) {
                 if let pid = activeCustomPlaylistID {
@@ -1495,7 +2789,7 @@ private struct TrackRowItemView: View {
             .frame(width: compact ? 42 : 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .frame(height: 50)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
@@ -1677,45 +2971,47 @@ public struct PlayHistoryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
-                            let track = entry.track
-                            PlayHistoryRowItemView(
-                                entry: entry,
-                                index: idx + 1,
-                                resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
-                                isCurrent: store.currentTrack?.id == track.id,
-                                isPlaying: store.playbackState == .playing,
-                                isSelected: store.selectedTrackIDs.contains(track.id),
-                                palette: palette,
-                                compact: compact,
-                                onSingleClick: {
-                                    let ids = NSEvent.modifierFlags.contains(.shift) ? queueTracks.map(\.id) : []
-                                    store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
-                                },
-                                onDoubleClick: {
-                                    bus.playTrack(track, inQueue: queueTracks)
-                                },
-                                onToggleFavorite: {
-                                    bus.toggleFavorite(for: track)
-                                },
-                                onAddToPlaylist: {
-                                    let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
-                                    store.addToPlaylistTrackIDs = ids
-                                },
-                                onOpenBatchStudio: {
-                                    let picked = store.selectedTrackIDs.contains(track.id)
-                                        ? queueTracks.filter { store.selectedTrackIDs.contains($0.id) }
-                                        : [track]
-                                    store.openBatchTagStudio(for: picked)
-                                }
-                            )
+                LayoutIsolationBarrier {
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                let track = entry.track
+                                PlayHistoryRowItemView(
+                                    entry: entry,
+                                    index: idx + 1,
+                                    resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
+                                    isCurrent: store.currentTrack?.id == track.id,
+                                    isPlaying: store.playbackState == .playing,
+                                    isSelected: store.selectedTrackIDs.contains(track.id),
+                                    palette: palette,
+                                    compact: compact,
+                                    onSingleClick: {
+                                        let ids = NSEvent.modifierFlags.contains(.shift) ? queueTracks.map(\.id) : []
+                                        store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
+                                    },
+                                    onDoubleClick: {
+                                        bus.playTrack(track, inQueue: queueTracks)
+                                    },
+                                    onToggleFavorite: {
+                                        bus.toggleFavorite(for: track)
+                                    },
+                                    onAddToPlaylist: {
+                                        let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
+                                        store.addToPlaylistTrackIDs = ids
+                                    },
+                                    onOpenBatchStudio: {
+                                        let picked = store.selectedTrackIDs.contains(track.id)
+                                            ? queueTracks.filter { store.selectedTrackIDs.contains($0.id) }
+                                            : [track]
+                                        store.openBatchTagStudio(for: picked)
+                                    }
+                                )
+                            }
                         }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 6)
+                        .padding(.bottom, 22)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 6)
-                    .padding(.bottom, 22)
                 }
             }
         }
@@ -1821,7 +3117,7 @@ private struct PlayHistoryRowItemView: View {
             .frame(width: 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .frame(height: 50)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
