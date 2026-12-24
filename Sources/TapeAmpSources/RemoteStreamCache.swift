@@ -178,11 +178,25 @@ public final class RemoteStreamCache: @unchecked Sendable {
         return true
     }
 
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func isChunkPresentInMemoryOrDisk(key: String) -> Bool {
+        let (inMem, diskOn) = withLock { (memCache[key] != nil, maxDiskBytes > 0) }
+        if inMem { return true }
+        return diskOn && FileManager.default.fileExists(atPath: diskURL(for: key).path)
+    }
+
     /// T - 15s Hybrid Queue Pre-Warm: pulls the first `bytes` (default 1.5 MB = 6 × 256KB chunks) into L2 Disk Cache
     /// so transitioning from a Local FLAC to a Remote NAS/Cloud/OSS track starts with 0ms network stutter and <=6MB RAM!
     @discardableResult
     public func prefetchPrefix(source: AudioByteSource, bytes: Int = 1_572_864) async -> Int {
-        guard source.supportsRangeSeek, bytes > 0 else { return 0 }
+        // Unwrap CachedAudioByteSource so T-15s prefetch reads directly from origin and writes ONLY to L2 Disk (0 B L1 RAM!)
+        let rawSource = (source as? CachedAudioByteSource)?.wrapped ?? source
+        guard rawSource.supportsRangeSeek, bytes > 0 else { return 0 }
         let cs = Int64(chunkSize)
         let numChunks = max(1, (bytes + chunkSize - 1) / chunkSize)
         var totalPrefetched = 0
@@ -190,24 +204,16 @@ public final class RemoteStreamCache: @unchecked Sendable {
         for i in 0..<Int64(numChunks) {
             if Task.isCancelled { break }
             let offset = i * cs
-            if let total = source.totalSize, offset >= total { break }
-            let key = chunkKey(sourceId: source.identifier, chunkIndex: i)
-            let alreadyOnDisk: Bool = {
-                lock.lock()
-                let inMem = memCache[key] != nil
-                let diskOn = maxDiskBytes > 0
-                lock.unlock()
-                if inMem { return true }
-                return diskOn && FileManager.default.fileExists(atPath: diskURL(for: key).path)
-            }()
-            if alreadyOnDisk {
+            if let total = rawSource.totalSize, offset >= total { break }
+            let key = chunkKey(sourceId: rawSource.identifier, chunkIndex: i)
+            if isChunkPresentInMemoryOrDisk(key: key) {
                 totalPrefetched += chunkSize
                 continue
             }
             do {
-                let chunk = try await source.read(offset: offset, length: chunkSize)
+                let chunk = try await rawSource.read(offset: offset, length: chunkSize)
                 if chunk.isEmpty { break }
-                putChunkDiskPreferred(sourceId: source.identifier, chunkIndex: i, data: chunk)
+                putChunkDiskPreferred(sourceId: rawSource.identifier, chunkIndex: i, data: chunk)
                 totalPrefetched += chunk.count
                 if chunk.count < chunkSize { break } // Reached EOF
             } catch {
@@ -333,23 +339,32 @@ public final class CachedAudioByteSource: AudioByteSource, @unchecked Sendable {
         return result
     }
 
+    private func withInFlightLock<T>(_ body: () -> T) -> T {
+        inFlightLock.lock()
+        defer { inFlightLock.unlock() }
+        return body()
+    }
+
     private func schedulePrefetch(chunkIndex: Int64) {
         let cs = Int64(cache.chunkSize)
         if let total = wrapped.totalSize, chunkIndex * cs >= total { return }
         if cache.getChunk(sourceId: wrapped.identifier, chunkIndex: chunkIndex) != nil { return }
 
-        inFlightLock.lock()
-        let already = prefetchingChunks.contains(chunkIndex)
-        if !already { prefetchingChunks.insert(chunkIndex) }
-        inFlightLock.unlock()
+        let already = withInFlightLock { () -> Bool in
+            if prefetchingChunks.contains(chunkIndex) {
+                return true
+            }
+            prefetchingChunks.insert(chunkIndex)
+            return false
+        }
         if already { return }
 
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
-                self.inFlightLock.lock()
-                self.prefetchingChunks.remove(chunkIndex)
-                self.inFlightLock.unlock()
+                self.withInFlightLock {
+                    _ = self.prefetchingChunks.remove(chunkIndex)
+                }
             }
             if let data = try? await self.wrapped.read(offset: chunkIndex * cs, length: Int(cs)), !data.isEmpty {
                 self.cache.putChunk(sourceId: self.wrapped.identifier, chunkIndex: chunkIndex, data: data)

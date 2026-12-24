@@ -111,10 +111,14 @@ public final class ExpiringURLByteSource: AudioByteSource, @unchecked Sendable {
     private var currentResolved: ResolvedStreamURL?
     private var cachedTotalSize: Int64?
 
-    public var totalSize: Int64? {
+    private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
-        return cachedTotalSize ?? currentResolved?.totalSize
+        return body()
+    }
+
+    public var totalSize: Int64? {
+        withLock { cachedTotalSize ?? currentResolved?.totalSize }
     }
 
     public init(
@@ -150,9 +154,7 @@ public final class ExpiringURLByteSource: AudioByteSource, @unchecked Sendable {
 
     private func getValidResolution(forceRefresh: Bool) async throws -> ResolvedStreamURL {
         if !forceRefresh {
-            lock.lock()
-            let existing = currentResolved
-            lock.unlock()
+            let existing = withLock { currentResolved }
             if let existing = existing {
                 if let exp = existing.expiresAt {
                     if exp.timeIntervalSinceNow > 30 {
@@ -164,12 +166,12 @@ public final class ExpiringURLByteSource: AudioByteSource, @unchecked Sendable {
             }
         }
         let fresh = try await resolver()
-        lock.lock()
-        currentResolved = fresh
-        if let sz = fresh.totalSize, sz > 0 {
-            cachedTotalSize = sz
+        withLock {
+            currentResolved = fresh
+            if let sz = fresh.totalSize, sz > 0 {
+                cachedTotalSize = sz
+            }
         }
-        lock.unlock()
         return fresh
     }
 
@@ -219,13 +221,10 @@ public final class ExpiringURLByteSource: AudioByteSource, @unchecked Sendable {
                let slashIdx = contentRange.lastIndex(of: "/"),
                let total = Int64(contentRange[contentRange.index(after: slashIdx)...]),
                total > 0 {
-                lock.lock()
-                cachedTotalSize = total
-                lock.unlock()
+                withLock { cachedTotalSize = total }
             } else if http.statusCode == 200 && http.expectedContentLength > 0 {
-                lock.lock()
-                cachedTotalSize = http.expectedContentLength
-                lock.unlock()
+                let expectedLength = http.expectedContentLength
+                withLock { cachedTotalSize = expectedLength }
             }
 
             if http.statusCode == 200 {

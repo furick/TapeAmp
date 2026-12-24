@@ -5,7 +5,7 @@ import TapeAmpLibrary
 
 // ============================================================================
 // TapeAmp × Authentic Winamp 2.x Classic Base Skin (True Multi-Window Magnetic Stack)
-// 3 Independent Borderless macOS Windows: Main Deck + 10-Band EQ + Resizable Playlist
+// 6 Independent Borderless macOS Windows: Main + EQ + Playlist + Art + Lyrics + Media Library
 // ============================================================================
 
 public enum WinampModuleKind: Hashable, CaseIterable, Sendable {
@@ -14,9 +14,10 @@ public enum WinampModuleKind: Hashable, CaseIterable, Sendable {
     case playlist
     case cover
     case lyrics
+    case mediaLibrary
 }
 
-private enum Winamp2Theme {
+enum Winamp2Theme {
     static let moduleWidth: CGFloat = 412
     static let mainHeight: CGFloat = 174
     static let eqHeight: CGFloat = 174
@@ -30,6 +31,9 @@ private enum Winamp2Theme {
     static let lyricsDefaultSize = CGSize(width: 300, height: 348)
     static let lyricsMinSize = CGSize(width: 240, height: 174)
     static let lyricsMaxSize = CGSize(width: 680, height: 720)
+    static let mediaLibraryDefaultSize = CGSize(width: 920, height: 580)
+    static let mediaLibraryMinSize = CGSize(width: 660, height: 440)
+    static let mediaLibraryMaxSize = CGSize(width: 1440, height: 960)
     static let snapThreshold: CGFloat = 14
 
     static let chassisTop = Color(hex: "#35394D")
@@ -47,6 +51,13 @@ private enum Winamp2Theme {
     static let plSelectBlue = Color(hex: "#0000C6")
     static let keyFaceTop = Color(hex: "#C5CBD8")
     static let keyFaceBottom = Color(hex: "#7E859A")
+    static let crtBackground = Color(hex: "#090C12")
+    static let crtStripeAlt = Color(hex: "#0E121B")
+    static let crtHover = Color(hex: "#151D2B")
+    static let hiResAmber = Color(hex: "#FBBF24")
+    static let headerTop = Color(hex: "#454C64")
+    static let headerBottom = Color(hex: "#282D3E")
+    static let genreBorder = Color(hex: "#2A3B2F")
 
     /// Iconic 28-step Winamp heat ramp: 0.0 (emerald green) -> 0.5 (lime/yellow) -> 0.8 (orange) -> 1.0 (fiery red).
     static func heatColor(normalized t: Double, dimmed: Bool = false) -> Color {
@@ -81,15 +92,19 @@ public final class WinampDockState: ObservableObject {
     @Published public var isPlaylistVisible: Bool = true
     @Published public var isCoverVisible: Bool = true
     @Published public var isLyricsVisible: Bool = true
+    @Published public var isMediaLibraryVisible: Bool = false
     @Published public var isMainShaded: Bool = false
     @Published public var isEQShaded: Bool = false
     @Published public var isPlaylistShaded: Bool = false
     @Published public var isCoverShaded: Bool = false
     @Published public var isLyricsShaded: Bool = false
+    @Published public var isMediaLibraryShaded: Bool = false
     @Published public var activeModule: WinampModuleKind = .main
     @Published public var autoEQHeadroom: Bool = true
+    @Published public var isAlwaysOnTop: Bool = false
     @Published public var showSkinPopover: Bool = false
     @Published public var playlistSearchFocusToken: Int = 0
+    @Published public var mediaLibrarySearchFocusToken: Int = 0
 }
 
 // ============================================================================
@@ -105,16 +120,33 @@ private final class WinampModuleWindow: NSWindow {
     }
 }
 
+private struct WinampMLSavedLayout: Codable {
+    var isDockedToCluster: Bool
+    var offsetXFromMain: Double
+    var offsetTopYFromMain: Double
+    var width: Double
+    var height: Double
+    var absoluteX: Double
+    var absoluteTopY: Double
+}
+
 @MainActor
 public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
+    private static let mlLayoutDefaultsKey = "com.tapeamp.winamp.mlLayout.v1"
+
     public let dockState = WinampDockState()
     private let store: TapeAmpStore
     private let onCloseEntireAppToBackground: () -> Void
 
     private var windows: [WinampModuleKind: WinampModuleWindow] = [:]
     private var savedFrames: [WinampModuleKind: NSRect] = [:]
-    private var preShadeMiniBackup: (eq: Bool, pl: Bool, cover: Bool, lyrics: Bool, mainShaded: Bool)?
+    private var savedMLLayout: WinampMLSavedLayout?
+    private var preShadeMiniBackup: (eq: Bool, pl: Bool, cover: Bool, lyrics: Bool, ml: Bool, mainShaded: Bool)?
     public private(set) var isClusterVisible: Bool = false
+
+    public var isMediaLibraryOpen: Bool {
+        windows[.mediaLibrary] != nil && dockState.isMediaLibraryVisible
+    }
 
     // Active drag & resize session state (screen-space coordinates eliminate SwiftUI drag-feedback jitter!)
     private var draggingKind: WinampModuleKind?
@@ -127,7 +159,51 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
     public init(store: TapeAmpStore, onCloseEntireAppToBackground: @escaping () -> Void) {
         self.store = store
         self.onCloseEntireAppToBackground = onCloseEntireAppToBackground
+        if let data = UserDefaults.standard.data(forKey: Self.mlLayoutDefaultsKey),
+           let decoded = try? JSONDecoder().decode(WinampMLSavedLayout.self, from: data) {
+            self.savedMLLayout = decoded
+        }
         super.init()
+    }
+
+    private func persistMLLayout(from win: WinampModuleWindow) {
+        let f = win.frame
+        let unshadedH: CGFloat
+        if dockState.isMediaLibraryShaded {
+            unshadedH = max(
+                Winamp2Theme.mediaLibraryMinSize.height,
+                savedFrames[.mediaLibrary]?.height ?? CGFloat(savedMLLayout?.height ?? Double(Winamp2Theme.mediaLibraryDefaultSize.height))
+            )
+        } else {
+            unshadedH = f.height
+        }
+        let mainFrame = windows[.main]?.frame
+        let isDocked = mainFrame != nil && connectedDockedModules(startingFrom: .main).contains(.mediaLibrary)
+        let offsetX = mainFrame.map { Double(f.minX - $0.minX) } ?? (savedMLLayout?.offsetXFromMain ?? Double(Winamp2Theme.moduleWidth))
+        let offsetTopY = mainFrame.map { Double(f.maxY - $0.maxY) } ?? (savedMLLayout?.offsetTopYFromMain ?? 0)
+        let layout = WinampMLSavedLayout(
+            isDockedToCluster: isDocked,
+            offsetXFromMain: offsetX,
+            offsetTopYFromMain: offsetTopY,
+            width: Double(f.width),
+            height: Double(unshadedH),
+            absoluteX: Double(f.minX),
+            absoluteTopY: Double(f.maxY)
+        )
+        savedMLLayout = layout
+        if let data = try? JSONEncoder().encode(layout) {
+            UserDefaults.standard.set(data, forKey: Self.mlLayoutDefaultsKey)
+        }
+    }
+
+    private func shiftModules(_ kinds: Set<WinampModuleKind>, by delta: NSPoint) {
+        guard abs(delta.x) > 0.5 || abs(delta.y) > 0.5 else { return }
+        for k in kinds {
+            guard let w = windows[k] else { continue }
+            let nextOrigin = NSPoint(x: (w.frame.minX + delta.x).rounded(), y: (w.frame.minY + delta.y).rounded())
+            w.setFrameOrigin(nextOrigin)
+            savedFrames[k] = w.frame
+        }
     }
 
     public func showCluster(anchorCenter: NSPoint? = nil) {
@@ -186,6 +262,21 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             windows[.lyrics] = lrcWin
             lrcWin.orderFront(nil)
         }
+        if dockState.isMediaLibraryVisible {
+            if let existingML = windows[.mediaLibrary] {
+                if existingML.isMiniaturized { existingML.deminiaturize(nil) }
+                existingML.orderFront(nil)
+            } else {
+                store.prepareLibraryWindowForDisplay()
+                let mlFrame = resolvedMediaLibraryOpenFrame(mainFrame: mainFrame)
+                let mlWin = makeWindow(kind: .mediaLibrary, frame: mlFrame)
+                windows[.mediaLibrary] = mlWin
+                mlWin.orderFront(nil)
+            }
+            store.isLibraryWindowVisible = true
+        } else {
+            store.isLibraryWindowVisible = false
+        }
 
         dockState.activeModule = .main
         NSApp.activate(ignoringOtherApps: true)
@@ -194,19 +285,33 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 
     public func hideCluster() {
         guard isClusterVisible || !windows.isEmpty else { return }
+        if let mlWin = windows[.mediaLibrary] {
+            persistMLLayout(from: mlWin)
+        }
         for (kind, win) in windows {
-            savedFrames[kind] = win.frame
+            if kind == .mediaLibrary && dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
+                savedFrames[.mediaLibrary] = NSRect(
+                    x: win.frame.minX,
+                    y: win.frame.maxY - prev.height,
+                    width: win.frame.width,
+                    height: prev.height
+                )
+            } else {
+                savedFrames[kind] = win.frame
+            }
             win.orderOut(nil)
             win.contentViewController = nil
         }
         windows.removeAll()
         isClusterVisible = false
+        dockState.isMediaLibraryVisible = false
         dockState.showSkinPopover = false
         store.isMiniPlayerVisible = false
+        store.isLibraryWindowVisible = false
     }
 
     public func bringVisibleWindowsToFront() {
-        for kind in [WinampModuleKind.lyrics, .cover, .playlist, .equalizer, .main] {
+        for kind in [WinampModuleKind.mediaLibrary, .lyrics, .cover, .playlist, .equalizer, .main] {
             if let win = windows[kind] {
                 if win.isMiniaturized { win.deminiaturize(nil) }
                 win.orderFront(nil)
@@ -217,8 +322,91 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    public func openOrFocusMediaLibrary() {
+        if !isMediaLibraryOpen {
+            toggleModule(.mediaLibrary)
+        } else if store.allFilteredTracks.isEmpty && store.stats.totalTracks > 0 {
+            store.prepareLibraryWindowForDisplay()
+        }
+        if dockState.isMediaLibraryShaded {
+            toggleShade(for: .mediaLibrary)
+        }
+        if let win = windows[.mediaLibrary] {
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+        }
+        dockState.activeModule = .mediaLibrary
+        store.isLibraryWindowVisible = true
+        store.isWindowOccluded = false
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func closeMediaLibrary() {
+        if let win = windows[.mediaLibrary] {
+            persistMLLayout(from: win)
+            if dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
+                savedFrames[.mediaLibrary] = NSRect(
+                    x: win.frame.minX,
+                    y: win.frame.maxY - prev.height,
+                    width: win.frame.width,
+                    height: prev.height
+                )
+            } else {
+                savedFrames[.mediaLibrary] = win.frame
+            }
+            win.orderOut(nil)
+            win.contentViewController = nil
+            windows.removeValue(forKey: .mediaLibrary)
+        }
+        dockState.isMediaLibraryVisible = false
+        store.isLibraryWindowVisible = false
+        store.releaseLibraryViewMemory()
+        if windows.isEmpty {
+            store.isWindowOccluded = true
+        }
+    }
+
+    public func toggleMediaLibrary() {
+        if isMediaLibraryOpen, let win = windows[.mediaLibrary], win.isVisible && !win.isMiniaturized {
+            closeMediaLibrary()
+        } else {
+            openOrFocusMediaLibrary()
+        }
+    }
+
+    public func focusMediaLibrarySearch() {
+        if isMediaLibraryOpen, let win = windows[.mediaLibrary] {
+            if dockState.isMediaLibraryShaded {
+                toggleShade(for: .mediaLibrary)
+            }
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            dockState.activeModule = .mediaLibrary
+            dockState.mediaLibrarySearchFocusToken &+= 1
+            DispatchQueue.main.async { [weak self] in
+                self?.dockState.mediaLibrarySearchFocusToken &+= 1
+            }
+        } else {
+            focusPlaylistSearch()
+        }
+    }
+
     public func toggleSkinPopover() {
         dockState.showSkinPopover.toggle()
+    }
+
+    public func toggleAlwaysOnTop() {
+        dockState.isAlwaysOnTop.toggle()
+        let targetLevel: NSWindow.Level = dockState.isAlwaysOnTop ? .floating : .normal
+        for (kind, win) in windows {
+            if kind == .main && store.isMiniPlayerVisible {
+                win.level = .floating
+            } else {
+                win.level = targetLevel
+            }
+        }
+        store.showTemporaryBanner(dockState.isAlwaysOnTop ? "Winamp 窗口已置顶" : "已取消 Winamp 窗口置顶")
     }
 
     public func focusPlaylistSearch() {
@@ -250,10 +438,19 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             if backup.pl && !dockState.isPlaylistVisible { toggleModule(.playlist) }
             if backup.cover && !dockState.isCoverVisible { toggleModule(.cover) }
             if backup.lyrics && !dockState.isLyricsVisible { toggleModule(.lyrics) }
-            windows[.main]?.level = .normal
+            if backup.ml && !dockState.isMediaLibraryVisible { toggleModule(.mediaLibrary) }
+            windows[.main]?.level = dockState.isAlwaysOnTop ? .floating : .normal
             store.isMiniPlayerVisible = false
         } else {
-            preShadeMiniBackup = (dockState.isEQVisible, dockState.isPlaylistVisible, dockState.isCoverVisible, dockState.isLyricsVisible, dockState.isMainShaded)
+            preShadeMiniBackup = (
+                dockState.isEQVisible,
+                dockState.isPlaylistVisible,
+                dockState.isCoverVisible,
+                dockState.isLyricsVisible,
+                dockState.isMediaLibraryVisible,
+                dockState.isMainShaded
+            )
+            if dockState.isMediaLibraryVisible { toggleModule(.mediaLibrary) }
             if dockState.isLyricsVisible { toggleModule(.lyrics) }
             if dockState.isCoverVisible { toggleModule(.cover) }
             if dockState.isPlaylistVisible { toggleModule(.playlist) }
@@ -334,7 +531,160 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
                 let win = makeWindow(kind: .lyrics, frame: frame)
                 windows[.lyrics] = win; win.orderFront(nil)
             }
+        case .mediaLibrary:
+            if dockState.isMediaLibraryVisible, windows[.mediaLibrary] != nil {
+                closeMediaLibrary()
+            } else {
+                store.prepareLibraryWindowForDisplay()
+                dockState.isMediaLibraryVisible = true
+                store.isLibraryWindowVisible = true
+                let frame = resolvedMediaLibraryOpenFrame(mainFrame: mainFrame)
+                let win = makeWindow(kind: .mediaLibrary, frame: frame)
+                windows[.mediaLibrary] = win
+                persistMLLayout(from: win)
+                win.makeKeyAndOrderFront(nil)
+                dockState.activeModule = .mediaLibrary
+                store.isWindowOccluded = false
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
+    }
+
+    private func resolvedMediaLibraryOpenFrame(mainFrame initialMainFrame: NSRect) -> NSRect {
+        let screen = windows[.main]?.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let pad: CGFloat = 8
+
+        // 1. Restore persisted user placement (relative to MAIN when docked, or absolute when detached!)
+        if let saved = savedMLLayout {
+            let maxW = min(Winamp2Theme.mediaLibraryMaxSize.width, max(Winamp2Theme.mediaLibraryMinSize.width, screen.width - pad * 2))
+            let maxH = min(Winamp2Theme.mediaLibraryMaxSize.height, max(Winamp2Theme.mediaLibraryMinSize.height, screen.height - pad * 2))
+            let w = max(Winamp2Theme.mediaLibraryMinSize.width, min(maxW, CGFloat(saved.width))).rounded()
+            let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(maxH, CGFloat(saved.height))).rounded()
+            let h = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
+
+            if saved.isDockedToCluster, let liveMain = windows[.main]?.frame {
+                let connected = connectedDockedModules(startingFrom: .main)
+                let clusterFrames = connected.compactMap { windows[$0]?.frame }
+                var effectiveOffsetX = CGFloat(saved.offsetXFromMain)
+                var effectiveOffsetTopY = CGFloat(saved.offsetTopYFromMain)
+                var desiredRect = NSRect(
+                    x: (liveMain.minX + effectiveOffsetX).rounded(),
+                    y: (liveMain.maxY + effectiveOffsetTopY - h).rounded(),
+                    width: w,
+                    height: h
+                )
+
+                // If the sibling module ML was docked against (e.g. ART/LRC) was since closed, re-snap flush to cluster's right edge!
+                if !clusterFrames.contains(where: { rectsTouchMagnetically(desiredRect, $0, tolerance: 3.0) }) {
+                    let clusterMaxX = clusterFrames.map(\.maxX).max() ?? liveMain.maxX
+                    effectiveOffsetX = (clusterMaxX - liveMain.minX).rounded()
+                    effectiveOffsetTopY = 0
+                    desiredRect = NSRect(
+                        x: (liveMain.minX + effectiveOffsetX).rounded(),
+                        y: (liveMain.maxY - h).rounded(),
+                        width: w,
+                        height: h
+                    )
+                }
+
+                // Shift the docked Winamp cluster just enough to keep the saved 0pt magnetic dock intact inside screen!
+                let unionMinX = min(desiredRect.minX, clusterFrames.map(\.minX).min() ?? desiredRect.minX)
+                let unionMaxX = max(desiredRect.maxX, clusterFrames.map(\.maxX).max() ?? desiredRect.maxX)
+                let unionMinY = min(desiredRect.minY, clusterFrames.map(\.minY).min() ?? desiredRect.minY)
+                let unionMaxY = max(desiredRect.maxY, clusterFrames.map(\.maxY).max() ?? desiredRect.maxY)
+
+                var shiftX: CGFloat = 0
+                if unionMaxX - unionMinX <= screen.width - pad * 2 {
+                    if unionMaxX > screen.maxX - pad {
+                        shiftX = (screen.maxX - pad) - unionMaxX
+                    } else if unionMinX < screen.minX + pad {
+                        shiftX = (screen.minX + pad) - unionMinX
+                    }
+                }
+                var shiftY: CGFloat = 0
+                if unionMaxY - unionMinY <= screen.height - pad * 2 {
+                    if unionMinY < screen.minY + pad {
+                        shiftY = (screen.minY + pad) - unionMinY
+                    } else if unionMaxY > screen.maxY - pad {
+                        shiftY = (screen.maxY - pad) - unionMaxY
+                    }
+                }
+                shiftModules(connected, by: NSPoint(x: shiftX, y: shiftY))
+
+                let updatedMain = windows[.main]?.frame ?? liveMain
+                var finalX = (updatedMain.minX + effectiveOffsetX).rounded()
+                var finalTopY = (updatedMain.maxY + effectiveOffsetTopY).rounded()
+                finalX = max(screen.minX + pad, min(screen.maxX - w - pad, finalX))
+                finalTopY = max(screen.minY + h + pad, min(screen.maxY - pad, finalTopY))
+                return NSRect(x: finalX.rounded(), y: (finalTopY - h).rounded(), width: w, height: h)
+            }
+
+            let absX = max(screen.minX + pad, min(screen.maxX - w - pad, CGFloat(saved.absoluteX)))
+            let absTopY = max(screen.minY + h + pad, min(screen.maxY - pad, CGFloat(saved.absoluteTopY)))
+            return NSRect(x: absX.rounded(), y: (absTopY - h).rounded(), width: w, height: h)
+        }
+
+        // 2. Standalone ML opened before Main cluster is visible: center cleanly inside visible screen
+        guard let liveMain = windows[.main]?.frame else {
+            let clampedW = max(Winamp2Theme.mediaLibraryMinSize.width, min(Winamp2Theme.mediaLibraryDefaultSize.width, (screen.width - 24).rounded()))
+            let clampedH = dockState.isMediaLibraryShaded
+                ? Winamp2Theme.shadeHeight
+                : max(Winamp2Theme.mediaLibraryMinSize.height, min(Winamp2Theme.mediaLibraryDefaultSize.height, (screen.height - 24).rounded()))
+            let cx = max(screen.minX + 12, (screen.midX - clampedW / 2).rounded())
+            let cy = max(screen.minY + 12, (screen.midY - clampedH / 2).rounded())
+            return NSRect(x: cx, y: cy, width: clampedW, height: clampedH)
+        }
+
+        // 3. First-time magnetic dock: snap 0pt flush to the right edge of the connected Winamp cluster,
+        //    matching full stack height (top flush with MAIN, bottom flush with PL/LRC) and sliding cluster left if needed!
+        let connected = connectedDockedModules(startingFrom: .main)
+        let clusterFrames = connected.compactMap { windows[$0]?.frame }
+        let clusterMinX = clusterFrames.map(\.minX).min() ?? liveMain.minX
+        let clusterMaxX = clusterFrames.map(\.maxX).max() ?? liveMain.maxX
+        let clusterTopY = liveMain.maxY
+        let clusterBottomY = clusterFrames.map(\.minY).min() ?? liveMain.minY
+        let clusterWidth = clusterMaxX - clusterMinX
+
+        let stackHeight = (clusterTopY - clusterBottomY).rounded()
+        let maxAvailH = max(Winamp2Theme.mediaLibraryMinSize.height, (screen.height - pad * 2).rounded())
+        let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(min(Winamp2Theme.mediaLibraryMaxSize.height, maxAvailH), max(Winamp2Theme.mediaLibraryDefaultSize.height, stackHeight)))
+        let targetH = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
+
+        let availBesideCluster = (screen.width - clusterWidth - pad * 2).rounded()
+        if availBesideCluster >= Winamp2Theme.mediaLibraryMinSize.width {
+            // Entire Winamp cluster + ML fits 0pt flush side-by-side with ZERO overlap!
+            let mlW = min(Winamp2Theme.mediaLibraryDefaultSize.width, availBesideCluster).rounded()
+            let overflowRight = (clusterMaxX + mlW) - (screen.maxX - pad)
+            if overflowRight > 0.5 {
+                let maxLeftShift = max(0, clusterMinX - (screen.minX + pad))
+                let shiftLeft = min(overflowRight, maxLeftShift)
+                shiftModules(connected, by: NSPoint(x: -shiftLeft, y: 0))
+            }
+            let shiftedRightX = connected.compactMap { windows[$0]?.frame.maxX }.max() ?? initialMainFrame.maxX
+            let finalX = max(screen.minX + pad, min(screen.maxX - mlW - pad, shiftedRightX.rounded()))
+            var topY = windows[.main]?.frame.maxY ?? clusterTopY
+            if topY > screen.maxY - pad { topY = screen.maxY - pad }
+            if topY - targetH < screen.minY + pad { topY = screen.minY + pad + targetH }
+            return NSRect(x: finalX.rounded(), y: (topY - targetH).rounded(), width: mlW, height: targetH)
+        }
+
+        // Narrow screen fallback: dock 0pt flush to MAIN/EQ/PL right edge, sliding cluster left first to avoid covering MAIN!
+        let availBesideMain = max(Winamp2Theme.mediaLibraryMinSize.width, (screen.width - liveMain.width - pad * 2).rounded())
+        let mlW = min(Winamp2Theme.mediaLibraryDefaultSize.width, availBesideMain).rounded()
+        let overflowRight = (liveMain.maxX + mlW) - (screen.maxX - pad)
+        if overflowRight > 0.5 {
+            let maxLeftShift = max(0, clusterMinX - (screen.minX + pad))
+            let shiftLeft = min(overflowRight, maxLeftShift)
+            shiftModules(connected, by: NSPoint(x: -shiftLeft, y: 0))
+        }
+        let shiftedMain = windows[.main]?.frame ?? liveMain
+        let finalX = max(screen.minX + pad, min(screen.maxX - mlW - pad, shiftedMain.maxX.rounded()))
+        var topY = shiftedMain.maxY
+        if topY > screen.maxY - pad { topY = screen.maxY - pad }
+        if topY - targetH < screen.minY + pad { topY = screen.minY + pad + targetH }
+        return NSRect(x: finalX.rounded(), y: (topY - targetH).rounded(), width: mlW, height: targetH)
     }
 
     public func toggleShade(for kind: WinampModuleKind) {
@@ -371,6 +721,14 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
                 newHeight = Winamp2Theme.shadeHeight
             } else {
                 newHeight = max(Winamp2Theme.lyricsMinSize.height, savedFrames[.lyrics]?.height ?? Winamp2Theme.lyricsDefaultSize.height)
+            }
+        case .mediaLibrary:
+            dockState.isMediaLibraryShaded.toggle()
+            if dockState.isMediaLibraryShaded {
+                savedFrames[.mediaLibrary] = oldFrame
+                newHeight = Winamp2Theme.shadeHeight
+            } else {
+                newHeight = max(Winamp2Theme.mediaLibraryMinSize.height, savedFrames[.mediaLibrary]?.height ?? Winamp2Theme.mediaLibraryDefaultSize.height)
             }
         }
 
@@ -415,10 +773,24 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         store.isWindowOccluded = true
     }
 
+    public func minimizeModule(_ kind: WinampModuleKind) {
+        if kind == .main {
+            minimizeCluster()
+            return
+        }
+        windows[kind]?.miniaturize(nil)
+        updateOcclusionState()
+    }
+
     public func closeModule(_ kind: WinampModuleKind) {
         if kind == .main {
             hideCluster()
             onCloseEntireAppToBackground()
+        } else if kind == .mediaLibrary {
+            closeMediaLibrary()
+            if !isClusterVisible && windows.isEmpty {
+                onCloseEntireAppToBackground()
+            }
         } else {
             toggleModule(kind)
         }
@@ -486,6 +858,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         for (k, w) in windows {
             savedFrames[k] = w.frame
         }
+        if let mlWin = windows[.mediaLibrary] {
+            persistMLLayout(from: mlWin)
+        }
         draggingKind = nil
         dragStartOrigins.removeAll()
     }
@@ -497,6 +872,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         case .playlist: return (Winamp2Theme.playlistMinSize, Winamp2Theme.playlistMaxSize)
         case .cover: return (Winamp2Theme.coverMinSize, Winamp2Theme.coverMaxSize)
         case .lyrics: return (Winamp2Theme.lyricsMinSize, Winamp2Theme.lyricsMaxSize)
+        case .mediaLibrary: return (Winamp2Theme.mediaLibraryMinSize, Winamp2Theme.mediaLibraryMaxSize)
         default: return (CGSize(width: Winamp2Theme.moduleWidth, height: Winamp2Theme.mainHeight), CGSize(width: Winamp2Theme.moduleWidth, height: Winamp2Theme.mainHeight))
         }
     }
@@ -508,6 +884,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         case .playlist: return dockState.isPlaylistShaded
         case .cover: return dockState.isCoverShaded
         case .lyrics: return dockState.isLyricsShaded
+        case .mediaLibrary: return dockState.isMediaLibraryShaded
         }
     }
 
@@ -554,6 +931,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         guard resizingKind == kind else { return }
         if let win = windows[kind] {
             savedFrames[kind] = win.frame
+            if kind == .mediaLibrary {
+                persistMLLayout(from: win)
+            }
         }
         resizingKind = nil
     }
@@ -646,6 +1026,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         win.isOpaque = true
         win.backgroundColor = NSColor(red: 0.14, green: 0.15, blue: 0.21, alpha: 1.0)
         win.hasShadow = true
+        win.level = dockState.isAlwaysOnTop ? .floating : .normal
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.onPerformClose = { [weak self] in
@@ -664,6 +1045,8 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
             rootView = AnyView(WinampCoverModuleView(store: store, dock: self, dockState: dockState))
         case .lyrics:
             rootView = AnyView(WinampLyricsModuleView(store: store, dock: self, dockState: dockState))
+        case .mediaLibrary:
+            rootView = AnyView(WinampMediaLibraryView(store: store, dock: self, dockState: dockState))
         }
 
         let hosting = NSHostingController(rootView: rootView)
@@ -684,6 +1067,18 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateOcclusionState()
+    }
+
+    public func windowDidMiniaturize(_ notification: Notification) {
+        updateOcclusionState()
+    }
+
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        updateOcclusionState()
+    }
+
+    private func updateOcclusionState() {
         let anyVisible = windows.values.contains { $0.occlusionState.contains(.visible) && !$0.isMiniaturized }
         store.isWindowOccluded = !anyVisible
     }
@@ -693,7 +1088,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 // 2. Shared Authentic Winamp 2.x Classic Base-Skin Custom Controls
 // ============================================================================
 
-private struct WinampChassisFrame<Content: View>: View {
+struct WinampChassisFrame<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -739,12 +1134,18 @@ private struct WinampChassisFrame<Content: View>: View {
     }
 }
 
-private struct WinampInsetWell<Content: View>: View {
+struct WinampInsetWell<Content: View>: View {
+    let backgroundColor: Color
     @ViewBuilder let content: Content
+
+    init(backgroundColor: Color = .black, @ViewBuilder content: () -> Content) {
+        self.backgroundColor = backgroundColor
+        self.content = content()
+    }
 
     var body: some View {
         ZStack {
-            Color.black
+            backgroundColor
             content
         }
         .overlay(
@@ -771,7 +1172,7 @@ private struct WinampInsetWell<Content: View>: View {
 }
 
 /// Authentic grooved-gold Winamp 2.x titlebar with zero-jitter screen-space window dragging!
-private struct WinampScanlineTitleBar: View {
+struct WinampScanlineTitleBar: View {
     let title: String
     let isActive: Bool
     let isShaded: Bool
@@ -1024,8 +1425,8 @@ private struct WinampAnalyzerCanvas: View {
     }
 }
 
-/// Chunky 3D Beveled Winamp Keycap with Authentic Glowing Green LED Indicator Bar (`EQ`, `PL`, `ON`, `AUTO`, `SHUFFLE`, `REPEAT`).
-private struct WinampLEDKeycap: View {
+/// Chunky 3D Beveled Winamp Keycap with Authentic Glowing Green LED Indicator Bar (`EQ`, `PL`, `ON`, `AUTO`, `SHUFFLE`, `REPEAT`, `LOCAL`).
+struct WinampLEDKeycap: View {
     let title: String
     let isOn: Bool
     var width: CGFloat? = nil
@@ -1079,27 +1480,87 @@ private struct WinampLEDKeycap: View {
     }
 }
 
-/// Iconic Winamp Color-Shifting Horizontal Slider (Volume 0..1 or Balance -1..1).
-private struct WinampHorizontalHeatSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    var centeredBalance: Bool = false
+/// Sharp 0px 3D beveled metallic Winamp steel action key (with optional gold highlight state).
+struct WinampClassicActionKey: View {
+    let title: String
+    var isHighlighted: Bool = false
+    var isDisabled: Bool = false
+    var width: CGFloat? = nil
+    var height: CGFloat = 21
+    var horizontalPadding: CGFloat = 8
+    var fontSize: CGFloat = 8.5
+    var help: String? = nil
+    let action: () -> Void
 
     var body: some View {
-        let span = max(0.0001, range.upperBound - range.lowerBound)
-        let frac = max(0, min(1, (value - range.lowerBound) / span))
-        let heatNorm = centeredBalance ? abs(value) : frac
+        let btn = Button(action: action) {
+            Text(title)
+                .font(.system(size: fontSize, weight: .black, design: .monospaced))
+                .foregroundColor(isDisabled ? Color(hex: "#464C5C") : Color(hex: "#161922"))
+                .lineLimit(1)
+                .padding(.horizontal, width == nil ? horizontalPadding : 2)
+                .frame(width: width, height: height)
+                .background(
+                    LinearGradient(
+                        colors: isHighlighted
+                            ? [Winamp2Theme.titleGold, Color(hex: "#B59C5A")]
+                            : [Color(hex: "#D0D6E4"), Color(hex: "#8A92A8"), Color(hex: "#6F768B")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(
+                    GeometryReader { geo in
+                        let w = geo.size.width
+                        let h = geo.size.height
+                        Path { p in
+                            p.move(to: CGPoint(x: 0.5, y: h - 0.5))
+                            p.addLine(to: CGPoint(x: 0.5, y: 0.5))
+                            p.addLine(to: CGPoint(x: w - 0.5, y: 0.5))
+                        }
+                        .stroke(Color.white.opacity(isDisabled ? 0.35 : 0.78), lineWidth: 1)
+                        Path { p in
+                            p.move(to: CGPoint(x: w - 0.5, y: 0.5))
+                            p.addLine(to: CGPoint(x: w - 0.5, y: h - 0.5))
+                            p.addLine(to: CGPoint(x: 0.5, y: h - 0.5))
+                        }
+                        .stroke(Color.black.opacity(0.86), lineWidth: 1)
+                    }
+                    .allowsHitTesting(false)
+                )
+                .opacity(isDisabled ? 0.65 : 1.0)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
 
+        if let help {
+            btn.help(help)
+        } else {
+            btn
+        }
+    }
+}
+
+/// Shared 1998 Winamp green/yellow/orange/red recessed heat groove + 3D beveled metallic thumb visual.
+private struct WinampHeatSliderTrackVisual: View {
+    let fraction: Double
+    let heatNorm: Double
+    var dimmed: Bool = false
+    var isDragging: Bool = false
+    var thumbW: CGFloat = 15
+
+    var body: some View {
+        let clampedFrac = max(0, min(1, fraction))
         GeometryReader { geo in
             let w = geo.size.width
-            let thumbW: CGFloat = 15
             let usable = max(1, w - thumbW)
-            let thumbX = CGFloat(frac) * usable
+            let thumbX = CGFloat(clampedFrac) * usable
 
             ZStack(alignment: .leading) {
                 // Recessed groove filled with Winamp dynamic heat color
                 Rectangle()
-                    .fill(Winamp2Theme.heatColor(normalized: heatNorm).opacity(0.85))
+                    .fill(Winamp2Theme.heatColor(normalized: heatNorm, dimmed: dimmed).opacity(0.85))
                     .frame(height: 10)
                     .overlay(
                         LinearGradient(colors: [.black.opacity(0.42), .clear, .black.opacity(0.28)], startPoint: .top, endPoint: .bottom)
@@ -1110,7 +1571,9 @@ private struct WinampHorizontalHeatSlider: View {
                 Rectangle()
                     .fill(
                         LinearGradient(
-                            colors: [Color(hex: "#D5DBE8"), Color(hex: "#8E96AA")],
+                            colors: isDragging
+                                ? [Color(hex: "#E4E9F4"), Color(hex: "#9DA5BA")]
+                                : [Color(hex: "#D5DBE8"), Color(hex: "#8E96AA")],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -1126,6 +1589,63 @@ private struct WinampHorizontalHeatSlider: View {
                     .offset(x: thumbX)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+/// Iconic Winamp Color-Shifting Volume Heat Slider backed by `VolumeControlSlot`
+/// (1:1 CoreAudio parity via `DeckCommandBus`, scroll-wheel support, zero-deadzone drag & right-click mute).
+private struct WinampVolumeHeatSlider: View {
+    @ObservedObject var store: TapeAmpStore
+    private let thumbW: CGFloat = 15
+
+    var body: some View {
+        let bus = store.commandBus
+        VolumeControlSlot(
+            commandBus: bus,
+            inset: thumbW / 2,
+            enableScrollWheel: true
+        ) { state in
+            let frac = Double(state.volume)
+            WinampHeatSliderTrackVisual(
+                fraction: frac,
+                heatNorm: frac,
+                dimmed: state.isMuted,
+                isDragging: state.isDragging,
+                thumbW: thumbW
+            )
+        }
+        .frame(height: 16)
+        .contextMenu {
+            Button(bus.isMuted ? "取消静音" : "静音") {
+                bus.toggleMute()
+            }
+        }
+    }
+}
+
+/// Iconic Winamp Color-Shifting Horizontal Slider (Balance -1..1 with center snap & double-click reset).
+private struct WinampHorizontalHeatSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var centeredBalance: Bool = false
+
+    private let thumbW: CGFloat = 15
+
+    var body: some View {
+        let span = max(0.0001, range.upperBound - range.lowerBound)
+        let frac = max(0, min(1, (value - range.lowerBound) / span))
+        let heatNorm = centeredBalance ? abs(value) : frac
+
+        GeometryReader { geo in
+            let w = geo.size.width
+            let usable = max(1, w - thumbW)
+
+            WinampHeatSliderTrackVisual(
+                fraction: frac,
+                heatNorm: heatNorm,
+                thumbW: thumbW
+            )
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -1140,68 +1660,68 @@ private struct WinampHorizontalHeatSlider: View {
 }
 
 /// Iconic Winamp Full-Width Recessed Position/Seek Bar with Amber Metallic Thumb.
+/// Backed by `ProgressControlSlot` for isolated clock observation, drag-debounce, and zero-deadzone seek via `DeckCommandBus`.
 private struct WinampPositionSeekBar: View {
-    @ObservedObject var clock: PlaybackClockStore
-    let onSeek: (Double) -> Void
+    let clock: PlaybackClockStore
+    let store: TapeAmpStore
+
+    private let thumbW: CGFloat = 42
 
     var body: some View {
-        let frac = clock.duration > 0 ? max(0, min(1, clock.currentTime / clock.duration)) : 0
+        ProgressControlSlot(
+            clock: clock,
+            commandBus: store.commandBus,
+            inset: thumbW / 2,
+            toolTip: "拖拽调整播放进度"
+        ) { state in
+            GeometryReader { geo in
+                let w = geo.size.width
+                let usable = max(1, w - thumbW)
+                let thumbX = CGFloat(state.progress) * usable
 
-        GeometryReader { geo in
-            let w = geo.size.width
-            let thumbW: CGFloat = 42
-            let usable = max(1, w - thumbW)
-            let thumbX = CGFloat(frac) * usable
-
-            ZStack(alignment: .leading) {
-                WinampInsetWell {
-                    LinearGradient(colors: [Color(hex: "#181C28"), Color(hex: "#0D1018")], startPoint: .top, endPoint: .bottom)
-                }
-                .frame(height: 12)
-
-                // Classic Winamp amber/tan metallic beveled position slider thumb
-                Rectangle()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(hex: "#E6D298"), Color(hex: "#B59C5A"), Color(hex: "#7A6738")],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .frame(width: thumbW, height: 14)
-                    .overlay(
-                        HStack(spacing: 3) {
-                            ForEach(0..<3, id: \.self) { _ in
-                                Rectangle().fill(Color.black.opacity(0.45)).frame(width: 1, height: 7)
-                            }
-                        }
-                    )
-                    .overlay(
-                        GeometryReader { g in
-                            Path { p in
-                                p.move(to: CGPoint(x: 0.5, y: g.size.height - 0.5))
-                                p.addLine(to: CGPoint(x: 0.5, y: 0.5))
-                                p.addLine(to: CGPoint(x: g.size.width - 0.5, y: 0.5))
-                            }.stroke(Color.white.opacity(0.68), lineWidth: 1)
-                            Path { p in
-                                p.move(to: CGPoint(x: g.size.width - 0.5, y: 0.5))
-                                p.addLine(to: CGPoint(x: g.size.width - 0.5, y: g.size.height - 0.5))
-                                p.addLine(to: CGPoint(x: 0.5, y: g.size.height - 0.5))
-                            }.stroke(Color.black.opacity(0.85), lineWidth: 1)
-                        }
-                    )
-                    .offset(x: thumbX)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        guard clock.duration > 0 else { return }
-                        let r = max(0, min(1, (val.location.x - thumbW / 2) / usable))
-                        onSeek(Double(r) * clock.duration)
+                ZStack(alignment: .leading) {
+                    WinampInsetWell {
+                        LinearGradient(colors: [Color(hex: "#181C28"), Color(hex: "#0D1018")], startPoint: .top, endPoint: .bottom)
                     }
-            )
+                    .frame(height: 12)
+
+                    // Classic Winamp amber/tan metallic beveled position slider thumb
+                    Rectangle()
+                        .fill(
+                            LinearGradient(
+                                colors: state.isDragging
+                                    ? [Color(hex: "#F4E1AA"), Color(hex: "#C9AF6A"), Color(hex: "#8A7541")]
+                                    : [Color(hex: "#E6D298"), Color(hex: "#B59C5A"), Color(hex: "#7A6738")],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: thumbW, height: 14)
+                        .overlay(
+                            HStack(spacing: 3) {
+                                ForEach(0..<3, id: \.self) { _ in
+                                    Rectangle().fill(Color.black.opacity(0.45)).frame(width: 1, height: 7)
+                                }
+                            }
+                        )
+                        .overlay(
+                            GeometryReader { g in
+                                Path { p in
+                                    p.move(to: CGPoint(x: 0.5, y: g.size.height - 0.5))
+                                    p.addLine(to: CGPoint(x: 0.5, y: 0.5))
+                                    p.addLine(to: CGPoint(x: g.size.width - 0.5, y: 0.5))
+                                }.stroke(Color.white.opacity(0.68), lineWidth: 1)
+                                Path { p in
+                                    p.move(to: CGPoint(x: g.size.width - 0.5, y: 0.5))
+                                    p.addLine(to: CGPoint(x: g.size.width - 0.5, y: g.size.height - 0.5))
+                                    p.addLine(to: CGPoint(x: 0.5, y: g.size.height - 0.5))
+                                }.stroke(Color.black.opacity(0.85), lineWidth: 1)
+                            }
+                        )
+                        .offset(x: thumbX)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(height: 16)
     }
@@ -1417,7 +1937,6 @@ public struct WinampMainModuleView: View {
     unowned let dock: WinampDesktopDockController
 
     @State private var isOscilloscope: Bool = false
-    @State private var balanceValue: Double = 0.0
 
     public init(store: TapeAmpStore, dock: WinampDesktopDockController, dockState: WinampDockState) {
         self.store = store
@@ -1451,7 +1970,7 @@ public struct WinampMainModuleView: View {
                         onDragEnded: { dock.endDrag(kind: .main) },
                         onLightningTap: { dockState.showSkinPopover.toggle() },
                         onMinimize: { dock.minimizeCluster() },
-                        onToggleShade: { dock.toggleShade(for: .main) },
+                        onToggleShade: { handleMainShadeToggle() },
                         onClose: { dock.closeModule(.main) }
                     )
                     .popover(isPresented: $dockState.showSkinPopover, arrowEdge: .bottom) {
@@ -1466,18 +1985,105 @@ public struct WinampMainModuleView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contextMenu {
+            winampMainContextMenu
+        }
         .onChange(of: store.activeSkin) { _, newSkin in
             if newSkin != .winampClassic {
                 dockState.showSkinPopover = false
             }
         }
-        .sheet(isPresented: $store.showSkinCenterSheet) {
-            SkinCenterSheet(store: store)
+        .onChange(of: store.showSkinPopover) { _, show in
+            if show {
+                dockState.showSkinPopover = true
+                store.showSkinPopover = false
+            }
+        }
+        .modifier(TapeAmpGlobalModalsModifier(store: store))
+    }
+
+    private func toggleWinampMediaLibrary() {
+        if store.onToggleLibraryWindow != nil {
+            store.commandBus.toggleLibrary()
+        } else {
+            dock.toggleMediaLibrary()
+        }
+    }
+
+    private func handleMainShadeToggle() {
+        if store.commandBus.isMiniPlayerVisible {
+            if store.onToggleMiniPlayer != nil {
+                store.commandBus.toggleMiniPlayer()
+            } else {
+                dock.toggleShadeMiniMode()
+            }
+        } else {
+            dock.toggleShade(for: .main)
+        }
+    }
+
+    private func toggleWinampMiniMode() {
+        if store.onToggleMiniPlayer != nil {
+            store.commandBus.toggleMiniPlayer()
+        } else {
+            dock.toggleShadeMiniMode()
+        }
+    }
+
+    @ViewBuilder
+    private var winampMainContextMenu: some View {
+        let bus = store.commandBus
+        Button(dockState.isMediaLibraryVisible || bus.isLibraryVisible ? "隐藏媒体库 ML (⌘L)" : "打开媒体库 ML (⌘L)") {
+            toggleWinampMediaLibrary()
+        }
+        Button(bus.isMiniPlayerVisible ? "还原完整六模块 (⌘⇧M)" : "迷你 WindowShade 模式 (⌘⇧M)") {
+            toggleWinampMiniMode()
+        }
+        Button(dockState.isAlwaysOnTop ? "取消窗口置顶" : "窗口置顶") {
+            dock.toggleAlwaysOnTop()
+        }
+        Divider()
+        Button("切换皮肤外观 (⌘⇧T)") {
+            dockState.showSkinPopover.toggle()
+        }
+        Button("均衡器与音效设置 (⌘,)") {
+            bus.openEQ()
+        }
+        Button(bus.showDesktopLyrics ? "关闭桌面悬浮歌词" : "开启桌面悬浮歌词") {
+            bus.toggleDesktopLyrics()
+        }
+        Divider()
+        Button(bus.isPlaying ? "暂停" : "播放") {
+            bus.playPause()
+        }
+        Button("上一曲") {
+            bus.previousTrack()
+        }
+        Button("下一曲") {
+            bus.nextTrack()
+        }
+        Button(bus.isMuted ? "取消静音" : "静音") {
+            bus.toggleMute()
+        }
+        Button(bus.isCurrentTrackFavorite ? "取消红心收藏" : "红心收藏") {
+            bus.toggleFavorite()
+        }
+        .disabled(bus.currentTrack == nil)
+        Button("循环模式：\(bus.repeatMode.rawValue)") {
+            bus.cycleRepeatMode()
+        }
+        Button(bus.isShuffled ? "关闭随机播放" : "开启随机播放") {
+            bus.toggleShuffle()
+        }
+        Divider()
+        Button("关闭至后台播放") {
+            dock.closeModule(.main)
         }
     }
 
     private var mainWindowShadeBar: some View {
-        HStack(spacing: 6) {
+        let bus = store.commandBus
+        return HStack(spacing: 4) {
             Button(action: { dockState.showSkinPopover.toggle() }) {
                 Image(systemName: "bolt.fill")
                     .font(.system(size: 8.5, weight: .black))
@@ -1493,30 +2099,67 @@ public struct WinampMainModuleView: View {
 
             WinampInsetWell {
                 WinampSevenSegmentClock(seconds: clock.currentTime, compact: true)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 3)
             }
-            .frame(width: 50, height: 18)
+            .frame(width: 46, height: 18)
 
-            HStack(spacing: 2) {
-                WinampBevelTransportButton(symbol: "backward.end.fill", width: 20, height: 17, iconSize: 8, help: "上一曲") { store.playPreviousTrack() }
-                WinampBevelTransportButton(symbol: "play.fill", width: 20, height: 17, iconSize: 8, help: "播放") { if store.playbackState != .playing { store.togglePlayPause() } }
-                WinampBevelTransportButton(symbol: "pause.fill", width: 20, height: 17, iconSize: 8, help: "暂停") { if store.playbackState == .playing { store.togglePlayPause() } }
-                WinampBevelTransportButton(symbol: "stop.fill", width: 20, height: 17, iconSize: 8, help: "停止") { store.audioEngine.stop() }
-                WinampBevelTransportButton(symbol: "forward.end.fill", width: 20, height: 17, iconSize: 8, help: "下一曲") { store.playNextTrack() }
+            HStack(spacing: 1.5) {
+                WinampBevelTransportButton(symbol: "backward.end.fill", width: 18, height: 17, iconSize: 7.5, help: "上一曲") { bus.previousTrack() }
+                WinampBevelTransportButton(symbol: "play.fill", width: 18, height: 17, iconSize: 7.5, help: "播放") { if !bus.isPlaying { bus.playPause() } }
+                WinampBevelTransportButton(symbol: "pause.fill", width: 18, height: 17, iconSize: 7.5, help: "暂停") { if bus.isPlaying { bus.playPause() } }
+                WinampBevelTransportButton(symbol: "stop.fill", width: 18, height: 17, iconSize: 7.5, help: "停止") { store.audioEngine.stop() }
+                WinampBevelTransportButton(symbol: "forward.end.fill", width: 18, height: 17, iconSize: 7.5, help: "下一曲") { bus.nextTrack() }
             }
 
             WinampInsetWell {
-                Text(store.currentTrack.map { "\($0.artist) - \($0.title)" } ?? "TAPEAMP WINAMP")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                Text(bus.currentTrack.map { "\($0.artist) - \($0.title)" } ?? "TAPEAMP WINAMP")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(Winamp2Theme.lcdGreen)
                     .lineLimit(1)
-                    .padding(.horizontal, 5)
+                    .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(height: 18)
 
+            // Shade Heart + [词] + [ML] micro buttons
+            Button(action: { bus.toggleFavorite() }) {
+                let fav = bus.isCurrentTrackFavorite
+                Image(systemName: fav ? "heart.fill" : "heart")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(fav ? Color(hex: "#FF3B5C") : Color(hex: "#1B1E2B"))
+                    .frame(width: 15, height: 15)
+                    .background(LinearGradient(colors: [Color(hex: "#CED4E2"), Color(hex: "#828A9E")], startPoint: .top, endPoint: .bottom))
+                    .overlay(Rectangle().stroke(Color.black.opacity(0.75), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .disabled(bus.currentTrack == nil)
+            .help("红心收藏")
+
+            Button(action: { bus.toggleDesktopLyrics() }) {
+                Text("词")
+                    .font(.system(size: 8.5, weight: .black))
+                    .foregroundColor(bus.showDesktopLyrics ? Winamp2Theme.ledBright : Color(hex: "#1B1E2B"))
+                    .frame(width: 16, height: 15)
+                    .background(bus.showDesktopLyrics ? Color(hex: "#14261D") : Color(hex: "#B5BCCB"))
+                    .overlay(Rectangle().stroke(Color.black.opacity(0.8), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("开关桌面悬浮歌词 [词]")
+
+            let mlActive = dockState.isMediaLibraryVisible || bus.isLibraryVisible
+            Button(action: { toggleWinampMediaLibrary() }) {
+                Text("ML")
+                    .font(.system(size: 7.5, weight: .black, design: .monospaced))
+                    .foregroundColor(mlActive ? Winamp2Theme.ledBright : Color(hex: "#1B1E2B"))
+                    .frame(width: 21, height: 15)
+                    .background(mlActive ? Color(hex: "#14261D") : Color(hex: "#B5BCCB"))
+                    .overlay(Rectangle().stroke(Color.black.opacity(0.8), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("打开 / 隐藏 Winamp 媒体库 (⌘L)")
+
             HStack(spacing: 2) {
-                Button(action: { dock.toggleShade(for: .main) }) {
+                Button(action: { handleMainShadeToggle() }) {
                     Image(systemName: "square.split.1x2")
                         .font(.system(size: 7.5, weight: .black))
                         .foregroundColor(Color(hex: "#1B1E2B"))
@@ -1525,7 +2168,7 @@ public struct WinampMainModuleView: View {
                         .overlay(Rectangle().stroke(Color.black.opacity(0.75), lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
-                .help("展开主窗口")
+                .help(bus.isMiniPlayerVisible ? "还原完整六模块 (⌘⇧M)" : "展开主窗口")
 
                 Button(action: { dock.closeModule(.main) }) {
                     Image(systemName: "xmark")
@@ -1539,7 +2182,7 @@ public struct WinampMainModuleView: View {
                 .help("关闭至后台播放")
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 5)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .gesture(
@@ -1550,25 +2193,38 @@ public struct WinampMainModuleView: View {
                 }
                 .onEnded { _ in dock.endDrag(kind: .main) }
         )
-        .onTapGesture(count: 2) { dock.toggleShade(for: .main) }
+        .onTapGesture(count: 2) { handleMainShadeToggle() }
     }
 
     private var mainBodyContent: some View {
-        VStack(spacing: 6) {
+        let bus = store.commandBus
+        return VStack(spacing: 6) {
             // Top Section: Left LCD (O-A-I-D-V + 7-seg Clock + Spectrum) & Right Info + Vol/Bal/EQ/PL
             HStack(spacing: 8) {
                 // Left LCD Well (148 × 72)
                 WinampInsetWell {
                     HStack(spacing: 5) {
-                        // Authentic O A I D V Clutterbar
-                        VStack(spacing: 2) {
-                            ForEach(["O", "A", "I", "D", "V"], id: \.self) { ch in
-                                Text(ch)
-                                    .font(.system(size: 7, weight: .black, design: .monospaced))
-                                    .foregroundColor(ch == "D" ? Winamp2Theme.titleGold : Color(hex: "#58627A"))
+                        // Active Classic O-A-I-D-V Clutterbar Micro-Buttons
+                        VStack(spacing: 1) {
+                            clutterButton("O", active: bus.isEQEnabled, help: "O · 打开均衡器、声道平衡与 DAC 设置 (⌘,)") {
+                                bus.openEQ()
+                            }
+                            clutterButton("A", active: dockState.isAlwaysOnTop, help: "A · 切换 Winamp 窗口置顶") {
+                                dock.toggleAlwaysOnTop()
+                            }
+                            clutterButton("I", active: false, help: "I · 查看/编辑当前歌曲标签与在线刮削") {
+                                if let cur = bus.currentTrack {
+                                    store.openBatchTagStudio(for: [cur])
+                                }
+                            }
+                            clutterButton("D", active: bus.showDesktopLyrics, help: "D · 开关桌面悬浮歌词 [词]") {
+                                bus.toggleDesktopLyrics()
+                            }
+                            clutterButton("V", active: dockState.isMediaLibraryVisible || bus.isLibraryVisible, help: "V · 打开 / 隐藏 Winamp 媒体库 (⌘L)") {
+                                toggleWinampMediaLibrary()
                             }
                         }
-                        .padding(.leading, 4)
+                        .padding(.leading, 3)
 
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(spacing: 6) {
@@ -1607,71 +2263,88 @@ public struct WinampMainModuleView: View {
                     }
                     .frame(height: 20)
 
-                    // kbps · kHz · MONO / STEREO row
-                    HStack(spacing: 5) {
-                        lcdMiniReadout(kbpsText, width: 36)
-                        Text("kbps").font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
-                        lcdMiniReadout(khzText, width: 26)
-                        Text("kHz").font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
+                    // kbps · kHz · STEREO · Heart micro-button row
+                    HStack(spacing: 4) {
+                        lcdMiniReadout(kbpsText, width: 34)
+                        Text("kbps").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
+                        lcdMiniReadout(khzText, width: 24)
+                        Text("kHz").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(Color(hex: "#B5C0D8"))
                         Spacer(minLength: 2)
-                        Text("MONO")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .foregroundColor(Color(hex: "#254430"))
                         Text("STEREO")
                             .font(.system(size: 8, weight: .black, design: .monospaced))
                             .foregroundColor(Winamp2Theme.lcdGreen)
+                        Button(action: { bus.toggleFavorite() }) {
+                            let isFav = bus.isCurrentTrackFavorite
+                            Image(systemName: isFav ? "heart.fill" : "heart")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(isFav ? Color(hex: "#FF3B5C") : Color(hex: "#181C26"))
+                                .frame(width: 17, height: 15)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .overlay(Rectangle().stroke(Color.black.opacity(0.82), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(bus.currentTrack == nil)
+                        .help(bus.isCurrentTrackFavorite ? "取消红心收藏" : "红心收藏当前歌曲")
                     }
                     .frame(height: 17)
 
-                    // Volume Heat Slider + Balance Slider + [EQ] & [PL] LED Keycaps
-                    HStack(spacing: 6) {
-                        WinampHorizontalHeatSlider(
-                            value: Binding(
-                                get: { Double(store.volume) },
-                                set: { store.setVolume(Float($0)) }
-                            ),
-                            range: 0...1
-                        )
-                        .frame(width: 98)
-                        .help("系统音量 \(Int((store.volume * 100).rounded()))%")
+                    // Volume Heat Slider (`VolumeControlSlot`) + Real Bidirectional Balance Slider + [EQ] [PL] [ML] LED Keycaps
+                    HStack(spacing: 4) {
+                        WinampVolumeHeatSlider(store: store)
+                            .frame(width: 72)
 
                         WinampHorizontalHeatSlider(
-                            value: $balanceValue,
+                            value: Binding(
+                                get: { Double(store.channelBalance) },
+                                set: { raw in
+                                    let snapped = abs(raw) < 0.04 ? 0.0 : raw
+                                    store.setChannelBalance(Float(snapped))
+                                }
+                            ),
                             range: -1...1,
                             centeredBalance: true
                         )
-                        .frame(width: 48)
-                        .onTapGesture(count: 2) { balanceValue = 0 }
-                        .help("声道平衡（双击归中）")
+                        .frame(width: 44)
+                        .onTapGesture(count: 2) { store.setChannelBalance(0.0) }
+                        .help(winampBalanceTooltip)
 
-                        Spacer(minLength: 2)
+                        Spacer(minLength: 1)
 
-                        WinampLEDKeycap(title: "EQ", isOn: dockState.isEQVisible, width: 34, height: 18) {
+                        WinampLEDKeycap(title: "EQ", isOn: dockState.isEQVisible, width: 32, height: 18) {
                             dock.toggleModule(.equalizer)
                         }
                         .help("显示 / 隐藏均衡器窗口")
 
-                        WinampLEDKeycap(title: "PL", isOn: dockState.isPlaylistVisible, width: 34, height: 18) {
+                        WinampLEDKeycap(title: "PL", isOn: dockState.isPlaylistVisible, width: 32, height: 18) {
                             dock.toggleModule(.playlist)
                         }
                         .help("显示 / 隐藏播放列表窗口")
+
+                        WinampLEDKeycap(title: "ML", isOn: dockState.isMediaLibraryVisible || bus.isLibraryVisible, width: 32, height: 18) {
+                            toggleWinampMediaLibrary()
+                        }
+                        .help("打开 / 隐藏 Winamp 媒体库 (⌘L)")
                     }
                 }
             }
 
-            // Full-Width Amber Position Seek Bar
-            WinampPositionSeekBar(clock: clock) { target in
-                store.seek(to: target)
-            }
+            // Full-Width Amber Position Seek Bar (`ProgressControlSlot`)
+            WinampPositionSeekBar(clock: clock, store: store)
 
             // Bottom Row: Classic 5 Transport Keys + Eject + Shuffle/Repeat + [ART] [LRC] + Skin Switcher
             HStack(spacing: 3) {
                 HStack(spacing: 2) {
-                    WinampBevelTransportButton(symbol: "backward.end.fill", width: 27, height: 22, iconSize: 10, help: "上一曲") { store.playPreviousTrack() }
-                    WinampBevelTransportButton(symbol: "play.fill", width: 27, height: 22, iconSize: 10, help: "播放") { if store.playbackState != .playing { store.togglePlayPause() } }
-                    WinampBevelTransportButton(symbol: "pause.fill", width: 27, height: 22, iconSize: 10, help: "暂停") { if store.playbackState == .playing { store.togglePlayPause() } }
+                    WinampBevelTransportButton(symbol: "backward.end.fill", width: 27, height: 22, iconSize: 10, help: "上一曲") { bus.previousTrack() }
+                    WinampBevelTransportButton(symbol: "play.fill", width: 27, height: 22, iconSize: 10, help: "播放") { if !bus.isPlaying { bus.playPause() } }
+                    WinampBevelTransportButton(symbol: "pause.fill", width: 27, height: 22, iconSize: 10, help: "暂停") { if bus.isPlaying { bus.playPause() } }
                     WinampBevelTransportButton(symbol: "stop.fill", width: 27, height: 22, iconSize: 10, help: "停止") { store.audioEngine.stop() }
-                    WinampBevelTransportButton(symbol: "forward.end.fill", width: 27, height: 22, iconSize: 10, help: "下一曲") { store.playNextTrack() }
+                    WinampBevelTransportButton(symbol: "forward.end.fill", width: 27, height: 22, iconSize: 10, help: "下一曲") { bus.nextTrack() }
                 }
 
                 WinampBevelTransportButton(symbol: "eject.fill", width: 24, height: 22, iconSize: 9, help: "导入本地音乐文件夹") {
@@ -1681,19 +2354,20 @@ public struct WinampMainModuleView: View {
 
                 Spacer(minLength: 2)
 
-                WinampLEDKeycap(title: "SHUF", isOn: store.isShuffled, width: 46, height: 20) {
-                    store.isShuffled.toggle()
+                WinampLEDKeycap(title: "SHUF", isOn: bus.isShuffled, width: 46, height: 20) {
+                    bus.toggleShuffle()
                 }
                 .help("随机播放")
 
-                WinampLEDKeycap(title: "REP", isOn: store.repeatMode != .off, width: 42, height: 20) {
-                    switch store.repeatMode {
-                    case .off: store.repeatMode = .all
-                    case .all: store.repeatMode = .one
-                    case .one: store.repeatMode = .off
-                    }
+                WinampLEDKeycap(
+                    title: bus.repeatMode == .one ? "REP1" : "REP",
+                    isOn: bus.repeatMode != .off,
+                    width: 44,
+                    height: 20
+                ) {
+                    bus.cycleRepeatMode()
                 }
-                .help("循环模式")
+                .help("循环模式：\(bus.repeatMode.rawValue)")
 
                 WinampLEDKeycap(title: "ART", isOn: dockState.isCoverVisible, width: 39, height: 20) {
                     dock.toggleModule(.cover)
@@ -1735,6 +2409,26 @@ public struct WinampMainModuleView: View {
                 .font(.system(size: 8.5))
                 .foregroundColor(Color(hex: "#EF4444"))
         }
+    }
+
+    private func clutterButton(_ letter: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(letter)
+                .font(.system(size: 7.2, weight: .black, design: .monospaced))
+                .foregroundColor(active ? Winamp2Theme.titleGold : Color(hex: "#67728C"))
+                .frame(width: 11, height: 11)
+                .background(active ? Winamp2Theme.titleGold.opacity(0.14) : Color.clear)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private var winampBalanceTooltip: String {
+        let b = store.channelBalance
+        if abs(b) < 0.01 { return "声道平衡：居中（Bit-Perfect 直出，双击归中）" }
+        let pct = Int((abs(b) * 100).rounded())
+        return b < 0 ? "声道平衡：偏左 \(pct)%（双击归中恢复直出）" : "声道平衡：偏右 \(pct)%（双击归中恢复直出）"
     }
 
     private func lcdMiniReadout(_ text: String, width: CGFloat) -> some View {
@@ -1804,10 +2498,10 @@ public struct WinampEqualizerModuleView: View {
                     VStack(spacing: 8) {
                         // Top Control Strip: [ON] [AUTO] + Black-Glass Spline Graph + [PRESETS]
                         HStack(spacing: 6) {
-                            WinampLEDKeycap(title: "ON", isOn: store.isEQEnabled, width: 42, height: 22) {
-                                store.setEQEnabled(!store.isEQEnabled)
+                            WinampLEDKeycap(title: "ON", isOn: store.isStyleEQEnabled, width: 42, height: 22) {
+                                store.setEQEnabled(!store.isStyleEQEnabled)
                             }
-                            .help("开关均衡器")
+                            .help("开关 10 段均衡器")
 
                             WinampLEDKeycap(title: "AUTO", isOn: dockState.autoEQHeadroom, width: 52, height: 22) {
                                 dockState.autoEQHeadroom.toggle()
@@ -1822,18 +2516,34 @@ public struct WinampEqualizerModuleView: View {
                             .frame(height: 28)
 
                             Menu {
-                                ForEach(PEQPreset.builtInPresets) { p in
-                                    Button {
-                                        store.selectEQPreset(p)
-                                    } label: {
-                                        if store.isEQEnabled && store.matchedEQPreset?.id == p.id {
-                                            Label(p.name, systemImage: "checkmark")
-                                        } else {
-                                            Text(p.name)
+                                ForEach([PEQPresetCategory.reference, .genre, .tuning], id: \.self) { cat in
+                                    Menu(cat.rawValue) {
+                                        ForEach(PEQPreset.builtInPresets(in: cat)) { p in
+                                            Button {
+                                                store.selectEQPreset(p)
+                                            } label: {
+                                                if store.isStyleEQEnabled && store.matchedEQPreset?.id == p.id {
+                                                    Label(p.name, systemImage: "checkmark")
+                                                } else {
+                                                    Text(p.name)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !store.eqRepository.customPresets.isEmpty {
+                                    Menu("我的预设") {
+                                        ForEach(store.eqRepository.customPresets) { p in
+                                            Button(p.name) {
+                                                store.selectEQPreset(p)
+                                            }
                                         }
                                     }
                                 }
                                 Divider()
+                                Button("耳机适配与高级均衡…") {
+                                    store.commandBus.openEQ()
+                                }
                                 Button("重置平直 (0 dB)") {
                                     store.resetEQToFlat()
                                 }
@@ -1885,15 +2595,16 @@ public struct WinampEqualizerModuleView: View {
                             .frame(width: 34, height: 84)
                             .padding(.horizontal, 2)
 
-                            // 10 Authentic Winamp Vertical Band Sliders
+                            // 10 Authentic Winamp Vertical Band Sliders (safely capped to 10 bands)
                             HStack(spacing: 4) {
-                                ForEach(store.dspConfig.peqPreset.bands.indices, id: \.self) { idx in
+                                let sliderCount = min(10, store.dspConfig.peqPreset.bands.count)
+                                ForEach(0..<sliderCount, id: \.self) { idx in
                                     let band = store.dspConfig.peqPreset.bands[idx]
                                     let freqLabel = band.frequency >= 1000 ? "\(Int(band.frequency / 1000))K" : "\(Int(band.frequency))"
                                     WinampVerticalEQSlider(
                                         gainDB: band.gainDB,
                                         label: freqLabel,
-                                        isEQEnabled: store.isEQEnabled,
+                                        isEQEnabled: store.isStyleEQEnabled,
                                         onChange: { newGain in
                                             store.updateEQBandGain(index: idx, gainDB: newGain, autoPreamp: dockState.autoEQHeadroom)
                                         },
@@ -1926,14 +2637,14 @@ public struct WinampEqualizerModuleView: View {
                 .font(.system(size: 9, weight: .black, design: .monospaced))
                 .foregroundColor(Winamp2Theme.titleGold)
 
-            WinampLEDKeycap(title: "ON", isOn: store.isEQEnabled, width: 38, height: 17) {
-                store.setEQEnabled(!store.isEQEnabled)
+            WinampLEDKeycap(title: "ON", isOn: store.commandBus.isEQEnabled, width: 38, height: 17) {
+                store.setEQEnabled(!store.commandBus.isEQEnabled)
             }
 
             WinampInsetWell {
-                Text(store.isEQEnabled ? store.activeEQShortLabel : "BYPASS")
+                Text(store.commandBus.isEQEnabled ? store.activeEQShortLabel : "BYPASS")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundColor(store.isEQEnabled ? Winamp2Theme.lcdGreen : Color(hex: "#6B7280"))
+                    .foregroundColor(store.commandBus.isEQEnabled ? Winamp2Theme.lcdGreen : Color(hex: "#6B7280"))
                     .padding(.horizontal, 6)
             }
             .frame(height: 17)
@@ -1994,7 +2705,7 @@ public struct WinampPlaylistModuleView: View {
         case customPlaylist(String, String)
     }
 
-    @State private var sourceMode: PlaylistSourceMode = .allLibrary
+    @State private var sourceMode: PlaylistSourceMode = .currentQueue
     @State private var loadedCustomTracks: [TrackRecord] = []
     @State private var searchQuery: String = ""
     @State private var selectedRowID: String?
@@ -2012,7 +2723,8 @@ public struct WinampPlaylistModuleView: View {
     private var baseTracks: [TrackRecord] {
         switch sourceMode {
         case .currentQueue:
-            return store.playQueue.isEmpty ? store.allFilteredTracks : store.playQueue
+            // Strict isolation: PL queue shows ONLY the active playQueue — opening/filtering/closing ML never mutates it!
+            return store.playQueue
         case .allLibrary:
             return store.allFilteredTracks.isEmpty ? store.tracks : store.allFilteredTracks
         case .favorites:
@@ -2072,10 +2784,10 @@ public struct WinampPlaylistModuleView: View {
                             .onSubmit {
                                 let list = visibleTracks
                                 if let sel = selectedRowID, let hit = list.first(where: { $0.id == sel }) {
-                                    store.playTrack(hit, inQueue: list)
+                                    store.commandBus.playTrack(hit, inQueue: list)
                                 } else if let first = list.first {
                                     selectedRowID = first.id
-                                    store.playTrack(first, inQueue: list)
+                                    store.commandBus.playTrack(first, inQueue: list)
                                 }
                             }
                             .onExitCommand {
@@ -2122,10 +2834,17 @@ public struct WinampPlaylistModuleView: View {
                     WinampInsetWell {
                         let list = visibleTracks
                         if list.isEmpty {
-                            Text("NO TRACKS")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.5))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            VStack(spacing: 6) {
+                                Text(sourceMode == .currentQueue && searchQuery.isEmpty ? "PLAYLIST EMPTY" : "NO TRACKS")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.62))
+                                if sourceMode == .currentQueue && searchQuery.isEmpty {
+                                    Text("在 [ML] 媒体库双击播放或点击 ENQUEUE 添加")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.titleGold.opacity(0.6))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             ScrollView {
                                 LazyVStack(spacing: 0) {
@@ -2157,7 +2876,7 @@ public struct WinampPlaylistModuleView: View {
                                             if isDouble {
                                                 lastClickTrackID = nil
                                                 lastClickTime = 0
-                                                store.playTrack(t, inQueue: list)
+                                                store.commandBus.playTrack(t, inQueue: list)
                                             } else {
                                                 lastClickTrackID = t.id
                                                 lastClickTime = now
@@ -2166,10 +2885,17 @@ public struct WinampPlaylistModuleView: View {
                                         .contextMenu {
                                             Button("立即播放") {
                                                 selectedRowID = t.id
-                                                store.playTrack(t, inQueue: list)
+                                                store.commandBus.playTrack(t, inQueue: list)
                                             }
                                             Button(t.isFavorite ? "取消红心收藏" : "红心收藏") {
-                                                store.toggleFavorite(for: t)
+                                                store.commandBus.toggleFavorite(for: t)
+                                            }
+                                            Divider()
+                                            Button("加入歌单...") {
+                                                store.addToPlaylistTrackIDs = [t.id]
+                                            }
+                                            Button("批量标签与刮削...") {
+                                                store.openBatchTagStudio(for: [t])
                                             }
                                             if t.originType == .local {
                                                 Divider()
@@ -2197,9 +2923,19 @@ public struct WinampPlaylistModuleView: View {
                                 isSearchFocused = true
                             }
                             Menu {
-                                Button("全部歌曲 (\(store.allFilteredTracks.count))") { sourceMode = .allLibrary }
                                 Button("当前队列 (\(store.playQueue.count))") { sourceMode = .currentQueue }
-                                Button("红心收藏") { sourceMode = .favorites }
+                                Button("全部歌曲 (\(store.stats.totalTracks))") {
+                                    if store.allFilteredTracks.isEmpty && store.stats.totalTracks > 0 {
+                                        store.prepareLibraryWindowForDisplay()
+                                    }
+                                    sourceMode = .allLibrary
+                                }
+                                Button("红心收藏 (\(store.stats.favoriteTracks))") {
+                                    if store.allFilteredTracks.isEmpty && store.stats.totalTracks > 0 {
+                                        store.prepareLibraryWindowForDisplay()
+                                    }
+                                    sourceMode = .favorites
+                                }
                                 Button("历史播放 (\(store.playHistory.count))") { sourceMode = .playHistory }
                                 if !store.playlists.isEmpty {
                                     Divider()
@@ -2352,7 +3088,7 @@ private struct WinampPlaylistTimeLCD: View {
     }
 }
 
-private extension WinampDesktopDockController {
+extension WinampDesktopDockController {
     func beginDragIfNeeded(kind: WinampModuleKind) {
         if draggingKind != kind {
             beginDrag(kind: kind)
@@ -2360,7 +3096,7 @@ private extension WinampDesktopDockController {
     }
 }
 
-private struct WinampCornerResizeGrip: View {
+struct WinampCornerResizeGrip: View {
     @Binding var isResizing: Bool
     let onBegin: () -> Void
     let onUpdate: () -> Void
@@ -2482,17 +3218,18 @@ public struct WinampCoverModuleView: View {
                         }
                         .frame(height: 28)
 
-                        if let track = store.currentTrack {
-                            Button(action: { store.toggleFavorite(for: track) }) {
-                                Image(systemName: track.isFavorite ? "heart.fill" : "heart")
+                        if store.commandBus.currentTrack != nil {
+                            let isFav = store.commandBus.isCurrentTrackFavorite
+                            Button(action: { store.commandBus.toggleFavorite() }) {
+                                Image(systemName: isFav ? "heart.fill" : "heart")
                                     .font(.system(size: 10.5))
-                                    .foregroundColor(track.isFavorite ? Color(hex: "#FF3B5C") : Color(hex: "#181C26"))
+                                    .foregroundColor(isFav ? Color(hex: "#FF3B5C") : Color(hex: "#181C26"))
                                     .frame(width: 24, height: 24)
                                     .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
                                     .overlay(Rectangle().stroke(Color.black.opacity(0.85), lineWidth: 0.9))
                             }
                             .buttonStyle(.plain)
-                            .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
+                            .help(isFav ? "取消红心收藏" : "红心收藏")
                         }
 
                         WinampCornerResizeGrip(isResizing: $isResizing) {
@@ -2582,6 +3319,11 @@ public struct WinampLyricsModuleView: View {
     @ObservedObject var clock: PlaybackClockStore
     @ObservedObject var dockState: WinampDockState
     unowned let dock: WinampDesktopDockController
+
+    private enum ModuleTab: Int { case lyrics = 0, comments = 1 }
+
+    @State private var activeTab: ModuleTab = .lyrics
+    @State private var showLatestComments: Bool = false
     @State private var isResizing: Bool = false
 
     public init(store: TapeAmpStore, dock: WinampDesktopDockController, dockState: WinampDockState) {
@@ -2591,6 +3333,10 @@ public struct WinampLyricsModuleView: View {
         self.dockState = dockState
     }
 
+    private var commentsPluginID: String? {
+        store.primaryCommentsPlugin?.id
+    }
+
     public var body: some View {
         WinampChassisFrame {
             if dockState.isLyricsShaded {
@@ -2598,7 +3344,7 @@ public struct WinampLyricsModuleView: View {
             } else {
                 VStack(spacing: 0) {
                     WinampScanlineTitleBar(
-                        title: "WINAMP LYRICS",
+                        title: activeTab == .comments && commentsPluginID != nil ? "WINAMP COMMENTS" : "WINAMP LYRICS",
                         isActive: dockState.activeModule == .lyrics,
                         isShaded: false,
                         showMinimize: false,
@@ -2612,76 +3358,122 @@ public struct WinampLyricsModuleView: View {
                         onClose: { dock.closeModule(.lyrics) }
                     )
 
-                    // Pure Black CRT Synced Lyrics Well
-                    WinampInsetWell {
-                        if store.parsedLyrics.lines.isEmpty {
-                            VStack(spacing: 10) {
-                                Text(store.currentTrack == nil ? "WAITING FOR AUDIO" : "NO LYRICS")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.6))
-                                if store.currentTrack != nil {
-                                    Button(action: {
-                                        Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
-                                    }) {
-                                        Text("ONLINE MATCH")
-                                            .font(.system(size: 9, weight: .black, design: .monospaced))
-                                            .foregroundColor(Color(hex: "#161922"))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
-                                            .overlay(Rectangle().stroke(Color.black, lineWidth: 0.9))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                    // Optional [歌词 | 热评] segmented switch (auto-hidden when comments plugin disabled)
+                    if let pid = commentsPluginID {
+                        HStack(spacing: 4) {
+                            winampCRTModeButton("歌词", active: activeTab == .lyrics) {
+                                activeTab = .lyrics
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            ScrollViewReader { proxy in
-                                ScrollView(showsIndicators: false) {
-                                    LazyVStack(spacing: 9) {
-                                        Spacer().frame(height: 26)
-                                        ForEach(Array(store.parsedLyrics.lines.enumerated()), id: \.element.id) { idx, line in
-                                            let isActive = idx == clock.activeLyricIndex
-                                            VStack(spacing: 2) {
-                                                Text(line.text)
-                                                    .font(.system(size: isActive ? 13 : 11, weight: isActive ? .bold : .regular, design: .monospaced))
-                                                    .foregroundColor(isActive ? .white : Winamp2Theme.lcdGreen.opacity(0.58))
-                                                    .shadow(color: isActive ? Winamp2Theme.lcdGreen.opacity(0.75) : .clear, radius: 4)
-                                                    .multilineTextAlignment(.center)
-                                                if let trans = line.translation, !trans.isEmpty {
-                                                    Text(trans)
-                                                        .font(.system(size: 10, design: .monospaced))
-                                                        .foregroundColor(isActive ? Winamp2Theme.titleGold : Winamp2Theme.titleGold.opacity(0.45))
-                                                        .multilineTextAlignment(.center)
-                                                }
-                                            }
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 3)
-                                            .background(isActive ? Winamp2Theme.plSelectBlue.opacity(0.55) : Color.clear)
-                                            .id(idx)
-                                            .contentShape(Rectangle())
-                                            .onTapGesture {
-                                                if line.timestamp >= 0 {
-                                                    store.seek(to: line.timestamp)
-                                                }
-                                            }
+                            winampCRTModeButton("热评", active: activeTab == .comments) {
+                                activeTab = .comments
+                                store.loadCommentsForCurrentTrack(pluginId: pid)
+                            }
+                            Spacer()
+                            if activeTab == .comments {
+                                Button(showLatestComments ? "最新" : "热评") {
+                                    showLatestComments.toggle()
+                                }
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(Winamp2Theme.titleGold)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.65))
+                                .overlay(Rectangle().stroke(Winamp2Theme.insetLight.opacity(0.7), lineWidth: 0.8))
+                                .buttonStyle(.plain)
+                                .help("切换热门评论 / 最新评论")
+
+                                Button(action: { store.loadCommentsForCurrentTrack(pluginId: pid) }) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundColor(Winamp2Theme.lcdGreen)
+                                        .frame(width: 18, height: 16)
+                                        .background(Color.black.opacity(0.65))
+                                        .overlay(Rectangle().stroke(Winamp2Theme.insetLight.opacity(0.7), lineWidth: 0.8))
+                                }
+                                .buttonStyle(.plain)
+                                .help("刷新热评")
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
+                    }
+
+                    if activeTab == .comments, let pid = commentsPluginID {
+                        winampCRTCommentsWell(pluginId: pid)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 6)
+                    } else {
+                        // Pure Black CRT Synced Lyrics Well
+                        WinampInsetWell {
+                            if store.parsedLyrics.lines.isEmpty {
+                                VStack(spacing: 10) {
+                                    Text(store.currentTrack == nil ? "WAITING FOR AUDIO" : "NO LYRICS")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.6))
+                                    if store.currentTrack != nil {
+                                        Button(action: {
+                                            Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
+                                        }) {
+                                            Text("ONLINE MATCH")
+                                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                                .foregroundColor(Color(hex: "#161922"))
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
+                                                .overlay(Rectangle().stroke(Color.black, lineWidth: 0.9))
                                         }
-                                        Spacer().frame(height: 72)
+                                        .buttonStyle(.plain)
                                     }
                                 }
-                                .onChange(of: clock.activeLyricIndex) { _, newIdx in
-                                    if let i = newIdx {
-                                        withAnimation(.easeInOut(duration: 0.28)) {
-                                            proxy.scrollTo(i, anchor: .center)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                ScrollViewReader { proxy in
+                                    ScrollView(showsIndicators: false) {
+                                        LazyVStack(spacing: 9) {
+                                            Spacer().frame(height: 26)
+                                            ForEach(Array(store.parsedLyrics.lines.enumerated()), id: \.element.id) { idx, line in
+                                                let isActive = idx == clock.activeLyricIndex
+                                                VStack(spacing: 2) {
+                                                    Text(line.text)
+                                                        .font(.system(size: isActive ? 13 : 11, weight: isActive ? .bold : .regular, design: .monospaced))
+                                                        .foregroundColor(isActive ? .white : Winamp2Theme.lcdGreen.opacity(0.58))
+                                                        .shadow(color: isActive ? Winamp2Theme.lcdGreen.opacity(0.75) : .clear, radius: 4)
+                                                        .multilineTextAlignment(.center)
+                                                    if let trans = line.translation, !trans.isEmpty {
+                                                        Text(trans)
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                            .foregroundColor(isActive ? Winamp2Theme.titleGold : Winamp2Theme.titleGold.opacity(0.45))
+                                                            .multilineTextAlignment(.center)
+                                                    }
+                                                }
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 3)
+                                                .background(isActive ? Winamp2Theme.plSelectBlue.opacity(0.55) : Color.clear)
+                                                .id(idx)
+                                                .contentShape(Rectangle())
+                                                .onTapGesture {
+                                                    if line.timestamp >= 0 {
+                                                        store.commandBus.seek(to: line.timestamp)
+                                                    }
+                                                }
+                                            }
+                                            Spacer().frame(height: 72)
+                                        }
+                                    }
+                                    .onChange(of: clock.activeLyricIndex) { _, newIdx in
+                                        if let i = newIdx {
+                                            withAnimation(.easeInOut(duration: 0.28)) {
+                                                proxy.scrollTo(i, anchor: .center)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 7)
 
                     // Bottom Control Bar: Script Cycle | -0.5 | +0.5 | MATCH | [词] Desktop | Corner Resize
                     HStack(spacing: 4) {
@@ -2699,8 +3491,8 @@ public struct WinampLyricsModuleView: View {
 
                         Spacer(minLength: 2)
 
-                        WinampLEDKeycap(title: "词", isOn: store.showDesktopLyrics, width: 32, height: 19) {
-                            store.showDesktopLyrics.toggle()
+                        WinampLEDKeycap(title: "词", isOn: store.commandBus.showDesktopLyrics, width: 32, height: 19) {
+                            store.commandBus.toggleDesktopLyrics()
                         }
                         .help("开关桌面悬浮歌词")
 
@@ -2719,6 +3511,122 @@ public struct WinampLyricsModuleView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: store.primaryCommentsPlugin?.id) { _, newID in
+            if newID == nil && activeTab == .comments {
+                activeTab = .lyrics
+            }
+        }
+        .onChange(of: store.currentTrack?.id) { _, _ in
+            if activeTab == .comments, let pid = commentsPluginID {
+                store.loadCommentsForCurrentTrack(pluginId: pid)
+            }
+        }
+    }
+
+    private func winampCRTModeButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9, weight: .black, design: .monospaced))
+                .foregroundColor(active ? Winamp2Theme.lcdGreen : Color(hex: "#9DA5BD"))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(active ? Color.black : Color(hex: "#1C1F2D"))
+                .overlay(Rectangle().stroke(active ? Winamp2Theme.lcdGreen.opacity(0.75) : Winamp2Theme.insetLight.opacity(0.6), lineWidth: 0.9))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func winampCRTCommentsWell(pluginId: String) -> some View {
+        WinampInsetWell {
+            if store.isLoadingComments {
+                VStack(spacing: 6) {
+                    Text("LOADING COMMENTS...")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.lcdGreen)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let err = store.commentError {
+                VStack(spacing: 8) {
+                    Text(err)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.titleGold)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                    Button("RETRY") {
+                        store.loadCommentsForCurrentTrack(pluginId: pluginId)
+                    }
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(Color(hex: "#161922"))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(LinearGradient(colors: [Color(hex: "#D0D6E4"), Color(hex: "#7E869C")], startPoint: .top, endPoint: .bottom))
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let items = showLatestComments ? store.commentFeed.latestComments : store.commentFeed.hotComments
+                if items.isEmpty {
+                    Text(store.commentFeed.notice ?? "NO COMMENTS · PLAY A TRACK")
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.6))
+                        .multilineTextAlignment(.center)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView(showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            if let matched = store.commentFeed.matchedSongTitle {
+                                Text("> \(matched) [\(store.commentFeed.totalCount)]")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Winamp2Theme.titleGold)
+                                    .lineLimit(1)
+                            }
+                            ForEach(items) { item in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text("@\(item.authorName)")
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.titleGold)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("▲\(item.likedCount)")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.75))
+                                    }
+                                    Text(item.content)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.lcdGreen)
+                                        .textSelection(.enabled)
+                                    if let repAuthor = item.repliedAuthor, let repBody = item.repliedContent, !repBody.isEmpty {
+                                        Text("  ↳ @\(repAuthor): \(repBody)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.65))
+                                    }
+                                    HStack {
+                                        Text(item.timeDisplay)
+                                            .font(.system(size: 8.5, design: .monospaced))
+                                            .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.45))
+                                        Spacer()
+                                        Button("COPY") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(item.content, forType: .string)
+                                            store.showTemporaryBanner("已复制评论金句")
+                                        }
+                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.titleGold.opacity(0.85))
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(7)
+                                .background(Color(hex: "#0A140D"))
+                                .overlay(Rectangle().stroke(Winamp2Theme.lcdGreen.opacity(0.22), lineWidth: 0.8))
+                            }
+                        }
+                        .padding(8)
+                    }
+                }
+            }
+        }
     }
 
     private func lrcMiniKey(_ title: String, help: String, action: @escaping () -> Void) -> some View {

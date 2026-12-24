@@ -1,0 +1,1521 @@
+import SwiftUI
+import AppKit
+import TapeAmpAudio
+import TapeAmpLibrary
+
+// ============================================================================
+// 1989 Game Boy DMG-01 砖头灰独立复古硬件皮肤
+// 架构：「高清静态底图 + 局部动态层 + 顶层玻璃反光与隐形热区 + ⌥⌘D 坐标校准」三明治 ZStack
+// - 静态底图零高频重绘（0 Hz），仅局部 4 阶菠菜绿点阵 LCD 观测 PlaybackClockStore
+// - 全部子元素基于 0.0...1.0 归一化坐标定位，窗口任意缩放与迷你模式严丝合缝
+// - 内置后台线程 4×4 Bayer 有序抖动滤镜（88×88 像素，<0.4 ms），还原 1989 菠菜绿点阵封面
+// - 内置 ⌥⌘D 坐标校准 Debug 模式（红绿线框、拖拽微调、导入 PNG 热预览、复制 Swift 坐标）
+// ============================================================================
+
+public struct GBDMG01Layout: Equatable, Codable, Sendable {
+    public var fallbackAspectRatio: CGFloat = 0.5993
+
+    // 核心动态区归一化坐标（已与 652×1088 透明底图 skin_gb_dmg01_shell.png 逐像素校准，按 ⌥⌘D 可继续微调）
+    public var screenRect = CGRect(x: 0.228, y: 0.132, width: 0.546, height: 0.296)
+    public var powerLEDCenter = CGPoint(x: 0.143, y: 0.236)
+    public var powerLEDRadius: CGFloat = 0.012
+    public var cartridgeRect = CGRect(x: 0.180, y: -0.072, width: 0.640, height: 0.106)
+
+    // 隐形实体按键热区（机身零中文印刷标签，Hover 浮现轻提示，按下暗遮罩 + 1pt 下沉）
+    public var dpadUp = CGRect(x: 0.172, y: 0.606, width: 0.088, height: 0.052)
+    public var dpadDown = CGRect(x: 0.172, y: 0.708, width: 0.088, height: 0.052)
+    public var dpadLeft = CGRect(x: 0.090, y: 0.656, width: 0.084, height: 0.054)
+    public var dpadRight = CGRect(x: 0.258, y: 0.656, width: 0.084, height: 0.054)
+    public var buttonB = CGRect(x: 0.638, y: 0.658, width: 0.128, height: 0.076)
+    public var buttonA = CGRect(x: 0.796, y: 0.610, width: 0.128, height: 0.076)
+    public var selectButton = CGRect(x: 0.312, y: 0.798, width: 0.124, height: 0.044)
+    public var startButton = CGRect(x: 0.484, y: 0.798, width: 0.124, height: 0.044)
+
+    public init() {}
+
+    public static func calibrationRectItems(for binding: Binding<GBDMG01Layout>) -> [CalibrationRectItem] {
+        [
+            CalibrationRectItem(id: "screenRect", label: "SCREEN", kind: .screen, getRect: { binding.wrappedValue.screenRect }, setRect: { binding.wrappedValue.screenRect = $0 }),
+            CalibrationRectItem(id: "cartridgeRect", label: "CART", kind: .cartridge, getRect: { binding.wrappedValue.cartridgeRect }, setRect: { binding.wrappedValue.cartridgeRect = $0 }),
+            CalibrationRectItem(id: "dpadUp", label: "VOL+", kind: .button, getRect: { binding.wrappedValue.dpadUp }, setRect: { binding.wrappedValue.dpadUp = $0 }),
+            CalibrationRectItem(id: "dpadDown", label: "VOL-", kind: .button, getRect: { binding.wrappedValue.dpadDown }, setRect: { binding.wrappedValue.dpadDown = $0 }),
+            CalibrationRectItem(id: "dpadLeft", label: "PREV", kind: .button, getRect: { binding.wrappedValue.dpadLeft }, setRect: { binding.wrappedValue.dpadLeft = $0 }),
+            CalibrationRectItem(id: "dpadRight", label: "NEXT", kind: .button, getRect: { binding.wrappedValue.dpadRight }, setRect: { binding.wrappedValue.dpadRight = $0 }),
+            CalibrationRectItem(id: "buttonB", label: "BTN_B", kind: .button, getRect: { binding.wrappedValue.buttonB }, setRect: { binding.wrappedValue.buttonB = $0 }),
+            CalibrationRectItem(id: "buttonA", label: "BTN_A", kind: .button, getRect: { binding.wrappedValue.buttonA }, setRect: { binding.wrappedValue.buttonA = $0 }),
+            CalibrationRectItem(id: "selectButton", label: "SELECT", kind: .button, getRect: { binding.wrappedValue.selectButton }, setRect: { binding.wrappedValue.selectButton = $0 }),
+            CalibrationRectItem(id: "startButton", label: "START", kind: .button, getRect: { binding.wrappedValue.startButton }, setRect: { binding.wrappedValue.startButton = $0 })
+        ]
+    }
+
+    public static func calibrationPointItems(for binding: Binding<GBDMG01Layout>) -> [CalibrationPointItem] {
+        [
+            CalibrationPointItem(
+                id: "powerLEDCenter",
+                label: "LED",
+                getPoint: { binding.wrappedValue.powerLEDCenter },
+                setPoint: { binding.wrappedValue.powerLEDCenter = $0 }
+            )
+        ]
+    }
+
+    /// Exports ready-to-paste Swift layout code for permanent check-in after visual calibration.
+    public func exportSwiftCode() -> String {
+        func fmtRect(_ name: String, _ r: CGRect) -> String {
+            String(
+                format: "    public var %-14@ = CGRect(x: %.3f, y: %.3f, width: %.3f, height: %.3f)",
+                (name as NSString),
+                r.origin.x,
+                r.origin.y,
+                r.size.width,
+                r.size.height
+            )
+        }
+        return [
+            "// Calibrated GBDMG01Layout (0.0...1.0 normalized coordinates)",
+            fmtRect("screenRect", screenRect),
+            String(format: "    public var powerLEDCenter = CGPoint(x: %.3f, y: %.3f)", powerLEDCenter.x, powerLEDCenter.y),
+            fmtRect("cartridgeRect", cartridgeRect),
+            fmtRect("dpadUp", dpadUp),
+            fmtRect("dpadDown", dpadDown),
+            fmtRect("dpadLeft", dpadLeft),
+            fmtRect("dpadRight", dpadRight),
+            fmtRect("buttonB", buttonB),
+            fmtRect("buttonA", buttonA),
+            fmtRect("selectButton", selectButton),
+            fmtRect("startButton", startButton)
+        ].joined(separator: "\n")
+    }
+}
+
+public enum GBDMGScreenMode: Int, CaseIterable, Sendable {
+    case nowPlaying = 0
+    case queue = 1
+    case lyrics = 2
+
+    var next: GBDMGScreenMode {
+        GBDMGScreenMode(rawValue: (rawValue + 1) % Self.allCases.count) ?? .nowPlaying
+    }
+
+    var title: String {
+        switch self {
+        case .nowPlaying: return "点阵封面"
+        case .queue: return "专辑队列"
+        case .lyrics: return "滚动歌词"
+        }
+    }
+}
+
+/// Authentic 1989 DMG-01 4-Shade Spinach-Green Dot-Matrix LCD Palette.
+private enum GBDMGPalette {
+    static let bg   = Color(hex: "#9bbc0f") // Shade 0 · Lightest LCD background
+    static let mid1 = Color(hex: "#8bac0f") // Shade 1 · Soft olive halftone
+    static let mid2 = Color(hex: "#306230") // Shade 2 · Dark olive midtone
+    static let ink  = Color(hex: "#0f380f") // Shade 3 · Deepest forest dot-matrix ink
+
+    static let magentaAccent = Color(hex: "#c92263") // Iconic DMG-01 A/B burgundy-magenta
+}
+
+// ============================================================================
+// 1. Borderless Bare-Hardware 1989 Game Boy DMG-01 View (318 × 552 Stage)
+// ============================================================================
+
+public struct GBDMG01View: View {
+    @ObservedObject var store: TapeAmpStore
+
+    public static let plateAssetName = "skin_gb_dmg01_shell"
+
+    @State private var layout = GBDMG01Layout()
+    @State private var screenMode: GBDMGScreenMode = .nowPlaying
+    @State private var loadedAlbumTracks: [TrackRecord] = []
+
+    @StateObject private var calibration: PlateCalibrationController
+    @StateObject private var swapCoordinator: MediaSwapCoordinator
+
+    @MainActor
+    public init(store: TapeAmpStore) {
+        self.store = store
+        self._calibration = StateObject(
+            wrappedValue: PlateCalibrationController(
+                plateAssetName: Self.plateAssetName,
+                defaultSelectedID: "screenRect"
+            )
+        )
+        self._swapCoordinator = StateObject(wrappedValue: MediaSwapCoordinator())
+    }
+
+    @MainActor
+    private var cartridgeOffsetRatio: CGFloat {
+        swapCoordinator.isEjecting ? -0.82 : 0.0
+    }
+
+    @MainActor
+    private var cartridgeOpacity: Double {
+        swapCoordinator.isEjecting ? 0.0 : 1.0
+    }
+
+    @MainActor
+    private var isBootSplashVisible: Bool {
+        swapCoordinator.isInserting || swapCoordinator.isSeated
+    }
+
+    public var body: some View {
+        // Pure Borderless 3-Layer Sandwich Hardware Plate (318 × 552 bare chassis)
+        GBDMG01SandwichPlate(
+            store: store,
+            plateImage: calibration.plateImage,
+            layout: $layout,
+            screenMode: $screenMode,
+            isVolumeOSDVisible: swapCoordinator.volumeOSDVisible,
+            volumeOSDValue: swapCoordinator.volumeOSDValue,
+            isBootSplashVisible: isBootSplashVisible,
+            cartridgeOffsetRatio: cartridgeOffsetRatio,
+            cartridgeOpacity: cartridgeOpacity,
+            albumTracksFallback: loadedAlbumTracks,
+            calibration: calibration,
+            isCalibrationMode: calibration.isActive,
+            onAdjustVolume: { delta in adjustVolume(delta) },
+            onPreviousTrack: { store.commandBus.previousTrack() },
+            onNextTrack: { store.commandBus.nextTrack() },
+            onToggleEQ: { store.commandBus.openEQ() },
+            onCyclePlaybackMode: { store.commandBus.cycleCombinedPlaybackMode() }
+        )
+        .padding(.top, 26)
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .deckContextMenu(store: store) {
+            PlateCalibrationMenuItems(controller: calibration, store: store)
+        }
+        .background(Color.clear)
+        .background(dpadKeyboardShortcuts)
+        .plateCalibrationSupport(
+            controller: calibration,
+            store: store,
+            accentColor: GBDMGPalette.magentaAccent,
+            rectItems: GBDMG01Layout.calibrationRectItems(for: $layout),
+            pointItems: GBDMG01Layout.calibrationPointItems(for: $layout),
+            exportLabel: "GBDMG01Layout",
+            onReset: { layout = GBDMG01Layout() },
+            exportSwiftCode: { layout.exportSwiftCode() }
+        )
+        .onAppear {
+            swapCoordinator.seedAlbum(store.currentTrack?.album)
+        }
+        .onDisappear {
+            swapCoordinator.cancelAll()
+        }
+        .onChange(of: store.currentTrack?.album) { _, newAlbum in
+            swapCoordinator.observeTrackAlbumChange(
+                newAlbum,
+                ejectDuration: 0.23,
+                insertDuration: 0.34,
+                seatedHoldDuration: 0.44
+            )
+        }
+        .onChange(of: store.hardwareSwapTrigger) { _, _ in
+            if store.activeSkin == .gbDMG01 {
+                swapCoordinator.triggerSwap(
+                    to: store.currentTrack?.album ?? "",
+                    from: swapCoordinator.lastObservedAlbumKey,
+                    ejectDuration: 0.23,
+                    insertDuration: 0.34,
+                    seatedHoldDuration: 0.44
+                )
+            }
+        }
+        .task(id: store.currentTrack?.album) {
+            guard let cur = store.currentTrack else {
+                loadedAlbumTracks = Array(store.tracks.prefix(16))
+                return
+            }
+            let db = store.database
+            let albName = cur.album
+            let artName = cur.effectiveAlbumArtist
+            let fetched = await Task.detached(priority: .userInitiated) {
+                db.fetchTracks(album: albName, albumArtist: artName)
+            }.value
+            loadedAlbumTracks = fetched.isEmpty ? store.playQueue : fetched
+        }
+    }
+
+    // MARK: - D-Pad Keyboard Shortcuts (Active when Library Collapsed & Not Calibrating)
+
+    @MainActor
+    private var dpadKeyboardShortcuts: some View {
+        Group {
+            if !store.commandBus.isLibraryVisible && !calibration.isActive {
+                Button("") { adjustVolume(0.08) }
+                    .keyboardShortcut(.upArrow, modifiers: [])
+                Button("") { adjustVolume(-0.08) }
+                    .keyboardShortcut(.downArrow, modifiers: [])
+                Button("") { store.commandBus.previousTrack() }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                Button("") { store.commandBus.nextTrack() }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+            }
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+    }
+
+    @MainActor
+    private func adjustVolume(_ delta: Float) {
+        let bus = store.commandBus
+        bus.adjustVolume(delta: delta)
+        swapCoordinator.showVolumeOSD(bus.volume)
+    }
+}
+
+// ============================================================================
+// 2. Reusable 3-Layer Sandwich Hardware Plate (Full Window + Mini Handheld!)
+// ============================================================================
+
+public struct GBDMG01SandwichPlate: View {
+    @ObservedObject var store: TapeAmpStore
+    public let plateImage: NSImage?
+    @Binding public var layout: GBDMG01Layout
+    @Binding public var screenMode: GBDMGScreenMode
+    public let isVolumeOSDVisible: Bool
+    public let volumeOSDValue: Float?
+    public let isBootSplashVisible: Bool
+    public let cartridgeOffsetRatio: CGFloat
+    public let cartridgeOpacity: Double
+    public var albumTracksFallback: [TrackRecord]
+    public var calibration: PlateCalibrationController?
+    public let isCalibrationMode: Bool
+    public var isMiniMode: Bool
+    public let onAdjustVolume: (Float) -> Void
+    public let onPreviousTrack: () -> Void
+    public let onNextTrack: () -> Void
+    public let onToggleEQ: () -> Void
+    public let onCyclePlaybackMode: () -> Void
+
+    public init(
+        store: TapeAmpStore,
+        plateImage: NSImage?,
+        layout: Binding<GBDMG01Layout>,
+        screenMode: Binding<GBDMGScreenMode>,
+        isVolumeOSDVisible: Bool,
+        volumeOSDValue: Float? = nil,
+        isBootSplashVisible: Bool,
+        cartridgeOffsetRatio: CGFloat,
+        cartridgeOpacity: Double,
+        albumTracksFallback: [TrackRecord] = [],
+        calibration: PlateCalibrationController? = nil,
+        isCalibrationMode: Bool = false,
+        isMiniMode: Bool = false,
+        onAdjustVolume: @escaping (Float) -> Void,
+        onPreviousTrack: @escaping () -> Void,
+        onNextTrack: @escaping () -> Void,
+        onToggleEQ: @escaping () -> Void,
+        onCyclePlaybackMode: @escaping () -> Void
+    ) {
+        self.store = store
+        self.plateImage = plateImage
+        self._layout = layout
+        self._screenMode = screenMode
+        self.isVolumeOSDVisible = isVolumeOSDVisible
+        self.volumeOSDValue = volumeOSDValue
+        self.isBootSplashVisible = isBootSplashVisible
+        self.cartridgeOffsetRatio = cartridgeOffsetRatio
+        self.cartridgeOpacity = cartridgeOpacity
+        self.albumTracksFallback = albumTracksFallback
+        self.calibration = calibration
+        self.isCalibrationMode = isCalibrationMode
+        self.isMiniMode = isMiniMode
+        self.onAdjustVolume = onAdjustVolume
+        self.onPreviousTrack = onPreviousTrack
+        self.onNextTrack = onNextTrack
+        self.onToggleEQ = onToggleEQ
+        self.onCyclePlaybackMode = onCyclePlaybackMode
+    }
+
+    private var effectiveAspectRatio: CGFloat {
+        if let img = plateImage, img.size.height > 1 {
+            return img.size.width / img.size.height
+        }
+        return layout.fallbackAspectRatio
+    }
+
+    public var body: some View {
+        // Strict fixed aspect ratio ensures normalized (0...1) overlay ALWAYS matches the rendered PNG pixel-for-pixel!
+        Color.clear
+            .aspectRatio(effectiveAspectRatio, contentMode: .fit)
+            .overlay {
+                GeometryReader { geo in
+                    let plateSize = geo.size
+                    let screenFrame = layout.screenRect.denormalized(in: plateSize)
+                    let cartFrame = layout.cartridgeRect.denormalized(in: plateSize)
+                    let ledPoint = layout.powerLEDCenter.denormalized(in: plateSize)
+                    let ledDiameter = max(5, plateSize.width * layout.powerLEDRadius * 2.0)
+
+                    ZStack {
+                        // ====================================================
+                        // LAYER 0 (zIndex -1): Protruding Classic 1989 Gray Cartridge (Clickable -> Restore Companion & Toggle Library ⌘L)
+                        // ====================================================
+                        GBDMGTopCartridgeView(
+                            artwork: store.currentArtworkImage,
+                            albumTitle: store.currentTrack?.album ?? "TAPEAMP DMG-01",
+                            isInteractive: !isCalibrationMode && !isMiniMode
+                        ) {
+                            store.commandBus.toggleLibrary()
+                        }
+                        .frame(width: cartFrame.width, height: cartFrame.height)
+                        .position(
+                            x: cartFrame.midX,
+                            y: cartFrame.midY + cartFrame.height * cartridgeOffsetRatio
+                        )
+                        .opacity(cartridgeOpacity)
+                        .animation(
+                            cartridgeOffsetRatio < 0
+                                ? .easeIn(duration: 0.20)
+                                : .spring(response: 0.34, dampingFraction: 0.74),
+                            value: cartridgeOffsetRatio
+                        )
+                        .animation(
+                            cartridgeOpacity < 0.5
+                                ? .easeIn(duration: 0.20)
+                                : .spring(response: 0.34, dampingFraction: 0.74),
+                            value: cartridgeOpacity
+                        )
+                        .zIndex(-1)
+
+                        // ====================================================
+                        // LAYER 1 (Bottom · 0 Hz): Static High-Res DMG-01 Shell Plate
+                        // ====================================================
+                        Group {
+                            if let img = plateImage {
+                                Image(nsImage: img)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: plateSize.width, height: plateSize.height)
+                            } else {
+                                GBDMG01FallbackPlateView()
+                                    .frame(width: plateSize.width, height: plateSize.height)
+                                    .drawingGroup()
+                            }
+                        }
+                        .contentShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: plateSize.width * 0.036,
+                                bottomLeadingRadius: plateSize.width * 0.036,
+                                bottomTrailingRadius: plateSize.width * 0.19,
+                                topTrailingRadius: plateSize.width * 0.036,
+                                style: .continuous
+                            )
+                        )
+                        .shadow(
+                            color: .black.opacity(0.28),
+                            radius: isMiniMode ? 9 : 14,
+                            x: 0,
+                            y: isMiniMode ? 4 : 8
+                        )
+                        .shadow(
+                            color: .black.opacity(0.14),
+                            radius: isMiniMode ? 3 : 4,
+                            x: 0,
+                            y: 2
+                        )
+                        .zIndex(0)
+
+                        // ====================================================
+                        // LAYER 2 (Middle): Localized Dynamic Views ONLY
+                        // ====================================================
+                        // 2A) Isolated 4-Shade Spinach-Green Dot-Matrix LCD (ONLY this leaf observes PlaybackClockStore!)
+                        GBDMGLiveLCDDisplay(
+                            store: store,
+                            clock: store.clock,
+                            screenMode: screenMode,
+                            isVolumeOSDVisible: isVolumeOSDVisible,
+                            volumeOSDValue: volumeOSDValue,
+                            isBootSplashVisible: isBootSplashVisible,
+                            albumTracksFallback: albumTracksFallback,
+                            isCompact: isMiniMode
+                        )
+                        .frame(width: screenFrame.width, height: screenFrame.height)
+                        .clipShape(RoundedRectangle(cornerRadius: max(1.5, plateSize.width * 0.006)))
+                        .position(screenFrame.centerPoint)
+                        .zIndex(1)
+
+                        // 2B) Glowing Red BATTERY LED at Normalized Center
+                        GBDMGPowerLEDIndicator(
+                            isPoweredOn: store.playbackState == .playing || store.currentTrack != nil,
+                            isPlaying: store.playbackState == .playing,
+                            diameter: ledDiameter
+                        )
+                        .position(ledPoint)
+                        .allowsHitTesting(false)
+                        .zIndex(2)
+
+                        // ====================================================
+                        // LAYER 3 (Top): Dot-Matrix Glass Fusion + 8 Invisible Hotspots
+                        // ====================================================
+                        // 3A) Static LCD Dot-Matrix Grid + Glass Reflection + Recessed Inset Shadow
+                        GBDMGScreenGlassFusionLayer()
+                            .frame(width: screenFrame.width, height: screenFrame.height)
+                            .clipShape(RoundedRectangle(cornerRadius: max(1.5, plateSize.width * 0.006)))
+                            .position(screenFrame.centerPoint)
+                            .allowsHitTesting(false)
+                            .zIndex(3)
+
+                        // 3B) 8 Invisible Tactile Button Hotspots (Zero labels on shell; Hover bubble + 1pt press!)
+                        if !isCalibrationMode {
+                            Group {
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.dpadUp,
+                                    plateSize: plateSize,
+                                    tooltip: "音量 +",
+                                    shape: .roundedRect(4)
+                                ) { onAdjustVolume(0.08) }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.dpadDown,
+                                    plateSize: plateSize,
+                                    tooltip: "音量 −",
+                                    shape: .roundedRect(4)
+                                ) { onAdjustVolume(-0.08) }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.dpadLeft,
+                                    plateSize: plateSize,
+                                    tooltip: "上一曲",
+                                    shape: .roundedRect(4)
+                                ) { onPreviousTrack() }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.dpadRight,
+                                    plateSize: plateSize,
+                                    tooltip: "下一曲",
+                                    shape: .roundedRect(4)
+                                ) { onNextTrack() }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.buttonB,
+                                    plateSize: plateSize,
+                                    tooltip: "B · 切换屏幕（\(screenMode.next.title)）",
+                                    shape: .circle
+                                ) {
+                                    screenMode = screenMode.next
+                                }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.buttonA,
+                                    plateSize: plateSize,
+                                    tooltip: store.commandBus.isPlaying ? "A · 暂停" : "A · 播放",
+                                    shape: .circle
+                                ) {
+                                    store.commandBus.playPause()
+                                }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.selectButton,
+                                    plateSize: plateSize,
+                                    tooltip: "SELECT · 切换播放模式（\(store.combinedPlaybackModeLabel)）",
+                                    shape: .capsule
+                                ) { onCyclePlaybackMode() }
+
+                                NormalizedHotspotButton(
+                                    normalizedRect: layout.startButton,
+                                    plateSize: plateSize,
+                                    tooltip: "START · 均衡器与 DAC 设置",
+                                    shape: .capsule
+                                ) { onToggleEQ() }
+                            }
+                            .zIndex(10)
+                        }
+
+                        // ====================================================
+                        // LAYER 4 (Debug Only · ⌥⌘D): Interactive Calibration Wireframes
+                        // ====================================================
+                        if isCalibrationMode, let calibration {
+                            SkinCalibrationOverlay(
+                                plateSize: plateSize,
+                                controller: calibration,
+                                rectItems: GBDMG01Layout.calibrationRectItems(for: $layout),
+                                pointItems: GBDMG01Layout.calibrationPointItems(for: $layout)
+                            )
+                            .zIndex(50)
+                        }
+                    }
+                    .frame(width: plateSize.width, height: plateSize.height)
+                }
+            }
+    }
+}
+
+// ============================================================================
+// 3. Isolated Leaf Dynamic Views (ONLY these tick during playback!)
+// ============================================================================
+
+private struct GBDMGLiveLCDDisplay: View {
+    @ObservedObject var store: TapeAmpStore
+    @ObservedObject var clock: PlaybackClockStore
+    let screenMode: GBDMGScreenMode
+    let isVolumeOSDVisible: Bool
+    let volumeOSDValue: Float?
+    let isBootSplashVisible: Bool
+    let albumTracksFallback: [TrackRecord]
+    let isCompact: Bool
+
+    @State private var cachedDitherCover: NSImage?
+    @State private var cachedCoverKey: String = ""
+
+    private var artworkTaskKey: String {
+        let tid = store.currentTrack?.id ?? ""
+        let imgID = store.currentArtworkImage.map { ObjectIdentifier($0).hashValue } ?? 0
+        return "\(tid)-\(imgID)"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let s = max(0.55, w / 205.0) // proportional dot-matrix scale factor
+            let headerH = max(13, 18 * s)
+
+            ZStack {
+                // Authentic 1989 DMG-01 Spinach-Green Reflective STN LCD Canvas
+                GBDMGPalette.bg
+
+                VStack(spacing: 0) {
+                    // Inverted Deep-Forest Dot-Matrix Status Header Bar
+                    HStack(spacing: 4 * s) {
+                        HStack(spacing: 2.5 * s) {
+                            Text(store.playbackState == .playing ? "▶" : (store.playbackState == .paused ? "❚❚" : "■"))
+                            Text(store.playbackState == .playing ? "PLAY" : (store.playbackState == .paused ? "PAUSE" : "STOP"))
+                        }
+                        .foregroundColor(GBDMGPalette.bg)
+
+                        Spacer(minLength: 2)
+
+                        HStack(spacing: 3 * s) {
+                            if store.currentTrack?.isFavorite == true {
+                                Text("♥")
+                                    .foregroundColor(GBDMGPalette.bg)
+                            }
+                            Text("VOL \(Int((store.volume * 100).rounded()))%")
+                                .foregroundColor(GBDMGPalette.bg)
+                        }
+                    }
+                    .font(.system(size: max(7, 8.6 * s), weight: .heavy, design: .monospaced))
+                    .padding(.horizontal, 6 * s)
+                    .frame(height: headerH)
+                    .background(GBDMGPalette.ink)
+
+                    // Active LCD Mode Body (Now Playing / Album Queue / Full Lyrics)
+                    switch screenMode {
+                    case .nowPlaying:
+                        nowPlayingBody(scale: s, width: w, height: max(40, h - headerH))
+                    case .queue:
+                        queueBody(scale: s)
+                    case .lyrics:
+                        lyricsBody(scale: s)
+                    }
+                }
+
+                // 1.6s Crisp Pixel Volume OSD Banner (visible in all screen modes!)
+                if isVolumeOSDVisible && !isBootSplashVisible {
+                    let vol = volumeOSDValue ?? store.volume
+                    let pct = max(0, min(100, Int((vol * 100).rounded())))
+                    let filled = max(0, min(10, Int((vol * 10).rounded())))
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 5 * s) {
+                            Text("VOL")
+                            Text(String(repeating: "█", count: filled) + String(repeating: "░", count: 10 - filled))
+                            Text(String(format: "%3d%%", pct))
+                        }
+                        .font(.system(size: max(7, 8.5 * s), weight: .black, design: .monospaced))
+                        .foregroundColor(GBDMGPalette.bg)
+                        .padding(.horizontal, 7 * s)
+                        .padding(.vertical, 3.5 * s)
+                        .background(GBDMGPalette.ink)
+                        .overlay(
+                            Rectangle()
+                                .stroke(GBDMGPalette.mid1, lineWidth: 1)
+                        )
+                        .padding(.bottom, 6 * s)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
+                // Authentic 1989 DMG-01 Cartridge-Insert Drop-Down Boot Splash
+                if isBootSplashVisible {
+                    ZStack {
+                        GBDMGPalette.bg
+                        VStack(spacing: 4.5 * s) {
+                            Text("TAPEAMP®")
+                                .font(.system(size: max(12, 17 * s), weight: .black, design: .monospaced))
+                                .tracking(1.0 * s)
+                                .foregroundColor(GBDMGPalette.ink)
+                                .padding(.horizontal, 8 * s)
+                                .padding(.vertical, 3 * s)
+                                .overlay(
+                                    Rectangle()
+                                        .stroke(GBDMGPalette.ink, lineWidth: max(1.5, 2.0 * s))
+                                )
+
+                            Text("DOT MATRIX HI-FI · 1989")
+                                .font(.system(size: max(6.5, 8.0 * s), weight: .heavy, design: .monospaced))
+                                .foregroundColor(GBDMGPalette.mid2)
+                        }
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: isBootSplashVisible ? 0.28 : 0.20), value: isBootSplashVisible)
+            .animation(.easeOut(duration: 0.16), value: isVolumeOSDVisible)
+        }
+        .task(id: artworkTaskKey) {
+            let key = artworkTaskKey
+            guard let src = store.currentArtworkImage,
+                  let cg = src.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                cachedDitherCover = nil
+                cachedCoverKey = key
+                return
+            }
+            if cachedCoverKey == key, cachedDitherCover != nil { return }
+            if let hit = GBDMGBayerDitherFilter.cachedImage(forKey: key) {
+                cachedDitherCover = hit
+                cachedCoverKey = key
+                return
+            }
+            let ditheredCG = await Task.detached(priority: .userInitiated) {
+                GBDMGBayerDitherFilter.render4ShadeBayerCover(from: cg, pixelSize: 88)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let outCG = ditheredCG {
+                let nsImg = NSImage(cgImage: outCG, size: NSSize(width: 88, height: 88))
+                GBDMGBayerDitherFilter.storeCachedImage(nsImg, forKey: key)
+                cachedDitherCover = nsImg
+            } else {
+                cachedDitherCover = nil
+            }
+            cachedCoverKey = key
+        }
+    }
+
+    private func nowPlayingBody(scale s: CGFloat, width: CGFloat, height: CGFloat) -> some View {
+        let coverSide = max(38, min(height * 0.50, width * 0.37))
+        let frac = clock.duration > 0 ? max(0, min(1, clock.currentTime / clock.duration)) : 0
+        let lyricMain = store.currentLyricLineText ?? (store.currentTrack?.album ?? "INSERT GAME PAK TO PLAY")
+        let nextLyric: String = {
+            if let idx = clock.activeLyricIndex, idx + 1 < store.parsedLyrics.lines.count {
+                return store.parsedLyrics.lines[idx + 1].text
+            }
+            return store.currentTrack?.specBadge ?? "4-SHADE DOT MATRIX READY"
+        }()
+
+        return VStack(spacing: 4.5 * s) {
+            HStack(spacing: 7 * s) {
+                // 4-Shade Bayer Ordered-Dithered 88×88 Olive-Green Album Cover
+                ZStack {
+                    GBDMGPalette.mid1
+                    if let dithered = cachedDitherCover {
+                        Image(nsImage: dithered)
+                            .resizable()
+                            .interpolation(.none)
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        VStack(spacing: 2 * s) {
+                            Image(systemName: "opticaldisc")
+                                .font(.system(size: 17 * s, weight: .bold))
+                                .foregroundColor(GBDMGPalette.ink)
+                            Text("DMG-01")
+                                .font(.system(size: max(6, 7 * s), weight: .black, design: .monospaced))
+                                .foregroundColor(GBDMGPalette.mid2)
+                        }
+                    }
+                }
+                .frame(width: coverSide, height: coverSide)
+                .clipped()
+                .overlay(
+                    Rectangle()
+                        .stroke(GBDMGPalette.ink, lineWidth: max(1.4, 2.0 * s))
+                )
+
+                // Track Metadata + Real-Time 8-Bar Olive-Green Pixel Spectrum
+                VStack(alignment: .leading, spacing: 2 * s) {
+                    Text(store.currentTrack?.title ?? "TAPEAMP DMG-01")
+                        .font(.system(size: max(8.5, 11.0 * s), weight: .black, design: .monospaced))
+                        .foregroundColor(GBDMGPalette.ink)
+                        .lineLimit(1)
+
+                    Text(store.currentTrack?.artist ?? "点击右侧灰卡带开始播放")
+                        .font(.system(size: max(7, 8.8 * s), weight: .bold, design: .monospaced))
+                        .foregroundColor(GBDMGPalette.mid2)
+                        .lineLimit(1)
+
+                    Text(store.currentTrack?.specBadge ?? "16bit/44.1k PCM")
+                        .font(.system(size: max(6.5, 7.6 * s), weight: .heavy, design: .monospaced))
+                        .foregroundColor(GBDMGPalette.ink)
+                        .padding(.horizontal, 3.5 * s)
+                        .padding(.vertical, 1 * s)
+                        .background(GBDMGPalette.mid1)
+                        .lineLimit(1)
+
+                    // Real-time 8-bar olive-green pixel spectrum (strictly 0 Hz when paused/occluded!)
+                    GBDMGSpectrumBarsCanvas(
+                        bands: store.shouldAnimateVisuals ? clock.meterSnapshot.spectrumBands : [],
+                        isPlaying: store.shouldAnimateVisuals
+                    )
+                    .frame(height: max(14, 20 * s))
+                    .padding(.top, 1.5 * s)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // Two-Line Olive-Green Dot-Matrix Lyric Ticker
+            VStack(alignment: .leading, spacing: 1.5 * s) {
+                Text("♪ \(lyricMain)")
+                    .font(.system(size: max(7, 8.6 * s), weight: .black, design: .monospaced))
+                    .foregroundColor(GBDMGPalette.ink)
+                    .lineLimit(1)
+                Text(nextLyric)
+                    .font(.system(size: max(6.5, 7.6 * s), weight: .bold, design: .monospaced))
+                    .foregroundColor(GBDMGPalette.mid2)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 5 * s)
+            .padding(.vertical, 3 * s)
+            .background(GBDMGPalette.mid1)
+            .overlay(Rectangle().stroke(GBDMGPalette.mid2, lineWidth: 1.0))
+
+            // Interactive Clickable Dot-Matrix Progress Bar
+            HStack(spacing: 4 * s) {
+                Text(formatDMGClock(clock.currentTime))
+                GeometryReader { barGeo in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(GBDMGPalette.mid1)
+                        Rectangle()
+                            .fill(GBDMGPalette.ink)
+                            .frame(width: barGeo.size.width * frac)
+                    }
+                    .overlay(Rectangle().stroke(GBDMGPalette.ink, lineWidth: 1.3))
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onEnded { val in
+                                guard clock.duration > 0 else { return }
+                                let ratio = max(0, min(1, val.location.x / max(1, barGeo.size.width)))
+                                store.commandBus.seek(to: Double(ratio) * clock.duration)
+                            }
+                    )
+                }
+                .frame(height: max(5, 7 * s))
+                Text(formatDMGClock(clock.duration))
+            }
+            .font(.system(size: max(6.5, 7.8 * s), weight: .heavy, design: .monospaced))
+            .foregroundColor(GBDMGPalette.ink)
+        }
+        .padding(.horizontal, 6 * s)
+        .padding(.vertical, 5 * s)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func queueBody(scale s: CGFloat) -> some View {
+        let items: [TrackRecord] = {
+            if !store.playQueue.isEmpty { return store.playQueue }
+            if !albumTracksFallback.isEmpty { return albumTracksFallback }
+            return Array(store.tracks.prefix(15))
+        }()
+        return VStack(alignment: .leading, spacing: 3 * s) {
+            HStack {
+                Text("ALBUM QUEUE")
+                Spacer()
+                Text("\(items.count) TRK · [B]")
+            }
+            .font(.system(size: max(7, 8.3 * s), weight: .black, design: .monospaced))
+            .foregroundColor(GBDMGPalette.ink)
+            .padding(.bottom, 2 * s)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(GBDMGPalette.ink).frame(height: 1.4)
+            }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2 * s) {
+                    ForEach(Array(items.prefix(24).enumerated()), id: \.element.id) { idx, track in
+                        let isCur = track.id == store.currentTrack?.id
+                        Button(action: {
+                            store.commandBus.playTrack(track, inQueue: items, triggerSwap: false)
+                        }) {
+                            HStack(spacing: 4 * s) {
+                                Text(isCur ? "▶" : String(format: "%02d", idx + 1))
+                                    .foregroundColor(isCur ? GBDMGPalette.bg : GBDMGPalette.mid2)
+                                Text(track.title)
+                                    .foregroundColor(isCur ? GBDMGPalette.bg : GBDMGPalette.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(size: max(7.2, 8.8 * s), weight: isCur ? .black : .bold, design: .monospaced))
+                            .padding(.horizontal, 4 * s)
+                            .padding(.vertical, 2 * s)
+                            .background(isCur ? GBDMGPalette.ink : Color.clear)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(6 * s)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func lyricsBody(scale s: CGFloat) -> some View {
+        let lines = store.parsedLyrics.lines
+        let activeIdx = clock.activeLyricIndex ?? 0
+        return VStack(alignment: .leading, spacing: 3 * s) {
+            HStack {
+                Text("DOT MATRIX LYRICS")
+                Spacer()
+                Text("[B:切屏]")
+            }
+            .font(.system(size: max(7, 8.3 * s), weight: .black, design: .monospaced))
+            .foregroundColor(GBDMGPalette.ink)
+            .padding(.bottom, 2 * s)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(GBDMGPalette.ink).frame(height: 1.4)
+            }
+
+            if lines.isEmpty {
+                Spacer()
+                Text("当前曲目暂无同步歌词")
+                    .font(.system(size: max(7.5, 9.2 * s), weight: .heavy, design: .monospaced))
+                    .foregroundColor(GBDMGPalette.mid2)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Spacer()
+            } else {
+                let start = max(0, activeIdx - 1)
+                let end = min(lines.count - 1, start + 5)
+                VStack(alignment: .leading, spacing: 3.5 * s) {
+                    ForEach(start...end, id: \.self) { i in
+                        let isAct = i == activeIdx
+                        Text(lines[i].text)
+                            .font(.system(size: max(7.2, (isAct ? 9.8 : 8.4) * s), weight: isAct ? .black : .bold, design: .monospaced))
+                            .foregroundColor(isAct ? GBDMGPalette.bg : (abs(i - activeIdx) == 1 ? GBDMGPalette.ink : GBDMGPalette.mid2))
+                            .padding(.horizontal, 4 * s)
+                            .padding(.vertical, 2 * s)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(isAct ? GBDMGPalette.ink : Color.clear)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(6 * s)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func formatDMGClock(_ sec: Double) -> String {
+        let total = max(0, Int(sec.rounded(.down)))
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+/// 8-Bar Olive-Green Stepped Pixel Spectrum (strictly 0 Hz idle baseline when not animating).
+private struct GBDMGSpectrumBarsCanvas: View {
+    let bands: [Float]
+    let isPlaying: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let count = 8
+            let gap: CGFloat = 2.0
+            let stepH: CGFloat = 3.0
+            let barW = max(2, (size.width - gap * CGFloat(count - 1)) / CGFloat(count))
+            let totalRows = max(2, Int(size.height / stepH))
+
+            for i in 0..<count {
+                let level: CGFloat
+                if isPlaying && !bands.isEmpty {
+                    let srcIdx = min(bands.count - 1, (i * bands.count) / count)
+                    level = CGFloat(max(0.14, min(1.0, bands[srcIdx] * 1.18)))
+                } else {
+                    level = 0.16
+                }
+
+                let activeRows = max(1, min(totalRows, Int((CGFloat(totalRows) * level).rounded())))
+                let x = CGFloat(i) * (barW + gap)
+
+                for row in 0..<totalRows {
+                    let y = size.height - CGFloat(row + 1) * stepH
+                    let block = CGRect(x: x, y: y + 0.6, width: barW, height: stepH - 1.0)
+                    if row < activeRows {
+                        // Top segment uses mid2 olive, solid body uses deepest forest ink
+                        let col = (row == activeRows - 1 && activeRows > 2) ? GBDMGPalette.mid2 : GBDMGPalette.ink
+                        ctx.fill(Path(block), with: .color(col))
+                    } else {
+                        // Faint passive LCD unlit pixel grid ghost
+                        ctx.fill(Path(block), with: .color(GBDMGPalette.mid1.opacity(0.75)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct GBDMGPowerLEDIndicator: View {
+    let isPoweredOn: Bool
+    let isPlaying: Bool
+    let diameter: CGFloat
+
+    var body: some View {
+        ZStack {
+            if isPoweredOn {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color(hex: "#ff3b30").opacity(isPlaying ? 0.96 : 0.68),
+                                Color(hex: "#dc2626").opacity(isPlaying ? 0.45 : 0.20),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: diameter * 1.75
+                        )
+                    )
+                    .frame(width: diameter * 3.5, height: diameter * 3.5)
+            }
+            Circle()
+                .fill(isPoweredOn ? Color(hex: "#ff3b30") : Color(hex: "#3d1212"))
+                .overlay(
+                    Circle()
+                        .fill(Color.white.opacity(isPoweredOn ? 0.72 : 0.14))
+                        .frame(width: diameter * 0.34, height: diameter * 0.34)
+                        .offset(x: -diameter * 0.16, y: -diameter * 0.16)
+                )
+                .frame(width: diameter, height: diameter)
+        }
+    }
+}
+
+// ============================================================================
+// 4. Layer 3 Glass Fusion (DMG-01 Dot-Matrix Pixel Grid + Inset Shadow + Glare)
+// ============================================================================
+
+private struct GBDMGScreenGlassFusionLayer: View {
+    var body: some View {
+        ZStack {
+            // Authentic 1989 160×144 passive STN dot-matrix subpixel grid
+            Canvas { ctx, size in
+                let step: CGFloat = 3.0
+                for y in stride(from: 0.0, to: size.height, by: step) {
+                    var line = Path()
+                    line.move(to: CGPoint(x: 0, y: y))
+                    line.addLine(to: CGPoint(x: size.width, y: y))
+                    ctx.stroke(line, with: .color(GBDMGPalette.ink.opacity(0.085)), lineWidth: 0.65)
+                }
+                for x in stride(from: 0.0, to: size.width, by: step) {
+                    var line = Path()
+                    line.move(to: CGPoint(x: x, y: 0))
+                    line.addLine(to: CGPoint(x: x, y: size.height))
+                    ctx.stroke(line, with: .color(GBDMGPalette.ink.opacity(0.065)), lineWidth: 0.55)
+                }
+            }
+
+            // Soft diagonal acrylic screen lens reflection
+            LinearGradient(
+                stops: [
+                    .init(color: Color.white.opacity(0.14), location: 0.0),
+                    .init(color: Color.white.opacity(0.03), location: 0.26),
+                    .init(color: Color.clear, location: 0.45),
+                    .init(color: Color.white.opacity(0.05), location: 0.78),
+                    .init(color: Color.clear, location: 1.0)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            // Signature DMG-01 deep recessed bezel cast shadow along top & left rim
+            Rectangle()
+                .strokeBorder(Color(hex: "#0f380f").opacity(0.45), lineWidth: 2.2)
+                .shadow(color: .black.opacity(0.68), radius: 3.5, x: 1.5, y: 2.5)
+        }
+    }
+}
+
+// ============================================================================
+// 5. Layer 0 Protruding Classic 1989 Gray Game Pak Cartridge (zIndex -1)
+// ============================================================================
+
+private struct GBDMGTopCartridgeView: View {
+    let artwork: NSImage?
+    let albumTitle: String
+    let isInteractive: Bool
+    let onTap: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    init(
+        artwork: NSImage?,
+        albumTitle: String,
+        isInteractive: Bool = true,
+        onTap: @escaping () -> Void = {}
+    ) {
+        self.artwork = artwork
+        self.albumTitle = albumTitle
+        self.isInteractive = isInteractive
+        self.onTap = onTap
+    }
+
+    var body: some View {
+        Button(action: {
+            guard isInteractive else { return }
+            onTap()
+        }) {
+            ZStack {
+                // Classic matte cool-gray 1989 DMG-01 cartridge shell
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#b5b4ac"), Color(hex: "#9b9a92"), Color(hex: "#84837b")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.white.opacity(isHovered ? 0.55 : 0.32), lineWidth: 1)
+                    )
+
+                HStack(spacing: 6) {
+                    cartridgeGrip
+                    HStack(spacing: 5) {
+                        if let artwork {
+                            Image(nsImage: artwork)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 22, height: 22)
+                                .clipShape(RoundedRectangle(cornerRadius: 2.5))
+                        }
+                        Text(albumTitle)
+                            .font(.system(size: 8.8, weight: .black, design: .monospaced))
+                            .foregroundColor(GBDMGPalette.bg)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3.5)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(hex: "#1c241b"))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3.5)
+                            .stroke(Color(hex: "#4b4e48"), lineWidth: 0.8)
+                    )
+                    .cornerRadius(3.5)
+                    cartridgeGrip
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 9)
+            }
+            .shadow(color: .black.opacity(0.28), radius: 5, y: -1)
+            .offset(y: isHovered ? -4 : 0)
+            .animation(.easeOut(duration: 0.16), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .onHover { hovering in
+            let next = hovering && isInteractive
+            if next != isHovered {
+                isHovered = next
+                if next {
+                    NSCursor.pointingHand.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+        }
+        .onChange(of: isInteractive) { _, active in
+            if !active && isHovered {
+                isHovered = false
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                NSCursor.pop()
+            }
+        }
+        .help("点击更换卡带 / 打开曲库 (⌘L)")
+    }
+
+    private var cartridgeGrip: some View {
+        VStack(spacing: 2.5) {
+            ForEach(0..<4, id: \.self) { _ in
+                Capsule().fill(Color.black.opacity(0.28)).frame(width: 14, height: 2)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Lightweight Cached Fallback Plate (Used ONLY when HD PNG isn't provided yet)
+// ============================================================================
+
+private struct GBDMG01FallbackPlateView: View {
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+
+            ZStack {
+                // Iconic 1989 DMG-01 warm-gray brick shell with sweeping bottom-right chamfer
+                UnevenRoundedRectangle(
+                    topLeadingRadius: w * 0.036,
+                    bottomLeadingRadius: w * 0.036,
+                    bottomTrailingRadius: w * 0.19,
+                    topTrailingRadius: w * 0.036,
+                    style: .continuous
+                )
+                .fill(
+                    LinearGradient(
+                        colors: [Color(hex: "#dcdad1"), Color(hex: "#cbc9bf"), Color(hex: "#b9b7ac")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+
+                // Top molded seam grooves & bottom-right 6-slot diagonal speaker grille
+                Canvas { ctx, size in
+                    // Horizontal top groove
+                    var hGroove = Path()
+                    hGroove.move(to: CGPoint(x: 0, y: size.height * 0.048))
+                    hGroove.addLine(to: CGPoint(x: size.width, y: size.height * 0.048))
+                    ctx.stroke(hGroove, with: .color(Color.black.opacity(0.16)), lineWidth: 2)
+
+                    // Left & right top vertical grooves
+                    for xFrac: CGFloat in [0.082, 0.918] {
+                        var vGroove = Path()
+                        vGroove.move(to: CGPoint(x: size.width * xFrac, y: 0))
+                        vGroove.addLine(to: CGPoint(x: size.width * xFrac, y: size.height * 0.048))
+                        ctx.stroke(vGroove, with: .color(Color.black.opacity(0.16)), lineWidth: 2)
+                    }
+
+                    // 6 Diagonal speaker vents in bottom-right corner
+                    let baseX = size.width * 0.68
+                    let baseY = size.height * 0.87
+                    for i in 0..<6 {
+                        let ox = CGFloat(i) * size.width * 0.042
+                        let oy = CGFloat(i) * size.height * 0.012
+                        var slot = Path()
+                        slot.move(to: CGPoint(x: baseX + ox, y: baseY + oy))
+                        slot.addLine(to: CGPoint(x: baseX + ox + size.width * 0.045, y: baseY + oy - size.height * 0.055))
+                        ctx.stroke(slot, with: .color(Color.black.opacity(0.32)), style: StrokeStyle(lineWidth: max(2.2, size.width * 0.011), lineCap: .round))
+                    }
+                }
+
+                // Classic Slate-Gray Screen Lens Bezel with bottom-right chamfer
+                UnevenRoundedRectangle(
+                    topLeadingRadius: w * 0.025,
+                    bottomLeadingRadius: w * 0.025,
+                    bottomTrailingRadius: w * 0.11,
+                    topTrailingRadius: w * 0.025,
+                    style: .continuous
+                )
+                .fill(
+                    LinearGradient(
+                        colors: [Color(hex: "#70747e"), Color(hex: "#585c66")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: w * 0.84, height: h * 0.405)
+                .position(x: w * 0.50, y: h * 0.278)
+
+                // Iconic Magenta & Navy Bezel Top Stripes + DOT MATRIX caption
+                VStack(spacing: 2.5) {
+                    Rectangle().fill(Color(hex: "#8b2458")).frame(width: w * 0.76, height: 2.2)
+                    Rectangle().fill(Color(hex: "#26366d")).frame(width: w * 0.76, height: 2.2)
+                }
+                .position(x: w * 0.50, y: h * 0.102)
+
+                Text("DOT MATRIX WITH STEREO SOUND")
+                    .font(.system(size: max(5.5, w * 0.021), weight: .bold, design: .rounded))
+                    .foregroundColor(Color.white.opacity(0.74))
+                    .padding(.horizontal, 6)
+                    .background(Color(hex: "#676b75"))
+                    .position(x: w * 0.52, y: h * 0.102)
+
+                // Recessed LCD Opening aligned to GBDMG01Layout.screenRect
+                Rectangle()
+                    .fill(GBDMGPalette.bg)
+                    .frame(width: w * 0.546, height: h * 0.296)
+                    .position(x: w * 0.501, y: h * 0.280)
+
+                // Classic Navy Embossed Brand Stamp beneath bezel
+                Text("TAPE BOY™")
+                    .font(.system(size: max(9, w * 0.044), weight: .black, design: .rounded))
+                    .italic()
+                    .foregroundColor(Color(hex: "#253470").opacity(0.85))
+                    .position(x: w * 0.30, y: h * 0.522)
+
+                // Matte Dark-Charcoal Cross D-Pad aligned to GBDMG01Layout
+                ZStack {
+                    RoundedRectangle(cornerRadius: 3).fill(Color(hex: "#23252a"))
+                        .frame(width: w * 0.088, height: h * 0.154)
+                    RoundedRectangle(cornerRadius: 3).fill(Color(hex: "#23252a"))
+                        .frame(width: w * 0.252, height: h * 0.054)
+                    Circle().fill(Color.black.opacity(0.45)).frame(width: w * 0.052, height: w * 0.052)
+                }
+                .position(x: w * 0.216, y: h * 0.683)
+
+                // Signature Burgundy-Magenta B & A Round Buttons aligned to GBDMG01Layout
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color(hex: "#b52562"), Color(hex: "#821844")],
+                            center: .topLeading,
+                            startRadius: 2,
+                            endRadius: w * 0.12
+                        )
+                    )
+                    .frame(width: w * 0.128, height: w * 0.128)
+                    .position(x: w * 0.702, y: h * 0.696)
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color(hex: "#b52562"), Color(hex: "#821844")],
+                            center: .topLeading,
+                            startRadius: 2,
+                            endRadius: w * 0.12
+                        )
+                    )
+                    .frame(width: w * 0.128, height: w * 0.128)
+                    .position(x: w * 0.860, y: h * 0.648)
+
+                // Angled Gray Rubber SELECT & START Pills aligned to GBDMG01Layout
+                Capsule()
+                    .fill(Color(hex: "#6e717a"))
+                    .frame(width: w * 0.124, height: h * 0.022)
+                    .rotationEffect(.degrees(-25))
+                    .position(x: w * 0.374, y: h * 0.820)
+
+                Capsule()
+                    .fill(Color(hex: "#6e717a"))
+                    .frame(width: w * 0.124, height: h * 0.022)
+                    .rotationEffect(.degrees(-25))
+                    .position(x: w * 0.546, y: h * 0.820)
+
+                // Crisp molded plastic shell rim highlight
+                UnevenRoundedRectangle(
+                    topLeadingRadius: w * 0.036,
+                    bottomLeadingRadius: w * 0.036,
+                    bottomTrailingRadius: w * 0.19,
+                    topTrailingRadius: w * 0.036,
+                    style: .continuous
+                )
+                .strokeBorder(Color.white.opacity(0.45), lineWidth: 1.2)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Compact Desktop Mini Handheld Mode (Exact Same Sandwich Coordinates!)
+// ============================================================================
+
+public struct GBDMGMiniHandheldView: View {
+    @ObservedObject var store: TapeAmpStore
+
+    @State private var layout = GBDMG01Layout()
+    @State private var plateImage: NSImage?
+    @State private var screenMode: GBDMGScreenMode = .nowPlaying
+    @State private var loadedAlbumTracks: [TrackRecord] = []
+    @State private var isHovered: Bool = false
+
+    @StateObject private var swapCoordinator: MediaSwapCoordinator
+
+    @MainActor
+    public init(store: TapeAmpStore) {
+        self.store = store
+        self._swapCoordinator = StateObject(wrappedValue: MediaSwapCoordinator())
+    }
+
+    public var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color(red: 0.082, green: 0.085, blue: 0.096).ignoresSafeArea()
+
+            GBDMG01SandwichPlate(
+                store: store,
+                plateImage: plateImage,
+                layout: $layout,
+                screenMode: $screenMode,
+                isVolumeOSDVisible: swapCoordinator.volumeOSDVisible,
+                volumeOSDValue: swapCoordinator.volumeOSDValue,
+                isBootSplashVisible: false,
+                cartridgeOffsetRatio: 0,
+                cartridgeOpacity: 1,
+                albumTracksFallback: loadedAlbumTracks,
+                isCalibrationMode: false,
+                isMiniMode: true,
+                onAdjustVolume: { delta in
+                    let bus = store.commandBus
+                    bus.adjustVolume(delta: delta)
+                    swapCoordinator.showVolumeOSD(bus.volume)
+                },
+                onPreviousTrack: { store.commandBus.previousTrack() },
+                onNextTrack: { store.commandBus.nextTrack() },
+                onToggleEQ: { store.commandBus.openEQ() },
+                onCyclePlaybackMode: { store.commandBus.cycleCombinedPlaybackMode() }
+            )
+            .padding(.top, 24)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+
+            if isHovered {
+                Button(action: { store.commandBus.toggleMiniPlayer() }) {
+                    Image(systemName: "pip.exit")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(6)
+                        .background(Color.black.opacity(0.72))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(8)
+                .help("还原主窗口 (⌘⇧M)")
+            }
+        }
+        .onHover { isHovered = $0 }
+        .onAppear {
+            plateImage = SkinPlateAssetLoader.shared.loadPlate(named: GBDMG01View.plateAssetName)?.image
+        }
+        .onDisappear {
+            swapCoordinator.cancelAll()
+        }
+        .task(id: store.currentTrack?.album) {
+            guard let cur = store.currentTrack else {
+                loadedAlbumTracks = Array(store.tracks.prefix(16))
+                return
+            }
+            let db = store.database
+            let albName = cur.album
+            let artName = cur.effectiveAlbumArtist
+            let fetched = await Task.detached(priority: .userInitiated) {
+                db.fetchTracks(album: albName, albumArtist: artName)
+            }.value
+            loadedAlbumTracks = fetched.isEmpty ? store.playQueue : fetched
+        }
+    }
+}
+
+// ============================================================================
+// 8. 4×4 Bayer Ordered-Dithering 4-Shade Spinach-Green Processor (<0.4 ms!)
+// ============================================================================
+
+private enum GBDMGBayerDitherFilter {
+    /// Bounded per-track in-memory cache (~720 KB max for 24× 88×88 covers) shared by Main & Mini views.
+    @MainActor
+    private static let coverCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 24
+        return c
+    }()
+
+    @MainActor
+    static func cachedImage(forKey key: String) -> NSImage? {
+        coverCache.object(forKey: key as NSString)
+    }
+
+    @MainActor
+    static func storeCachedImage(_ image: NSImage, forKey key: String) {
+        coverCache.setObject(image, forKey: key as NSString)
+    }
+
+    /// Classic 4×4 Bayer ordered dithering threshold matrix normalized to (-0.5 ... +0.5).
+    private static let bayer4x4Normalized: [Float] = {
+        let matrix: [Float] = [
+             0,  8,  2, 10,
+            12,  4, 14,  6,
+             3, 11,  1,  9,
+            15,  7, 13,  5
+        ]
+        return matrix.map { ($0 + 0.5) / 16.0 - 0.5 }
+    }()
+
+    /// 1989 DMG-01 4-shade olive-green RGB LUT (darkest ink -> lightest spinach background):
+    /// 0: #0f380f, 1: #306230, 2: #8bac0f, 3: #9bbc0f
+    private static let paletteR: [UInt8] = [15, 48, 139, 155]
+    private static let paletteG: [UInt8] = [56, 98, 172, 188]
+    private static let paletteB: [UInt8] = [15, 48,  15,  15]
+
+    static func render4ShadeBayerCover(from cg: CGImage, pixelSize: Int = 88) -> CGImage? {
+        let w = pixelSize
+        let h = pixelSize
+        let bytesPerRow = w * 4
+        var buf = [UInt8](repeating: 0, count: h * bytesPerRow)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        return buf.withUnsafeMutableBytes { rawBuf -> CGImage? in
+            guard let baseAddr = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: baseAddr,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return nil
+            }
+
+            // Aspect-fill center crop so non-square artwork renders cleanly at 88×88 without stretching
+            let srcW = CGFloat(cg.width)
+            let srcH = CGFloat(cg.height)
+            let drawRect: CGRect
+            if srcW > 0 && srcH > 0 {
+                let scale = max(CGFloat(w) / srcW, CGFloat(h) / srcH)
+                let scaledW = srcW * scale
+                let scaledH = srcH * scale
+                drawRect = CGRect(
+                    x: (CGFloat(w) - scaledW) * 0.5,
+                    y: (CGFloat(h) - scaledH) * 0.5,
+                    width: scaledW,
+                    height: scaledH
+                )
+            } else {
+                drawRect = CGRect(x: 0, y: 0, width: w, height: h)
+            }
+
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: drawRect)
+
+            // Single-pass zero-allocation 4×4 Bayer ordered dithering into 4 authentic DMG-01 shades
+            let pixels = baseAddr.assumingMemoryBound(to: UInt8.self)
+            let spread: Float = 1.0 / 3.0
+            for y in 0..<h {
+                let rowOffset = y * bytesPerRow
+                let bayerRow = (y & 3) << 2
+                for x in 0..<w {
+                    let idx = rowOffset + (x << 2)
+                    let r = Float(pixels[idx])
+                    let g = Float(pixels[idx + 1])
+                    let b = Float(pixels[idx + 2])
+
+                    // Rec.709 perceptual luminance + crisp DMG contrast curve
+                    let rawLuma = (0.2126 * r + 0.7152 * g + 0.0722 * b) * (1.0 / 255.0)
+                    let contrasted = max(0.0, min(1.0, (rawLuma - 0.5) * 1.16 + 0.5))
+
+                    let threshold = bayer4x4Normalized[bayerRow | (x & 3)]
+                    let dithered = contrasted + threshold * spread
+                    let level = max(0, min(3, Int((dithered * 3.0).rounded())))
+
+                    pixels[idx]     = paletteR[level]
+                    pixels[idx + 1] = paletteG[level]
+                    pixels[idx + 2] = paletteB[level]
+                    pixels[idx + 3] = 255
+                }
+            }
+
+            return ctx.makeImage()
+        }
+    }
+}

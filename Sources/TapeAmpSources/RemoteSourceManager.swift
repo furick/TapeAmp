@@ -75,6 +75,29 @@ public final class RemoteSourceManager: @unchecked Sendable {
         saveConfigs(snapshot)
     }
 
+    /// Idempotently records a remote directory path as indexed in the unified library.
+    @discardableResult
+    public func addIndexedPath(sourceId: String, path: String) -> Bool {
+        lock.lock()
+        guard let idx = configs.firstIndex(where: { $0.id == sourceId }) else {
+            lock.unlock()
+            return false
+        }
+        let added: Bool
+        if configs[idx].indexedPaths.contains(path) {
+            added = false
+        } else {
+            configs[idx].indexedPaths.append(path)
+            added = true
+        }
+        let snapshot = configs
+        lock.unlock()
+        if added {
+            saveConfigs(snapshot)
+        }
+        return added
+    }
+
     public func toggleIndexedPath(sourceId: String, path: String) -> Bool {
         lock.lock()
         guard let idx = configs.firstIndex(where: { $0.id == sourceId }) else {
@@ -122,6 +145,26 @@ public final class RemoteSourceManager: @unchecked Sendable {
         let factory = cloudPluginFactory
         lock.unlock()
         return buildProvider(for: config, cloudFactory: factory)
+    }
+
+    /// Runs a self-contained connection test using this manager's own Keychain store
+    /// and automatically cleans up temporary secrets and newly-created NetFS mounts afterward.
+    public func testConnection(for config: RemoteSourceConfig, secret: String?) async throws -> String {
+        if let secret, !secret.isEmpty {
+            keychain.set(secret, forKey: config.secretKeyRef)
+        }
+        defer {
+            keychain.delete(forKey: config.secretKeyRef)
+        }
+        guard let prov = provider(for: config) else {
+            throw AudioSourceError.protocolError("无法创建音源驱动")
+        }
+        defer {
+            if let netfs = prov as? NetFSMountSource {
+                _ = netfs.unmountIfOwned()
+            }
+        }
+        return try await prov.testConnection()
     }
 
     private func buildProvider(for config: RemoteSourceConfig, cloudFactory: CloudPluginProviderFactory?) -> RemoteSourceProvider? {

@@ -246,19 +246,33 @@ public final class StreamingFolderScanner: @unchecked Sendable {
 
     // MARK: - Remote Low-Bandwidth Range Header-Only Scanner (NAS / Cloud Drives / Object Storage)
 
-    /// Indexes a remote directory into TapeAmp's unified library using ONLY HTTP Range header reads (<=128KB per track),
+    /// Indexes a remote directory into TapeAmp's unified library using ONLY header reads (<=128KB + optional 32KB tail per track),
     /// NEVER downloading full lossless audio files!
     @discardableResult
     public func indexRemoteDirectory(
         provider: RemoteSourceProvider,
         rootPath: String,
-        maxDepth: Int = 3
+        maxDepth: Int = 6,
+        maxTracks: Int? = nil
     ) async throws -> Int {
         var audioEntries: [RemoteEntry] = []
+        var visitedPaths: Set<String> = []
+        let mountedProvider = provider as? MountedFileResolvingProvider
 
         func walk(path: String, depth: Int) async throws {
+            if let limit = maxTracks, audioEntries.count >= limit { return }
+            let visitKey: String
+            if let local = mountedProvider?.resolvedLocalFilePath(forRemotePath: path) {
+                visitKey = URL(fileURLWithPath: local).resolvingSymlinksInPath().path
+            } else {
+                visitKey = path
+            }
+            guard !visitedPaths.contains(visitKey) else { return }
+            visitedPaths.insert(visitKey)
+
             let items = try await provider.listDirectory(path: path)
             for item in items {
+                if let limit = maxTracks, audioEntries.count >= limit { break }
                 if item.isDirectory {
                     if depth < maxDepth {
                         try await walk(path: item.path, depth: depth + 1)
@@ -277,12 +291,19 @@ public final class StreamingFolderScanner: @unchecked Sendable {
 
         for (idx, entry) in audioEntries.enumerated() {
             // If server already gave us rich metadata (Subsonic/Jellyfin/DLNA), zero extra Range requests needed!
-            let meta: AudioTagMetadata
+            var meta: AudioTagMetadata
+            var sidecarCoverFound = false
+            let mountedLocalPath = mountedProvider?.resolvedLocalFilePath(forRemotePath: entry.path)
+
             if let title = entry.title, !title.isEmpty, entry.duration != nil {
+                let fixedTitle = EncodingFixer.repairMojibakeStringIfNeeded(title)
+                let fixedArtist = EncodingFixer.repairMojibakeStringIfNeeded(entry.artist ?? "未知艺术家")
+                let fixedAlbum = EncodingFixer.repairMojibakeStringIfNeeded(entry.album ?? "未知专辑")
                 meta = AudioTagMetadata(
-                    title: title,
-                    artist: entry.artist ?? "未知艺术家",
-                    album: entry.album ?? "未知专辑",
+                    title: fixedTitle.text,
+                    artist: fixedArtist.text,
+                    album: fixedAlbum.text,
+                    encodingRepaired: fixedTitle.wasRepaired || fixedArtist.wasRepaired || fixedAlbum.wasRepaired,
                     sampleRate: 44100,
                     bitDepth: 16,
                     channels: 2,
@@ -290,9 +311,13 @@ public final class StreamingFolderScanner: @unchecked Sendable {
                     formatName: (entry.name as NSString).pathExtension.uppercased()
                 )
             } else {
-                // Range Header-Only read (<=128KB)!
+                // Range Header-Only read (<=128KB head + optional 32KB tail)!
                 if let byteSrc = try? await provider.openByteSource(for: entry) {
-                    meta = await NativeTagReaderWriter.readRemoteHeaderOnly(byteSource: byteSrc, includeArtwork: false)
+                    meta = await NativeTagReaderWriter.readRemoteHeaderOnly(
+                        byteSource: byteSrc,
+                        includeArtwork: false,
+                        pathHint: entry.path
+                    )
                 } else {
                     meta = AudioTagMetadata(
                         title: (entry.name as NSString).deletingPathExtension,
@@ -300,6 +325,16 @@ public final class StreamingFolderScanner: @unchecked Sendable {
                         album: (entry.path as NSString).deletingLastPathComponent,
                         formatName: (entry.name as NSString).pathExtension.uppercased()
                     )
+                }
+            }
+
+            // For mounted SMB/NFS shares, pick up lightweight sidecar `.lrc` lyrics & folder cover presence
+            if let localPath = mountedLocalPath {
+                if let sidecarLrc = LyricsEngine.loadSidecarLyrics(forAudioFilePath: localPath) {
+                    meta.lyrics = LyricsEngine.preferredLyrics(embedded: meta.lyrics, sidecar: sidecarLrc)
+                }
+                if !meta.hasEmbeddedArtwork {
+                    sidecarCoverFound = NativeTagReaderWriter.hasSidecarArtwork(near: URL(fileURLWithPath: localPath))
                 }
             }
 
@@ -330,11 +365,12 @@ public final class StreamingFolderScanner: @unchecked Sendable {
                 fileSize: entry.size ?? 0,
                 modifiedAt: entry.modifiedAt?.timeIntervalSince1970 ?? Date().timeIntervalSince1970,
                 embeddedLyrics: meta.lyrics,
-                hasArtwork: entry.coverURL != nil,
+                hasArtwork: entry.coverURL != nil || meta.hasEmbeddedArtwork || sidecarCoverFound,
                 artworkKey: artKey,
                 encodingRepaired: meta.encodingRepaired,
-                remoteExtraId: entry.extraId,
-                remoteDirectURL: entry.coverURL?.absoluteString ?? entry.directStreamURL?.absoluteString
+                remoteExtraId: entry.extraId ?? entry.directStreamURL?.absoluteString,
+                // Keep remoteDirectURL strictly for artwork cover URLs (never store audio stream URLs here!)
+                remoteDirectURL: entry.coverURL?.absoluteString
             )
 
             batch.append(record)

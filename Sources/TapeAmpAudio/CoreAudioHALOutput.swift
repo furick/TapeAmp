@@ -43,7 +43,7 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
 
         init(ringBytes: Int) {
             self.ringBuffer = pd_ring_create(ringBytes)!
-            self.scratchCapacityBytes = 65536 * 8 // Enough for any CoreAudio buffer size
+            self.scratchCapacityBytes = 65536 * 16 // Enough for multichannel Float64 CoreAudio buffers (zero malloc in IOProc)
             self.scratchPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: scratchCapacityBytes)
         }
 
@@ -242,6 +242,26 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         return cfg
     }
 
+    public var isHardwareRunning: Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        return isRunning && ioProcID != nil && activeDeviceID != kAudioObjectUnknown
+    }
+
+    private func isCoreAudioDeviceActuallyRunning(_ devID: AudioDeviceID) -> Bool {
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunning,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &running) == noErr else {
+            return isRunning
+        }
+        return running != 0
+    }
+
     public func pauseHardware() {
         controlLock.lock()
         defer { controlLock.unlock() }
@@ -251,13 +271,27 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         }
     }
 
-    public func resumeHardware() -> Bool {
+    /// Ensures the active CoreAudio IOProc is genuinely running on hardware.
+    /// Restarts a paused or OS-halted IOProc via `AudioDeviceStart`; returns `false` if no valid
+    /// IOProc exists or restart failed (signaling the caller to run full `configureAndStart`).
+    @discardableResult
+    public func ensureHardwareRunning() -> Bool {
         controlLock.lock()
         defer { controlLock.unlock() }
-        guard !isRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown else { return isRunning }
+        guard let proc = ioProcID, activeDeviceID != kAudioObjectUnknown else {
+            isRunning = false
+            return false
+        }
+        if isRunning && isCoreAudioDeviceActuallyRunning(activeDeviceID) {
+            return true
+        }
         let st = AudioDeviceStart(activeDeviceID, proc)
         isRunning = (st == noErr)
         return isRunning
+    }
+
+    public func resumeHardware() -> Bool {
+        ensureHardwareRunning()
     }
 
     public func stopAndRelease() {
@@ -471,6 +505,9 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
                         sample = p[idx]
+                    case .f64:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
+                        sample = Float(p[idx])
                     }
 
                     if ctx.physicalIsNonInterleaved {
@@ -494,6 +531,10 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
                         let clamped = max(-1.0, min(0.9999999, p[idx]))
                         val32 = Int32(clamped * 2147483647.0)
+                    case .f64:
+                        let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
+                        let clamped = max(-1.0, min(0.9999999995, p[idx]))
+                        val32 = Int32((clamped * 2_147_483_647.0).rounded(.toNearestOrEven))
                     }
 
                     let targetPtr: UnsafeMutableRawPointer = ctx.physicalIsNonInterleaved ? abl[c].mData! : firstBuf.mData!
@@ -527,5 +568,73 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         }
 
         return noErr
+    }
+
+    /// Pure offline frame-packer mirroring the exact bit-exact integer packing paths inside `ioProcCallback`
+    /// (used by automated tests & sandbox benchmarks without touching any CoreAudio hardware).
+    public static func packInterleavedInteger(
+        inputData: Data,
+        inputFormat: AudioSampleFormat,
+        frameCount: Int,
+        channels: Int,
+        physicalBitsPerChannel: Int,
+        physicalBytesPerSample: Int
+    ) -> Data {
+        guard frameCount > 0, channels > 0 else { return Data() }
+        let total = frameCount * channels
+        var out = Data(count: total * physicalBytesPerSample)
+
+        inputData.withUnsafeBytes { rawIn in
+            out.withUnsafeMutableBytes { rawOut in
+                if inputFormat == .s16 && physicalBitsPerChannel == 16 && physicalBytesPerSample == 2 {
+                    memcpy(rawOut.baseAddress!, rawIn.baseAddress!, total * 2)
+                    return
+                }
+                if (inputFormat == .s32 || inputFormat == .dop24) && physicalBitsPerChannel == 32 && physicalBytesPerSample == 4 {
+                    memcpy(rawOut.baseAddress!, rawIn.baseAddress!, total * 4)
+                    return
+                }
+                if (inputFormat == .s32 || inputFormat == .dop24) && physicalBitsPerChannel == 24 && physicalBytesPerSample == 3 {
+                    let src = rawIn.bindMemory(to: Int32.self)
+                    let dst = rawOut.bindMemory(to: UInt8.self)
+                    for i in 0..<total {
+                        let v = UInt32(bitPattern: src[i])
+                        dst[i * 3] = UInt8((v >> 8) & 0xFF)
+                        dst[i * 3 + 1] = UInt8((v >> 16) & 0xFF)
+                        dst[i * 3 + 2] = UInt8((v >> 24) & 0xFF)
+                    }
+                    return
+                }
+
+                for i in 0..<total {
+                    let val32: Int32
+                    switch inputFormat {
+                    case .s16:
+                        val32 = Int32(rawIn.bindMemory(to: Int16.self)[i]) << 16
+                    case .s32, .dop24:
+                        val32 = rawIn.bindMemory(to: Int32.self)[i]
+                    case .f32:
+                        let c = max(-1.0, min(0.9999999, rawIn.bindMemory(to: Float.self)[i]))
+                        val32 = Int32(c * 2_147_483_647.0)
+                    case .f64:
+                        let c = max(-1.0, min(0.9999999995, rawIn.bindMemory(to: Double.self)[i]))
+                        val32 = Int32((c * 2_147_483_647.0).rounded(.toNearestOrEven))
+                    }
+
+                    if physicalBytesPerSample == 4 {
+                        rawOut.bindMemory(to: Int32.self)[i] = val32
+                    } else if physicalBytesPerSample == 3 {
+                        let u = UInt32(bitPattern: val32)
+                        let dst = rawOut.bindMemory(to: UInt8.self)
+                        dst[i * 3] = UInt8((u >> 8) & 0xFF)
+                        dst[i * 3 + 1] = UInt8((u >> 16) & 0xFF)
+                        dst[i * 3 + 2] = UInt8((u >> 24) & 0xFF)
+                    } else if physicalBytesPerSample == 2 {
+                        rawOut.bindMemory(to: Int16.self)[i] = Int16(truncatingIfNeeded: val32 >> 16)
+                    }
+                }
+            }
+        }
+        return out
     }
 }

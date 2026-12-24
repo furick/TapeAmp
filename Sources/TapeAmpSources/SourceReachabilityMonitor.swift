@@ -99,40 +99,86 @@ public final class SourceReachabilityMonitor: @unchecked Sendable {
             return isNetworkSatisfied ? .online : .offline
 
         case .smb, .nfs:
-            // Check already mounted /Volumes path first (instant 0ms)
-            if let url = URL(string: config.endpointURL), !url.lastPathComponent.isEmpty {
-                let candidate = "/Volumes/\(url.lastPathComponent)"
-                if FileManager.default.fileExists(atPath: candidate) {
+            if config.endpointURL.hasPrefix("/") {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: config.endpointURL, isDirectory: &isDir),
+                   isDir.boolValue,
+                   (try? FileManager.default.contentsOfDirectory(atPath: config.endpointURL)) != nil {
                     return .online
                 }
+                return .offline
             }
-            let targetHost = resolveHost(config: config)
-            let targetPort = config.port > 0 ? config.port : (config.kind == .smb ? 445 : 2049)
-            guard !targetHost.isEmpty else { return .offline }
-            return await tcpReachable(host: targetHost, port: UInt16(clamping: targetPort), timeoutSeconds: 1.5) ? .online : .offline
+            let endpoint = Self.resolveProbeEndpoint(for: config)
+            guard !endpoint.host.isEmpty else { return .offline }
+            return await quickTCPProbe(host: endpoint.host, port: UInt16(clamping: endpoint.port), timeoutSeconds: 1.5) ? .online : .offline
 
         case .sftp:
-            let targetHost = resolveHost(config: config)
-            let targetPort = config.port > 0 ? config.port : 22
-            guard !targetHost.isEmpty else { return .offline }
-            return await tcpReachable(host: targetHost, port: UInt16(clamping: targetPort), timeoutSeconds: 1.5) ? .online : .offline
+            let endpoint = Self.resolveProbeEndpoint(for: config)
+            guard !endpoint.host.isEmpty else { return .offline }
+            return await quickTCPProbe(host: endpoint.host, port: UInt16(clamping: endpoint.port), timeoutSeconds: 1.5) ? .online : .offline
 
         case .webdav, .subsonic, .jellyfin, .openlist, .s3, .dlna:
-            guard let url = URL(string: config.endpointURL), let host = url.host, !host.isEmpty else {
-                let targetHost = resolveHost(config: config)
-                if targetHost.isEmpty { return .offline }
-                let p = config.port > 0 ? config.port : 80
-                return await tcpReachable(host: targetHost, port: UInt16(clamping: p), timeoutSeconds: 1.5) ? .online : .offline
-            }
-            let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
-            return await tcpReachable(host: host, port: UInt16(clamping: port), timeoutSeconds: 1.5) ? .online : .offline
+            let endpoint = Self.resolveProbeEndpoint(for: config)
+            guard !endpoint.host.isEmpty else { return .offline }
+            return await quickTCPProbe(host: endpoint.host, port: UInt16(clamping: endpoint.port), timeoutSeconds: 1.5) ? .online : .offline
         }
     }
 
-    private func resolveHost(config: RemoteSourceConfig) -> String {
-        if !config.host.isEmpty { return config.host }
-        if let url = URL(string: config.endpointURL), let h = url.host { return h }
-        return ""
+    /// Pure host & port resolver (unit-testable):
+    /// Always prefers `endpointURL` for URL-based protocols (SMB/NFS/WebDAV/Subsonic/etc.) so legacy
+    /// stale SFTP defaults (`host="192.168.1.10"`, `port=22`) never hijack reachability probes!
+    public static func resolveProbeEndpoint(for config: RemoteSourceConfig) -> (host: String, port: Int) {
+        switch config.kind {
+        case .smb, .nfs:
+            if let parsed = try? NetFSMountSource.parseEndpoint(config.endpointURL, kind: config.kind),
+               !parsed.isLocalPath,
+               !parsed.host.isEmpty {
+                let defaultPort = (config.kind == .smb ? 445 : 2049)
+                return (parsed.host, parsed.port ?? defaultPort)
+            }
+            let fallbackHost = extractHostFromURL(config.endpointURL) ?? config.host
+            let defaultPort = (config.kind == .smb ? 445 : 2049)
+            let explicitPort = extractPortFromURL(config.endpointURL)
+            // Ignore legacy leaked default port 22 from AddRemoteSourceSheet on SMB/NFS
+            let resolvedPort = explicitPort ?? ((config.port > 0 && config.port != 22) ? config.port : defaultPort)
+            return (fallbackHost, resolvedPort)
+
+        case .sftp:
+            let host = !config.host.isEmpty ? config.host : (extractHostFromURL(config.endpointURL) ?? "")
+            let port = config.port > 0 ? config.port : 22
+            return (host, port)
+
+        case .webdav, .subsonic, .jellyfin, .openlist, .s3, .dlna:
+            if let url = URL(string: config.endpointURL), let host = url.host, !host.isEmpty {
+                let defaultPort = (url.scheme?.lowercased() == "https" ? 443 : 80)
+                return (host, url.port ?? defaultPort)
+            }
+            let fallbackHost = extractHostFromURL(config.endpointURL) ?? config.host
+            let fallbackPort = config.port > 0 ? config.port : 80
+            return (fallbackHost, fallbackPort)
+
+        case .cloudPlugin:
+            return ("", 443)
+        }
+    }
+
+    private static func extractHostFromURL(_ raw: String) -> String? {
+        if let url = URL(string: raw), let h = url.host, !h.isEmpty { return h }
+        guard let range = raw.range(of: "://") else { return nil }
+        let after = raw[range.upperBound...]
+        let authority = after.split(separator: "/").first.map(String.init) ?? ""
+        let hostPort = authority.split(separator: "@").last.map(String.init) ?? authority
+        let host = hostPort.split(separator: ":").first.map(String.init) ?? ""
+        return host.isEmpty ? nil : host
+    }
+
+    private static func extractPortFromURL(_ raw: String) -> Int? {
+        if let url = URL(string: raw), let p = url.port { return p }
+        return nil
+    }
+
+    public func quickTCPProbe(host: String, port: UInt16, timeoutSeconds: Double = 1.5) async -> Bool {
+        await tcpReachable(host: host, port: port, timeoutSeconds: timeoutSeconds)
     }
 
     private func tcpReachable(host: String, port: UInt16, timeoutSeconds: Double) async -> Bool {
@@ -162,7 +208,7 @@ public final class SourceReachabilityMonitor: @unchecked Sendable {
                 switch state {
                 case .ready:
                     box.finish(true)
-                case .failed, .cancelled:
+                case .waiting, .failed, .cancelled:
                     box.finish(false)
                 default:
                     break

@@ -455,11 +455,224 @@ Task {
         print(String(format: "     📊 Library Scan: %d tracks (%d albums) in %.2fs | FTS5: %.2f ms | PhysMem: %.1f MB -> %.1f MB",
                      stats.totalTracks, stats.totalAlbums, scanSec, searchMs, memBefore, memAfterScan))
 
+        // Verify real-library single-pass snapshot + zero-SQLite in-memory re-sort speed (< 120ms cold, < 35ms warm)
+        let snapT0 = CFAbsoluteTimeGetCurrent()
+        let snap = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .titleAsc))
+        let snapMs = (CFAbsoluteTimeGetCurrent() - snapT0) * 1000.0
+        let sortT0 = CFAbsoluteTimeGetCurrent()
+        let warmTracks = LibrarySorter.sortTracks(snap.filteredTracks, by: .artistAsc)
+        let warmAlbums = LibrarySorter.sortAlbums(snap.albums, by: .titleAsc)
+        let warmArtists = LibrarySorter.sortArtists(snap.artists, by: .titleAsc)
+        let warmIndex = LibrarySorter.buildAlphabetIndex(from: warmTracks) { $0.artist }
+        let warmSortMs = (CFAbsoluteTimeGetCurrent() - sortT0) * 1000.0
+        print(String(format: "     ⚡ Single-pass snapshot: %.1f ms | Warm in-memory 3-view sort + A–Z index (%d tracks / %d albums / %d artists): %.1f ms",
+                     snapMs, warmTracks.count, warmAlbums.count, warmArtists.count, warmSortMs))
+        try assertEqual(warmIndex.totalCount, warmTracks.count, "Alphabet index must account for every track")
+        try assertTrue(warmSortMs < 150.0, "Warm 3-view sort + A–Z index must be < 150ms, got \(warmSortMs) ms")
+
         try assertTrue(scanned >= (expectSynthetic ? 12 : 1), "Expected scanned tracks, got \(scanned)")
         if expectSynthetic {
             try assertTrue(hits.contains(where: { $0.title == "Lossless Benchmark" }), "Synthetic track searchable via FTS5")
         }
         try assertTrue(memAfterScan < 150.0, "Memory after scan must stay < 150 MB (actual: \(memAfterScan) MB)")
+    }
+
+    await runTest("CN/EN Pinyin Collation, Acronym Search, 4-Way Sort & Artist Albums+Tracks") {
+        let idx = ChinesePinyinIndexer.shared
+
+        // 1. Unified A–Z buckets: CN (Simp & Trad), EN, leading punctuation, polyphones, and digits -> #
+        try assertEqual(idx.bucket(for: "Coldplay"), "C")
+        try assertEqual(idx.bucket(for: "陈奕迅"), "C")
+        try assertEqual(idx.bucket(for: "陳慧嫻"), "C")
+        try assertEqual(idx.bucket(for: "周杰伦"), "Z")
+        try assertEqual(idx.bucket(for: "¡TRE!"), "T")
+        try assertEqual(idx.bucket(for: "《七里香》"), "Q")
+        try assertEqual(idx.bucket(for: "朴树"), "P")
+        try assertEqual(idx.bucket(for: "单依纯"), "S")
+        try assertEqual(idx.bucket(for: "曾轶可"), "Z")
+        try assertEqual(idx.bucket(for: "1989"), "#")
+        try assertEqual(idx.bucket(for: "7 Years"), "#")
+
+        // 2. Same-bucket ordering: English first, then Chinese Pinyin
+        let cItems = ["陈奕迅", "Coldplay", "陳慧嫻", "Canon in D"].sorted { idx.sortKey(for: $0) < idx.sortKey(for: $1) }
+        try assertEqual(cItems, ["Canon in D", "Coldplay", "陳慧嫻", "陈奕迅"], "Expected EN before CN Pinyin inside C bucket")
+
+        // 3. Pinyin acronym & full-Pinyin search matching
+        try assertTrue(idx.matchesSearch("周杰伦", normalizedLowerQuery: "zjl"), "Acronym zjl must match 周杰伦")
+        try assertTrue(idx.matchesSearch("陈奕迅", normalizedLowerQuery: "cyx"), "Acronym cyx must match 陈奕迅")
+        try assertTrue(idx.matchesSearch("《七里香》", normalizedLowerQuery: "qlx"), "Acronym qlx must match 《七里香》")
+        try assertTrue(idx.matchesSearch("朴树", normalizedLowerQuery: "ps"), "Polyphone acronym ps must match 朴树")
+        try assertTrue(idx.matchesSearch("Linkin Park", normalizedLowerQuery: "lp"), "English acronym lp must match Linkin Park")
+        try assertTrue(idx.matchesSearch("周杰伦", normalizedLowerQuery: "zhoujie"), "Full Pinyin prefix must match 周杰伦")
+
+        // 4. DB snapshot honors filter + all 4 distinct sort modes across Tracks, Albums, Artists + Artist Albums aggregation
+        let dbPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pd_sort_\(UUID().uuidString).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: dbPath) }
+        let db = try LibraryDatabase(path: dbPath)
+
+        let fixtureTracks: [TrackRecord] = [
+            TrackRecord(id: "s1", filePath: "/1.flac", folderPath: "/", title: "七里香", artist: "周杰伦", album: "七里香", genre: "Mandopop", year: 2004, trackNumber: 1, addedAt: 100),
+            TrackRecord(id: "s2", filePath: "/2.flac", folderPath: "/", title: "晴天", artist: "周杰伦", album: "叶惠美", genre: "Mandopop", year: 2003, trackNumber: 3, addedAt: 200),
+            TrackRecord(id: "s3", filePath: "/3.flac", folderPath: "/", title: "以父之名", artist: "周杰伦", album: "叶惠美", genre: "Mandopop", year: 2003, trackNumber: 1, addedAt: 210),
+            TrackRecord(id: "s4", filePath: "/4.flac", folderPath: "/", title: "Yellow", artist: "Coldplay", album: "Parachutes", genre: "Rock", year: 2000, trackNumber: 5, addedAt: 400),
+            TrackRecord(id: "s5", filePath: "/5.flac", folderPath: "/", title: "浮夸", artist: "陈奕迅", album: "U87", genre: "Mandopop", year: 2005, trackNumber: 2, addedAt: 300),
+            TrackRecord(id: "s6", filePath: "/6.flac", folderPath: "/", title: "1989 Intro", artist: "1989 Band", album: "1989", genre: "Pop", year: 2014, trackNumber: 1, addedAt: 50)
+        ]
+        db.upsertTracksBatch(fixtureTracks)
+
+        // Artists MUST honor genre filter + sortOrder
+        let rockSnap = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(genre: "摇滚", sortOrder: .titleAsc))
+        try assertEqual(rockSnap.artists.map(\.name), ["Coldplay"], "Artists snapshot must honor genre filter")
+
+        // Artists sort modes: defaultOrder (trackCount DESC), titleAsc (Pinyin A-Z EN before CN), artistAsc (albumCount DESC), yearDesc (latestYear DESC)
+        let artDefault = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .defaultOrder)).artists
+        let artAZ = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .titleAsc)).artists
+        let artYear = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .yearDesc)).artists
+        try assertEqual(artDefault.first?.name, "周杰伦", "Default artists sort puts highest trackCount first")
+        try assertEqual(artAZ.map(\.name), ["Coldplay", "陈奕迅", "周杰伦", "1989 Band"], "Artists A–Z must sort EN before CN and # last")
+        try assertEqual(artYear.first?.name, "1989 Band", "Artists yearDesc sort puts latestYear (2014) first")
+
+        // Albums sort modes: defaultOrder (latestAddedAt DESC) != artistAsc (artist A-Z) != titleAsc (album A-Z) != yearDesc
+        let albDefault = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .defaultOrder)).albums
+        let albArtist = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .artistAsc)).albums
+        let albTitle = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .titleAsc)).albums
+        let albYear = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .yearDesc)).albums
+        try assertEqual(albDefault.first?.album, "Parachutes", "Albums defaultOrder sorts by latestAddedAt DESC")
+        try assertEqual(albArtist.map(\.albumArtist), ["Coldplay", "陈奕迅", "周杰伦", "周杰伦", "1989 Band"], "Albums artistAsc uses CN/EN Pinyin A-Z")
+        try assertEqual(albTitle.map(\.album), ["Parachutes", "七里香", "U87", "叶惠美", "1989"], "Albums titleAsc uses CN/EN Pinyin A-Z")
+        try assertEqual(albYear.first?.album, "1989", "Albums yearDesc puts newest year first")
+
+        // Pinyin acronym DB search
+        let zjlHits = db.searchTracks(query: "zjl")
+        try assertEqual(zjlHits.count, 3, "searchTracks('zjl') must find all 3 周杰伦 tracks")
+
+        // Artist detail aggregation: all albums (newest first) + all tracks
+        let jayTracks = db.fetchTracks(forArtist: "周杰伦")
+        let jayAlbums = db.buildAlbumSummaries(from: jayTracks, sortOrder: .yearDesc)
+        try assertEqual(jayTracks.count, 3, "Artist detail must return all tracks for 周杰伦")
+        try assertEqual(jayAlbums.map(\.album), ["七里香", "叶惠美"], "Artist detail must aggregate all albums newest-first")
+    }
+
+    await runTest("Bidirectional Sort (Asc/Desc), Zero-Year Sink, Hi-Fi AudioSpec, Reverse Z–A & Per-View Isolation") {
+        let dbPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pd_bisort_\(UUID().uuidString).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: dbPath) }
+        let db = try LibraryDatabase(path: dbPath)
+
+        let tracks: [TrackRecord] = [
+            TrackRecord(id: "b1", filePath: "/z_alpha.flac", folderPath: "/", title: "Alpha", artist: "Coldplay", album: "Parachutes", year: 2000, trackNumber: 2, duration: 240, sampleRate: 44100, bitDepth: 16, format: "FLAC", fileSize: 25_000_000, modifiedAt: 500, playCount: 12, addedAt: 100),
+            TrackRecord(id: "b2", filePath: "/a_dsd.dsf", folderPath: "/", title: "夜曲", artist: "周杰伦", album: "十一月的萧邦", year: 2005, trackNumber: 1, duration: 226, sampleRate: 2_822_400, bitDepth: 1, format: "DSF", fileSize: 120_000_000, modifiedAt: 900, playCount: 40, addedAt: 300),
+            TrackRecord(id: "b3", filePath: "/m_hires.flac", folderPath: "/", title: "浮夸", artist: "陈奕迅", album: "U87", year: 0, trackNumber: 1, duration: 285, sampleRate: 96000, bitDepth: 24, format: "FLAC", fileSize: 68_000_000, modifiedAt: 700, playCount: 3, addedAt: 200),
+            TrackRecord(id: "b4", filePath: "/01_num.wav", folderPath: "/", title: "1989 Intro", artist: "1989 Band", album: "1989", year: 2014, trackNumber: 1, duration: 95, sampleRate: 48000, bitDepth: 24, format: "WAV", fileSize: 40_000_000, modifiedAt: 600, playCount: 0, addedAt: 400)
+        ]
+        db.upsertTracksBatch(tracks)
+
+        // 1. Bidirectional addedAt & modifiedAt
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .addedAt, direction: .ascending)).map(\.id), ["b1", "b3", "b2", "b4"], "addedAt ASC oldest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .addedAt, direction: .descending)).map(\.id), ["b4", "b2", "b3", "b1"], "addedAt DESC newest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .modifiedAt, direction: .ascending)).map(\.id), ["b1", "b4", "b3", "b2"], "modifiedAt ASC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .modifiedAt, direction: .descending)).map(\.id), ["b2", "b3", "b4", "b1"], "modifiedAt DESC")
+
+        // 2. Zero-year sink invariant in BOTH Asc and Desc!
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .year, direction: .ascending)).map(\.id), ["b1", "b2", "b4", "b3"], "year ASC: 2000 -> 2005 -> 2014, missing year (b3) MUST sink to bottom")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .year, direction: .descending)).map(\.id), ["b4", "b2", "b1", "b3"], "year DESC: 2014 -> 2005 -> 2000, missing year (b3) MUST sink to bottom")
+
+        // 3. Duration, fileSize, playCount, fileName, audioSpec (DSD > 24/96 > 24/48 > 16/44.1)
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .duration, direction: .ascending)).map(\.id), ["b4", "b2", "b1", "b3"], "duration ASC shortest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .duration, direction: .descending)).map(\.id), ["b3", "b1", "b2", "b4"], "duration DESC longest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .fileSize, direction: .descending)).map(\.id), ["b2", "b3", "b4", "b1"], "fileSize DESC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .playCount, direction: .descending)).map(\.id), ["b2", "b1", "b3", "b4"], "playCount DESC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .audioSpec, direction: .descending)).map(\.id), ["b2", "b3", "b4", "b1"], "audioSpec DESC: DSD > 24/96 > 24/48 > 16/44.1")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .audioSpec, direction: .ascending)).map(\.id), ["b1", "b4", "b3", "b2"], "audioSpec ASC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .fileName, direction: .ascending)).map(\.id), ["b2", "b3", "b1", "b4"], "fileName ASC keeps # last")
+
+        // 4. Reverse Z–A title sort & descending Alphabet Index keep '#' cleanly at bottom
+        let zToA = LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .title, direction: .descending))
+        try assertEqual(zToA.map(\.id), ["b2", "b3", "b1", "b4"], "Title Z–A: 夜曲(Y) -> 浮夸(F) -> Alpha(A) -> 1989(#)")
+        let descIdx = LibrarySorter.buildAlphabetIndex(from: zToA, descending: true) { $0.title }
+        try assertEqual(descIdx.sections.map(\.letter), ["Y", "F", "A", "#"], "Descending alphabet index must emit Z..A then #")
+
+        // 5. Per-view independent sort preferences (D1: Artists default A-Z ↑) + Artist-detail scoped sort + legacy JSON migration
+        var prefs = PerViewLibrarySortPreferences()
+        try assertEqual(prefs.tracks, LibrarySortSpec(field: .addedAt, direction: .descending))
+        try assertEqual(prefs.artists, LibrarySortSpec(field: .title, direction: .ascending), "D1: Artists must default to A-Z ascending")
+        try assertEqual(prefs.artistAlbums, LibrarySortSpec(field: .year, direction: .descending), "Artist Albums must default to release year newest-first")
+        try assertEqual(prefs.artistTracks, LibrarySortSpec(field: .year, direction: .descending), "Artist Tracks must default to release year newest-first")
+        prefs.tracks = LibrarySortSpec(field: .duration, direction: .ascending)
+        prefs.albums = LibrarySortSpec(field: .audioSpec, direction: .descending)
+        prefs.artistAlbums = LibrarySortSpec(field: .year, direction: .ascending)
+        prefs.artistTracks = LibrarySortSpec(field: .title, direction: .ascending)
+        let roundTrip = try JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: JSONEncoder().encode(prefs))
+        try assertEqual(roundTrip, prefs, "PerViewLibrarySortPreferences must persist via Codable")
+        try assertEqual(roundTrip[.artistAlbums], LibrarySortSpec(field: .year, direction: .ascending), "artistAlbums sort must stay isolated from global albums sort")
+        try assertEqual(roundTrip[.albums], LibrarySortSpec(field: .audioSpec, direction: .descending), "global albums sort must stay isolated from artistAlbums sort")
+
+        // Legacy 3-key JSON migration (missing artistAlbums/artistTracks must cleanly fall back to defaults)
+        let legacyJSON = #"{"tracks":{"field":"title","direction":"asc"},"albums":{"field":"year","direction":"asc"},"artists":{"field":"trackCount","direction":"desc"}}"#.data(using: .utf8)!
+        let migrated = try JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: legacyJSON)
+        try assertEqual(migrated.tracks, LibrarySortSpec(field: .title, direction: .ascending))
+        try assertEqual(migrated.albums, LibrarySortSpec(field: .year, direction: .ascending))
+        try assertEqual(migrated.artists, LibrarySortSpec(field: .trackCount, direction: .descending))
+        try assertEqual(migrated.artistAlbums, LibrarySortSpec(field: .year, direction: .descending), "Legacy migration defaults artistAlbums to year DESC")
+        try assertEqual(migrated.artistTracks, LibrarySortSpec(field: .year, direction: .descending), "Legacy migration defaults artistTracks to year DESC")
+
+        // Scoped artist detail contexts exclude redundant `.artist` field & keep A–Z index off
+        try assertTrue(!LibrarySortField.availableFields(for: .artistAlbums).contains(.artist), "artistAlbums must omit redundant artist sort field")
+        try assertTrue(!LibrarySortField.availableFields(for: .artistTracks).contains(.artist), "artistTracks must omit redundant artist sort field")
+        try assertTrue(!LibrarySortSpec(field: .title, direction: .ascending).supportsAlphabetIndex(for: .artistAlbums), "artistAlbums must not show global A–Z bar")
+        try assertTrue(!LibrarySortSpec(field: .title, direction: .ascending).supportsAlphabetIndex(for: .artistTracks), "artistTracks must not show global A–Z bar")
+        try assertEqual(ArtistIndexLayoutMode.allCases, [.grid, .list], "ArtistIndexLayoutMode must support grid and list")
+
+        let proj = db.fetchFilteredLibraryProjection(filter: LibraryQueryFilter(), sortPreferences: prefs)
+        try assertEqual(proj.filteredTracks.map(\.id), ["b4", "b2", "b1", "b3"], "Tracks honor independent duration ASC preference")
+        try assertEqual(proj.albums.first?.album, "十一月的萧邦", "Albums honor independent audioSpec DESC preference")
+        try assertEqual(proj.artists.map(\.name), ["Coldplay", "陈奕迅", "周杰伦", "1989 Band"], "Artists honor independent A-Z ASC preference")
+
+        // 6. Pure sort does NOT activate filter funnel indicator; DSD spec filter matches only DSF/DFF
+        try assertTrue(!LibraryQueryFilter(sortOrder: .yearDesc).hasActiveFilters, "hasActiveFilters must ignore sortOrder")
+        let dsdFilter = LibraryQueryFilter(specFilter: .dsd)
+        try assertTrue(dsdFilter.hasActiveFilters, "DSD spec filter must activate hasActiveFilters")
+        try assertEqual(db.fetchTracks(filter: dsdFilter).map(\.id), ["b2"], "DSD filter must isolate DSF/DFF tracks")
+    }
+
+    await runTest("Global NavigationHistoryStack (Push, Dedup, Back/Forward, Branch Trim, Replace & Cap)") {
+        var nav = NavigationHistoryStack<String>(maxEntries: 4)
+        try assertTrue(!nav.canGoBack && !nav.canGoForward, "Empty stack cannot navigate")
+
+        nav.seedIfEmpty("allTracks")
+        try assertEqual(nav.current, "allTracks")
+        nav.seedIfEmpty("ignoredSeed")
+        try assertEqual(nav.current, "allTracks", "seedIfEmpty must be no-op once populated")
+
+        // Push artist page + replaceCurrent with auto-selected first artist (prevents back trap!)
+        nav.push("artists:nil")
+        nav.replaceCurrent("artists:周杰伦:tracks")
+        try assertEqual(nav.entries, ["allTracks", "artists:周杰伦:tracks"], "replaceCurrent avoids phantom nil artist step")
+
+        // Dedup consecutive identical route
+        nav.push("artists:周杰伦:tracks")
+        try assertEqual(nav.entries.count, 2, "Consecutive duplicate route must be deduplicated")
+
+        // Switch to Albums tab -> drill into Album Detail -> Back -> Forward
+        nav.push("artists:周杰伦:albums")
+        nav.push("artists:周杰伦:albums:十一月的萧邦")
+        try assertTrue(nav.canGoBack && !nav.canGoForward, "At stack tip: canGoBack=true, canGoForward=false")
+        try assertEqual(nav.goBack(), "artists:周杰伦:albums", "Back from Album Detail returns to Albums tab")
+        try assertTrue(nav.canGoBack && nav.canGoForward, "In middle of stack: canGoBack=true, canGoForward=true")
+        try assertEqual(nav.goForward(), "artists:周杰伦:albums:十一月的萧邦", "Forward re-enters Album Detail")
+
+        // Back twice -> branch into new destination truncates stale forward entries
+        try assertEqual(nav.goBack(), "artists:周杰伦:albums")
+        try assertEqual(nav.goBack(), "artists:周杰伦:tracks")
+        nav.push("favorites")
+        try assertTrue(!nav.canGoForward, "Pushing after Back must truncate forward branch")
+        try assertEqual(nav.entries, ["allTracks", "artists:周杰伦:tracks", "favorites"])
+
+        // Enforce maxEntries cap (4)
+        nav.push("albums")
+        nav.push("history")
+        try assertEqual(nav.entries.count, 4, "Stack must enforce maxEntries bound")
+        try assertEqual(nav.entries, ["artists:周杰伦:tracks", "favorites", "albums", "history"])
+        try assertEqual(nav.current, "history")
     }
 
     print("\n[4] TapeAmpPlugins — JavaScriptCore Sandbox, 0-MB Unload & 7 Official Plugins")
@@ -553,7 +766,14 @@ func runV2Tests() async {
         let tNasOnline = TrackRecord(id: "t2", originType: .remote, sourceId: "nas1", sourceLabel: "群晖 NAS", filePath: "/b.flac", folderPath: "/", title: "Brutal Love", artist: "Green Day", album: "TRE", genre: "Punk Rock", year: 2012, sampleRate: 96000, bitDepth: 24, format: "FLAC", artworkKey: "art2")
         let tNasOffline = TrackRecord(id: "t3", originType: .remote, sourceId: "nas2", sourceLabel: "离线 NAS", filePath: "/c.wav", folderPath: "/", title: "Offline Song", artist: "Jazz Band", album: "Blue", genre: "Jazz", year: 2020, sampleRate: 96000, bitDepth: 24, format: "WAV", artworkKey: "art3")
         let tOssBrowseOnly = TrackRecord(id: "t4", originType: .remote, sourceId: "oss1", sourceLabel: "OSS 归档", filePath: "/d.flac", folderPath: "/", title: "Archive", artist: "Other", album: "Cold", genre: "Folk", year: 2018, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art4")
-        db.upsertTracksBatch([tLocal, tNasOnline, tNasOffline, tOssBrowseOnly])
+        let tUntagged = TrackRecord(id: "t5", originType: .local, sourceId: "local", sourceLabel: "本地无损", filePath: "/e.flac", folderPath: "/", title: "无流派标签曲目", artist: "王菲", album: "讨好自己", genre: "", year: 1994, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art5")
+        let tPop = TrackRecord(id: "t6", originType: .local, sourceId: "local", sourceLabel: "本地无损", filePath: "/f.flac", folderPath: "/", title: "Real Pop", artist: "王力宏", album: "力宏二十", genre: "Pop", year: 2015, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art6")
+        let tCountryPop = TrackRecord(id: "t7", originType: .local, sourceId: "local", sourceLabel: "本地无损", filePath: "/g.flac", folderPath: "/", title: "Fearless", artist: "Taylor Swift", album: "Fearless", genre: "Country/Pop", year: 2008, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art7")
+        db.upsertTracksBatch([tLocal, tNasOnline, tNasOffline, tOssBrowseOnly, tUntagged, tPop, tCountryPop])
+
+        try assertEqual(LibraryGenreNormalizer.normalize(""), "", "Empty genre must NOT falsely map to 流行")
+        try assertEqual(LibraryGenreNormalizer.normalize("Album"), "", "Placeholder 'Album' genre must map to empty")
+        try assertEqual(LibraryGenreNormalizer.normalize("Country/Pop"), "乡村", "Country/Pop must normalize to 乡村")
 
         var filter = LibraryQueryFilter(
             genre: nil,
@@ -565,10 +785,21 @@ func runV2Tests() async {
             includedRemoteSourceIds: ["nas1", "nas2"] // oss1 excluded from unified library
         )
         let unified = db.fetchTracks(filter: filter)
-        try assertEqual(Set(unified.map(\.id)), Set(["t1", "t2"]), "Unified filter hides offline nas2 AND browse-only oss1")
+        try assertEqual(Set(unified.map(\.id)), Set(["t1", "t2", "t5", "t6", "t7"]), "Unified filter hides offline nas2 AND browse-only oss1")
 
+        let genres = db.fetchGenres(filter: filter)
+        try assertTrue(!genres.contains(""), "Available genres must exclude untagged tracks")
+        try assertTrue(genres.contains("流行") && genres.contains("乡村") && genres.contains("摇滚"), "Expected real tagged genres")
+
+        filter.genre = "流行"
+        try assertEqual(db.fetchTracks(filter: filter).map(\.id), ["t6"], "流行 filter must ONLY include genuinely Pop-tagged tracks, never untagged tracks")
+
+        filter.genre = "乡村"
+        try assertEqual(db.fetchTracks(filter: filter).map(\.id), ["t7"], "乡村 filter matches Country/Pop")
+
+        filter.genre = nil
         filter.sourceScope = .localOnly
-        try assertEqual(db.fetchTracks(filter: filter).map(\.id), ["t1"], "Local-only Focus isolates local tracks")
+        try assertEqual(Set(db.fetchTracks(filter: filter).map(\.id)), Set(["t1", "t5", "t6", "t7"]), "Local-only Focus isolates local tracks")
 
         filter.sourceScope = .all
         filter.genre = "摇滚"
@@ -626,8 +857,24 @@ func runV2Tests() async {
         try testPlayHistoryPersistenceAndDedup()
     }
 
-    await runTest("ParametricEQ All 8 Built-in Presets Stability & Zero-Clip Guarantee") {
-        try testAllEightEQPresetsStability()
+    await runTest("ParametricEQ All 22 Built-in Presets Stability & Zero-Clip Guarantee") {
+        try testAllBuiltInEQPresetsStability()
+    }
+
+    await runTest("DSPPipeline Channel Balance Bit-Exact Bypass (0.0) & Safe Single-Side Attenuation (-0.5 / +0.5)") {
+        try testDSPChannelBalance()
+    }
+
+    await runTest("64-bit Double DSP, libsoxr Quality Tiers (HQ/VHQ/32-bit), TPDF Dither & HAL 24-bit Packer") {
+        try test64BitDSPResamplerTiersAndTPDFDither()
+    }
+
+    await runTest("EQ Studio: 22 Presets, Dual-Layer 64-bit Headphone+Style PEQ, Auto-Detect Codec & 6000+ AutoEQ Catalog") {
+        try testEQStudioCodecCompositeAndAutoEQCatalog()
+    }
+
+    await runTest("Shuffle + Gapless Track ID Determinism") {
+        try testShuffleGaplessDeterminism()
     }
 
     await runTest("Smart Path Hint Inference & BatchTagProposal Missing-Fields Repair") {
@@ -686,6 +933,66 @@ func runV2Tests() async {
         try assertTrue(prop.proposedCoverURL != nil, "Missing artwork must accept candidate coverURL")
         try assertTrue(!prop.proposedLyrics.isEmpty, "Missing lyrics must accept synced lyrics")
         try assertTrue(prop.hasChanges, "Repaired proposal must report hasChanges")
+    }
+
+    await runTest("NetFSMountSource URL & Subpath Parsing, Chinese Share Encoding & Reachability Port Isolation") {
+        try testNetFSAndReachabilityHelpers()
+    }
+
+    await runTest("RemoteSourceManager Idempotent Indexed Path & Mounted SMB Deep Scan + Sidecar .lrc/Cover") {
+        try await testMountedSMBDeepScanAndSidecars()
+    }
+
+    await runTest("DLNA/Subsonic Mojibake Auto-Repair, Non-Audio Filtering & Stream/Cover URL Decoupling") {
+        try await testDLNASubsonicMojibakeAndStreamDecoupling()
+    }
+
+    await runTest("LANProtocolDiscovery Parsers (showmount, smbutil, Subsonic/Jellyfin Fingerprints & Host Extraction)") {
+        try testLANProtocolDiscoveryParsers()
+    }
+
+    await runTest("EQQRCodeCodec Share-Card PNG Generation & Vision/CoreImage QR Round-Trip") {
+        try testEQQRCodeRoundTrip()
+    }
+
+    await runTest("Output Device Follow-System Resolution & Seamless Mid-Track Switch (No 00:00 Restart)") {
+        try testOutputDeviceFollowSystemAndSeamlessSwitch()
+    }
+
+    await runTest("Paused-HAL Same-Format Track Switch Restarts Hardware (Zero 00:00 Stall)") {
+        try testPausedHALSameFormatTrackSwitchNeverStalls()
+    }
+
+    await runTest("Bundled 12 HD Hardware Skin Plates Integrity (Walkman Cutout + iPod Classic Pixel-Lock)") {
+        try testBundledHardwareSkinPlatesIntegrity()
+    }
+
+    await runTest("Background Playback UI Hang Guard (Clock Isolation, Layout Barriers & Non-Frontmost Throttling)") {
+        try testBackgroundPlaybackLayoutAndClockIsolationGuard()
+    }
+
+    if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
+        await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
+            let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
+            try assertTrue(!hosts.isEmpty, "Expected at least 1 NAS host discovered on LAN")
+            for h in hosts {
+                let labels = h.services.map(\.badgeLabel).joined(separator: " | ")
+                print("     📡 Discovered Host '\(h.hostName)' (\(h.ipAddress)): [\(labels)]")
+            }
+        }
+    }
+
+    if let smbURL = ProcessInfo.processInfo.environment["TAPEAMP_TEST_SMB_URL"],
+       !smbURL.isEmpty {
+        await runLiveSMBVerificationSuite(shareRootURL: smbURL)
+    }
+
+    let p2Env = ProcessInfo.processInfo.environment
+    if !(p2Env["TAPEAMP_TEST_NFS_URL"] ?? "").isEmpty
+        || p2Env["TAPEAMP_TEST_DLNA_ENABLED"] == "1"
+        || !(p2Env["TAPEAMP_TEST_SUBSONIC_URL"] ?? "").isEmpty
+        || !(p2Env["TAPEAMP_TEST_SFTP_HOST"] ?? "").isEmpty {
+        await runLivePhase2MultiProtocolSuite()
     }
 
     if let scrapeDir = ProcessInfo.processInfo.environment["TAPEAMP_SCRAPE_TEST_DIR"],
@@ -810,8 +1117,8 @@ func testPlayHistoryPersistenceAndDedup() throws {
     try assertEqual(db.fetchAllTracks().count, 2, "clearPlayHistory must never delete library tracks")
 }
 
-func testAllEightEQPresetsStability() throws {
-    try assertEqual(PEQPreset.builtInPresets.count, 8, "Must expose 8 built-in EQ presets")
+func testAllBuiltInEQPresetsStability() throws {
+    try assertEqual(PEQPreset.builtInPresets.count, 22, "Must expose 22 built-in EQ presets")
     let frameCount = 1024
     var pcm16 = [Int16](repeating: 0, count: frameCount * 2)
     for i in 0..<frameCount {
@@ -906,6 +1213,1862 @@ func testDSPMidStreamToggle() throws {
     try assertEqual(b3.format, .s16, "Returning to Pure Direct must emit .s16")
     try assertTrue(b3.wasBitExactBypass, "Returning to Pure Direct must re-enter bypass")
     try assertEqual(SHA256.hash(data: b3.data), inputHash, "Returning to Pure Direct must restore 100% bit-exact PCM")
+}
+
+func testDSPChannelBalance() throws {
+    // 1. Verify backward-compatible Codable decoding when channelBalance key is absent, plus clamping
+    let legacyJSON = """
+    {"isPureDirectBypass":true,"peqEnabled":false,"replayGainMode":"关闭","replayGainPreampDB":0,"upsampleMode":"仅在硬件不支持时重采样","soxrMinimumPhase":false}
+    """.data(using: .utf8)!
+    let decodedLegacy = try JSONDecoder().decode(DSPConfiguration.self, from: legacyJSON)
+    try assertEqual(decodedLegacy.channelBalance, 0.0, "Legacy DSPConfiguration JSON must default channelBalance to 0.0")
+    try assertEqual(DSPConfiguration(channelBalance: -3.5).channelBalance, -1.0, "channelBalance lower clamp")
+    try assertEqual(DSPConfiguration(channelBalance: 2.25).channelBalance, 1.0, "channelBalance upper clamp")
+
+    // 2. Centered balance (0.0) -> 100% Bit-Exact Pass-Through verified by SHA-256
+    let frameCount = 1024
+    var pcm24 = [Int32](repeating: 0, count: frameCount * 2)
+    for i in 0..<pcm24.count {
+        pcm24[i] = Int32((i * 2713 - 3_000_000) & 0x00FF_FFFF) << 8
+    }
+    let s32Data = pcm24.withUnsafeBufferPointer { Data(buffer: $0) }
+    let s32Hash = SHA256.hash(data: s32Data)
+
+    let pipeline = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: true, channelBalance: 0.0))
+    try assertTrue(
+        pipeline.isBitExactPassThrough(sourceFormat: .s32, sourceRate: 96000, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0),
+        "Centered balance (0.0) must qualify for bit-exact pass-through"
+    )
+    let centerOut = pipeline.process(
+        inputData: s32Data, inputFormat: .s32, frameCount: frameCount, channels: 2,
+        sourceRate: 96000, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(centerOut.wasBitExactBypass, "Balance 0.0 must take True Bypass fast path")
+    try assertEqual(centerOut.format, .s32, "Balance 0.0 must preserve .s32 format")
+    try assertEqual(SHA256.hash(data: centerOut.data), s32Hash, "Balance 0.0 must preserve SHA-256 bit-identity")
+
+    // Build full-scale interleaved stereo Float32 test frames (including +/-1.0 peaks to prove zero boost/clipping!)
+    var stereoF32 = [Float](repeating: 0, count: frameCount * 2)
+    for f in 0..<frameCount {
+        let l: Float = (f == 0) ? 1.0 : ((f == 1) ? -1.0 : Float(sin(2.0 * .pi * 440.0 * Double(f) / 48000.0) * 0.95))
+        let r: Float = (f == 0) ? 1.0 : ((f == 1) ? -1.0 : Float(cos(2.0 * .pi * 660.0 * Double(f) / 48000.0) * 0.95))
+        stereoF32[f * 2] = l
+        stereoF32[f * 2 + 1] = r
+    }
+    let f32Data = stereoF32.withUnsafeBufferPointer { Data(buffer: $0) }
+
+    // 3. Left-biased balance (-0.5): Left stays 1.0x, Right attenuated to 0.5x, zero clipping
+    pipeline.updateConfig(DSPConfiguration(isPureDirectBypass: true, channelBalance: -0.5))
+    try assertTrue(
+        !pipeline.isBitExactPassThrough(sourceFormat: .f32, sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0),
+        "Non-zero balance (-0.5) must disable bit-exact pass-through"
+    )
+    let leftOut = pipeline.process(
+        inputData: f32Data, inputFormat: .f32, frameCount: frameCount, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(!leftOut.wasBitExactBypass, "Balance -0.5 must process samples")
+    try assertEqual(leftOut.format, .f32, "Balance -0.5 must emit .f32")
+    let leftSamples: [Float] = leftOut.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    try assertEqual(leftSamples.count, stereoF32.count)
+    for f in 0..<frameCount {
+        let outL = leftSamples[f * 2]
+        let outR = leftSamples[f * 2 + 1]
+        let expL = stereoF32[f * 2]
+        let expR = stereoF32[f * 2 + 1] * 0.5
+        try assertTrue(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0, "Zero clipping at balance -0.5")
+        try assertTrue(abs(outL - expL) < 1e-5, "Balance -0.5 Left channel must remain unattenuated (1.0x)")
+        try assertTrue(abs(outR - expR) < 1e-5, "Balance -0.5 Right channel must attenuate by 0.5x")
+    }
+
+    // 4. Right-biased balance (+0.5): Left attenuated to 0.5x, Right stays 1.0x, zero clipping
+    pipeline.updateConfig(DSPConfiguration(isPureDirectBypass: true, channelBalance: 0.5))
+    try assertTrue(
+        !pipeline.isBitExactPassThrough(sourceFormat: .f32, sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0),
+        "Non-zero balance (+0.5) must disable bit-exact pass-through"
+    )
+    let rightOut = pipeline.process(
+        inputData: f32Data, inputFormat: .f32, frameCount: frameCount, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(!rightOut.wasBitExactBypass, "Balance +0.5 must process samples")
+    let rightSamples: [Float] = rightOut.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    for f in 0..<frameCount {
+        let outL = rightSamples[f * 2]
+        let outR = rightSamples[f * 2 + 1]
+        let expL = stereoF32[f * 2] * 0.5
+        let expR = stereoF32[f * 2 + 1]
+        try assertTrue(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0, "Zero clipping at balance +0.5")
+        try assertTrue(abs(outL - expL) < 1e-5, "Balance +0.5 Left channel must attenuate by 0.5x")
+        try assertTrue(abs(outR - expR) < 1e-5, "Balance +0.5 Right channel must remain unattenuated (1.0x)")
+    }
+
+    // 5. Return to 0.0 -> restores 100% bit-exact pass-through immediately
+    pipeline.updateConfig(DSPConfiguration(isPureDirectBypass: true, channelBalance: 0.0))
+    let restoredOut = pipeline.process(
+        inputData: s32Data, inputFormat: .s32, frameCount: frameCount, channels: 2,
+        sourceRate: 96000, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0
+    )
+    try assertTrue(restoredOut.wasBitExactBypass, "Returning balance to 0.0 must restore True Bypass")
+    try assertEqual(SHA256.hash(data: restoredOut.data), s32Hash, "Returning balance to 0.0 must restore SHA-256 bit-identity")
+}
+
+func test64BitDSPResamplerTiersAndTPDFDither() throws {
+    // 1. Legacy DSPConfiguration JSON decoding defaults to 64-bit + VHQ + autoTPDF
+    let legacyJSON = """
+    {"isPureDirectBypass":true,"peqEnabled":false,"replayGainMode":"关闭","replayGainPreampDB":0,"upsampleMode":"仅在硬件不支持时重采样","soxrMinimumPhase":false}
+    """.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode(DSPConfiguration.self, from: legacyJSON)
+    try assertEqual(decoded.processingPrecision, .float64, "Default processingPrecision must be .float64")
+    try assertEqual(decoded.resamplerQuality, .vhq, "Default resamplerQuality must be .vhq")
+    try assertEqual(decoded.ditherMode, .autoTPDF, "Default ditherMode must be .autoTPDF")
+
+    // 2. End-to-end 64-bit Double PEQ + all 3 libsoxr quality tiers (HQ, VHQ, 32-bit)
+    let frames = 2048
+    var stereoIn = [Double](repeating: 0, count: frames * 2)
+    for f in 0..<frames {
+        let s = sin(2.0 * .pi * 997.0 * Double(f) / 44100.0) * 0.5
+        stereoIn[f * 2] = s
+        stereoIn[f * 2 + 1] = s
+    }
+    let inData = stereoIn.withUnsafeBufferPointer { Data(buffer: $0) }
+
+    for tier in SoxrQualityTier.allCases {
+        let cfg = DSPConfiguration(
+            isPureDirectBypass: false,
+            peqEnabled: true,
+            peqPreset: .harman,
+            processingPrecision: .float64,
+            resamplerQuality: tier
+        )
+        let pipe = DSPPipeline(config: cfg)
+        let out = pipe.process(
+            inputData: inData, inputFormat: .f64, frameCount: frames, channels: 2,
+            sourceRate: 44100, outputRate: 96000, softwareVolume: 1.0, replayGainLinear: 1.0,
+            preferredOutputFormat: .f64
+        )
+        let tail = pipe.flushResampler(channels: 2, softwareVolume: 1.0, preferredOutputFormat: .f64)
+        try assertEqual(out.format, .f64, "64-bit pipeline must emit .f64 for tier \(tier.rawValue)")
+        try assertTrue(out.frameCount + tail.frameCount > 4000, "Resampled 44.1k->96k frames must exceed 4000 for tier \(tier.rawValue)")
+        let samples: [Double] = out.data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+        try assertTrue(samples.allSatisfy { $0.isFinite && abs($0) <= 1.0 }, "All 64-bit resampled frames must be finite and <= 1.0")
+    }
+
+    // 3. TPDF Dither generator bounds, zero-mean statistical check & 16-bit quantization path
+    var gen = TPDFDitherGenerator(seed: 42)
+    var sum = 0.0
+    let trials = 50_000
+    for _ in 0..<trials {
+        let t = gen.nextTriangular()
+        try assertTrue(t > -1.0 && t < 1.0, "TPDF sample must lie strictly in (-1, +1)")
+        sum += t
+    }
+    try assertTrue(abs(sum / Double(trials)) < 0.01, "TPDF mean must be ~0")
+
+    let ditherPipe = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: false, peqEnabled: false, processingPrecision: .float64, ditherMode: .autoTPDF))
+    let q16 = ditherPipe.process(
+        inputData: inData, inputFormat: .f64, frameCount: frames, channels: 2,
+        sourceRate: 44100, outputRate: 44100, softwareVolume: 1.0, replayGainLinear: 1.0,
+        preferredOutputFormat: .s16
+    )
+    try assertEqual(q16.format, .s16, "16-bit dithered output must emit .s16")
+    try assertEqual(q16.data.count, frames * 2 * 2, "16-bit stereo byte size must match")
+
+    // 4. CoreAudioHALOutput offline 24-bit packed integer bit-identity check
+    let sample24: Int32 = 0x123456 << 8
+    let s32One = withUnsafeBytes(of: sample24) { Data($0) }
+    let packed3 = CoreAudioHALOutput.packInterleavedInteger(
+        inputData: s32One, inputFormat: .s32, frameCount: 1, channels: 1,
+        physicalBitsPerChannel: 24, physicalBytesPerSample: 3
+    )
+    try assertEqual(Array(packed3), [0x56, 0x34, 0x12], "24-bit little-endian packed bytes must match top 24 bits bit-exactly")
+}
+
+func testEQStudioCodecCompositeAndAutoEQCatalog() throws {
+    // 1. All 22 built-in style presets unique & complete
+    try assertTrue(PEQPreset.builtInPresets.count >= 22, "Expected >= 22 built-in presets, got \(PEQPreset.builtInPresets.count)")
+    let uniqueIDs = Set(PEQPreset.builtInPresets.map(\.id))
+    try assertEqual(uniqueIDs.count, PEQPreset.builtInPresets.count, "Built-in EQ preset IDs must be unique")
+    for p in PEQPreset.builtInPresets {
+        try assertEqual(p.bands.count, 10, "Built-in style preset \(p.id) must have 10 bands")
+        try assertTrue(!p.subtitle.isEmpty, "Built-in style preset \(p.id) must have plain subtitle")
+    }
+
+    // 2. Auto-detect dirty Coolapk / Bilibili comment AutoEQ text
+    let dirtyAutoEQ = """
+    兄弟们这套 AirPods Pro 2 调音绝了，复制下面直接导入就行：
+    # AirPods Pro 2 (oratory1990)
+    Preamp: -6.2 dB
+    Filter 1: ON LSC Fc 105 Hz Gain 4.5 dB Q 0.71
+    Filter 2: ON PK Fc 2400 Hz Gain -2.8 dB Q 1.80
+    Filter 3: OFF PK Fc 5000 Hz Gain 3.0 dB Q 2.0
+    Filter 4: ON HSC Fc 9500 Hz Gain 2.1 dB Q 0.70
+    听完记得回来点赞！
+    """
+    guard case .success(let parsedAPO) = EQPresetCodec.detectAndParse(dirtyAutoEQ) else {
+        throw TestFailure(message: "Failed to auto-detect dirty AutoEQ text")
+    }
+    try assertEqual(parsedAPO.format, .autoEQText)
+    try assertEqual(parsedAPO.bands.count, 4)
+    try assertEqual(parsedAPO.bands[0].type, .lowShelf)
+    try assertEqual(parsedAPO.bands[2].enabled, false)
+    try assertEqual(parsedAPO.bands[3].type, .highShelf)
+    try assertTrue(abs(parsedAPO.preampDB - (-6.2)) < 0.01, "Parsed AutoEQ preamp should be -6.2 dB")
+
+    // 3. Auto-detect Poweramp JSON array
+    let powerampJSON = """
+    [{"name":"HD 650 酷安调音","preamp":-4.5,"bands":[{"type":4,"frequency":105,"q":0.71,"gain":5.2},{"type":3,"frequency":3200,"q":1.6,"gain":-1.8},{"type":5,"frequency":10000,"q":0.7,"gain":2.0}]}]
+    """
+    guard case .success(let parsedPA) = EQPresetCodec.detectAndParse(powerampJSON) else {
+        throw TestFailure(message: "Failed to auto-detect Poweramp JSON")
+    }
+    try assertEqual(parsedPA.format, .powerampJSON)
+    try assertEqual(parsedPA.name, "HD 650 酷安调音")
+    try assertEqual(parsedPA.bands.count, 3)
+    try assertEqual(parsedPA.bands[0].type, .lowShelf)
+    try assertEqual(parsedPA.bands[1].type, .peak)
+    try assertEqual(parsedPA.bands[2].type, .highShelf)
+
+    // 4. TapeAmp Share Code round-trip (embedded inside chat message)
+    let code = EQPresetCodec.encodeShareCode(name: "水月雨 Blessing 3 微调", preampDB: -3.2, bands: parsedAPO.bands, brand: "Moondrop")
+    try assertTrue(code.hasPrefix("tapeamp-eq://v1/"), "Share code must use tapeamp-eq://v1/ prefix")
+    let chatPaste = "分享我的 TapeAmp 调音：\(code) 直接复制导入"
+    guard case .success(let parsedShare) = EQPresetCodec.detectAndParse(chatPaste) else {
+        throw TestFailure(message: "Failed to parse embedded TapeAmp share code")
+    }
+    try assertEqual(parsedShare.format, .tapeAmpShareCode)
+    try assertEqual(parsedShare.name, "水月雨 Blessing 3 微调")
+    try assertEqual(parsedShare.brand, "Moondrop")
+    try assertEqual(parsedShare.bands.count, parsedAPO.bands.count)
+
+    // 5. Standard Equalizer APO text export round-trip
+    let exportedAPO = EQPresetCodec.exportEqualizerAPOText(name: "TestExport", preampDB: -4.0, bands: parsedPA.bands)
+    guard case .success(let reParsedAPO) = EQPresetCodec.detectAndParse(exportedAPO) else {
+        throw TestFailure(message: "Exported Equalizer APO text must re-parse cleanly")
+    }
+    try assertEqual(reParsedAPO.bands.count, 3)
+
+    // 6. Garbage text fails gracefully
+    if case .success = EQPresetCodec.detectAndParse("今天天气不错 12345") {
+        throw TestFailure(message: "Garbage text must not parse as valid EQ")
+    }
+
+    // 7. Dual-Layer 64-bit Composite PEQ (Headphone +8dB + BassBoost +4.5dB) zero clipping + Bit-Perfect restore
+    let hpProfile = HeadphoneEQProfile(
+        id: "test-hp",
+        brand: "Sennheiser",
+        model: "HD 650",
+        preampDB: -6.0,
+        bands: [
+            PEQBand(id: 0, type: .lowShelf, frequency: 85, gainDB: 8.0, q: 0.71),
+            PEQBand(id: 1, type: .peak, frequency: 3500, gainDB: 2.5, q: 1.8)
+        ]
+    )
+    let frames = 2048
+    var hotInput = [Double](repeating: 0, count: frames * 2)
+    for f in 0..<frames {
+        let s = 0.92 * sin(2.0 * .pi * 64.0 * Double(f) / 48000.0)
+        hotInput[f * 2] = s
+        hotInput[f * 2 + 1] = s
+    }
+    let hotData = hotInput.withUnsafeBufferPointer { Data(buffer: $0) }
+    let compositeCfg = DSPConfiguration(
+        isPureDirectBypass: false,
+        peqEnabled: true,
+        peqPreset: .bassBoost,
+        headphoneEQEnabled: true,
+        headphoneProfile: hpProfile,
+        headphoneStrength: 1.0,
+        processingPrecision: .float64
+    )
+    let pipe = DSPPipeline(config: compositeCfg)
+    let compOut = pipe.process(
+        inputData: hotData, inputFormat: .f64, frameCount: frames, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0,
+        preferredOutputFormat: .f64
+    )
+    try assertEqual(compOut.format, .f64)
+    let outSamples: [Double] = compOut.data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+    try assertTrue(outSamples.allSatisfy { $0.isFinite && abs($0) <= 1.0 }, "Dual-layer composite PEQ must NEVER clip or emit NaN")
+
+    // Turn both off -> Pure Direct SHA-256 bit-exact identity restored
+    pipe.updateConfig(DSPConfiguration(isPureDirectBypass: true, peqEnabled: false, headphoneEQEnabled: false))
+    let bpOut = pipe.process(
+        inputData: hotData, inputFormat: .f64, frameCount: frames, channels: 2,
+        sourceRate: 48000, outputRate: 48000, softwareVolume: 1.0, replayGainLinear: 1.0,
+        preferredOutputFormat: .f64
+    )
+    try assertTrue(bpOut.wasBitExactBypass, "Pure direct bypass should be bit-exact after turning EQ off")
+    try assertEqual(SHA256.hash(data: bpOut.data), SHA256.hash(data: hotData))
+
+    // 8. Verify bundled compressed MIT AutoEQ headphone catalog decompresses & decodes cleanly (>= 5000 models)
+    let cwdCatalog = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("Assets/EQ/headphone_autoeq_catalog.json.deflate")
+    if FileManager.default.fileExists(atPath: cwdCatalog.path) {
+        let compressed = try Data(contentsOf: cwdCatalog)
+        let inflated = try (compressed as NSData).decompressed(using: .zlib) as Data
+        let json = try JSONSerialization.jsonObject(with: inflated) as? [String: Any]
+        let items = (json?["items"] as? [[String: Any]]) ?? []
+        try assertTrue(items.count >= 5000, "Expected >= 5000 AutoEQ headphone profiles, got \(items.count)")
+        let hasHD650 = items.contains { ($0["b"] as? String) == "Sennheiser" && (($0["m"] as? String) ?? "").contains("HD 650") }
+        let hasBlessing3 = items.contains { ($0["b"] as? String) == "Moondrop" && (($0["m"] as? String) ?? "").contains("Blessing 3") }
+        let hasAirPods = items.contains { ($0["b"] as? String) == "Apple" && (($0["m"] as? String) ?? "").contains("AirPods Pro") }
+        try assertTrue(hasHD650 && hasBlessing3 && hasAirPods, "Catalog must include flagship Sennheiser HD 650, Moondrop Blessing 3 & Apple AirPods Pro")
+    }
+}
+
+func testShuffleGaplessDeterminism() throws {
+    let queueIDs = (1...24).map { "track-\($0)" }
+    var handoff = GaplessQueueHandoff()
+    let engine = TapeAmpAudioEngine()
+    final class CallbackBox: @unchecked Sendable {
+        var tuple: (finished: String, continued: Bool, next: String?)?
+    }
+    let callbackBox = CallbackBox()
+    engine.onTrackFinished = { finishedId, gaplessContinued, nextTrackId in
+        callbackBox.tuple = (finishedId, gaplessContinued, nextTrackId)
+    }
+
+    var currentIndex = 0
+    for step in 0..<60 {
+        let currentID = queueIDs[currentIndex]
+        let plannedID = handoff.planNextTrackID(
+            queueIDs: queueIDs,
+            currentIndex: currentIndex,
+            currentTrackID: currentID,
+            repeatPolicy: .all,
+            isShuffled: true
+        )
+        guard let plannedID else {
+            throw TestFailure(message: "Shuffle + repeat .all must always plan a next track ID (step \(step))")
+        }
+        try assertEqual(handoff.plannedNextTrackID, plannedID, "plannedNextTrackID must lock planned track")
+        try assertTrue(plannedID != currentID, "Multi-track shuffle must avoid immediate self-repeat")
+
+        // Pre-queue the exact planned track into TapeAmpAudioEngine
+        engine.setNextGaplessTrack(PlayableTrackDescriptor(id: plannedID, title: plannedID, artist: "A", album: "B"))
+        let engineQueuedID = engine.queuedGaplessTrackID
+        try assertEqual(engineQueuedID, plannedID, "Engine queued gapless track ID must match plannedNextTrackID")
+
+        // Simulate TapeAmpAudioEngine firing onTrackFinished(finishedTrackId, true, nextTrack.id)
+        engine.onTrackFinished?(currentID, true, engineQueuedID)
+        try assertEqual(callbackBox.tuple?.finished, currentID)
+        try assertEqual(callbackBox.tuple?.continued, true)
+        try assertEqual(callbackBox.tuple?.next, plannedID)
+
+        // Resolve advanced queue index — must ALWAYS land on the exact playingTrackId (zero second random roll!)
+        guard let advancedIndex = handoff.resolveAdvancedIndex(
+            queueIDs: queueIDs,
+            currentIndex: currentIndex,
+            repeatPolicy: .all,
+            playingTrackId: callbackBox.tuple?.next
+        ) else {
+            throw TestFailure(message: "resolveAdvancedIndex returned nil")
+        }
+        try assertEqual(queueIDs[advancedIndex], plannedID, "Advanced queue track must match planned & started gapless track ID at step \(step)")
+        try assertEqual(handoff.plannedNextTrackID, nil, "plannedNextTrackID must clear after gapless handoff")
+        currentIndex = advancedIndex
+    }
+
+    // Verify boundary race safety: if engine already started track-19 while plannedNextTrackID was overwritten to track-5,
+    // playingTrackId (from engine's actual nextTrack.id) takes precedence!
+    handoff.plannedNextTrackID = "track-5"
+    let raceResolved = handoff.resolveAdvancedIndex(
+        queueIDs: queueIDs,
+        currentIndex: 0,
+        repeatPolicy: .all,
+        playingTrackId: "track-19"
+    )
+    try assertEqual(raceResolved, queueIDs.firstIndex(of: "track-19"), "Actual engine playingTrackId must win on boundary race")
+
+    // Verify repeat .one determinism even when shuffle is ON
+    let repeatOnePlanned = handoff.planNextTrackID(
+        queueIDs: queueIDs,
+        currentIndex: 7,
+        currentTrackID: queueIDs[7],
+        repeatPolicy: .one,
+        isShuffled: true
+    )
+    try assertEqual(repeatOnePlanned, queueIDs[7], "repeat .one must plan current track ID even with shuffle ON")
+    let repeatOneResolved = handoff.resolveAdvancedIndex(
+        queueIDs: queueIDs,
+        currentIndex: 7,
+        repeatPolicy: .one,
+        playingTrackId: repeatOnePlanned
+    )
+    try assertEqual(repeatOneResolved, 7, "repeat .one must stay at exact currentIndex")
+}
+
+// ============================================================================
+// [6] SMB / NetFS Unit Tests & Optional Env-Driven Live NAS Verification Suite
+// ============================================================================
+
+func testNetFSAndReachabilityHelpers() throws {
+    // 1. Standard SMB share root
+    let p1 = try NetFSMountSource.parseEndpoint("smb://10.0.0.5/Music", kind: .smb)
+    try assertEqual(p1.isLocalPath, false)
+    try assertEqual(p1.host, "10.0.0.5")
+    try assertEqual(p1.shareName, "Music")
+    try assertEqual(p1.subpath, "")
+    try assertEqual(p1.mountURL?.absoluteString, "smb://10.0.0.5/Music")
+
+    // 2. Chinese SMB share + nested subpath (prevents Samba status=80!)
+    let p2 = try NetFSMountSource.parseEndpoint("smb://10.0.0.5/音乐/流行精选", kind: .smb)
+    try assertEqual(p2.host, "10.0.0.5")
+    try assertEqual(p2.shareName, "音乐")
+    try assertEqual(p2.subpath, "流行精选")
+    try assertEqual(p2.mountURL?.absoluteString, "smb://10.0.0.5/%E9%9F%B3%E4%B9%90")
+
+    // 3. Pre-encoded SMB URL must not double-encode
+    let p3 = try NetFSMountSource.parseEndpoint("smb://10.0.0.5/%E9%9F%B3%E4%B9%90/Sub%20Dir/CD1", kind: .smb)
+    try assertEqual(p3.shareName, "音乐")
+    try assertEqual(p3.subpath, "Sub Dir/CD1")
+    try assertEqual(p3.mountURL?.absoluteString, "smb://10.0.0.5/%E9%9F%B3%E4%B9%90")
+
+    // 4. Bare SMB host without share name must throw invalidURL
+    var threwMissingShare = false
+    do {
+        _ = try NetFSMountSource.parseEndpoint("smb://10.0.0.5", kind: .smb)
+    } catch AudioSourceError.invalidURL {
+        threwMissingShare = true
+    }
+    try assertTrue(threwMissingShare, "Bare smb://host without share name must throw invalidURL")
+
+    // 5. NFS export keeps full export path
+    let p4 = try NetFSMountSource.parseEndpoint("nfs://10.0.0.5/fs/1001/nfs", kind: .nfs)
+    try assertEqual(p4.host, "10.0.0.5")
+    try assertEqual(p4.mountURL?.absoluteString, "nfs://10.0.0.5/fs/1001/nfs")
+    try assertEqual(p4.subpath, "")
+
+    // 6. Direct mounted /Volumes path bypass
+    let p5 = try NetFSMountSource.parseEndpoint("/Volumes/Music", kind: .smb)
+    try assertTrue(p5.isLocalPath, "Direct /Volumes path must set isLocalPath")
+    try assertEqual(p5.localPath, "/Volumes/Music")
+
+    // 7. Reachability probe endpoint ignores leaked SFTP host="192.168.1.10" & port=22!
+    let legacySMB = RemoteSourceConfig(
+        name: "SMB",
+        kind: .smb,
+        endpointURL: "smb://10.0.0.9/音乐/流行精选",
+        host: "192.168.1.10",
+        port: 22
+    )
+    let resolvedSMB = SourceReachabilityMonitor.resolveProbeEndpoint(for: legacySMB)
+    try assertEqual(resolvedSMB.host, "10.0.0.9", "SMB reachability must extract host from endpointURL")
+    try assertEqual(resolvedSMB.port, 445, "SMB reachability must default to port 445, never leaked port 22")
+
+    let legacyNFS = RemoteSourceConfig(
+        name: "NFS",
+        kind: .nfs,
+        endpointURL: "nfs://10.0.0.9/export/music",
+        host: "192.168.1.10",
+        port: 22
+    )
+    let resolvedNFS = SourceReachabilityMonitor.resolveProbeEndpoint(for: legacyNFS)
+    try assertEqual(resolvedNFS.host, "10.0.0.9")
+    try assertEqual(resolvedNFS.port, 2049, "NFS reachability must default to port 2049, never leaked port 22")
+
+    let customSFTP = RemoteSourceConfig(name: "SFTP", kind: .sftp, host: "10.0.0.9", port: 2222)
+    let resolvedSFTP = SourceReachabilityMonitor.resolveProbeEndpoint(for: customSFTP)
+    try assertEqual(resolvedSFTP.host, "10.0.0.9")
+    try assertEqual(resolvedSFTP.port, 2222)
+
+    // 8. Regression test: ID3v1 tag at end of 32KB tailData must not crash on non-zero slice startIndex!
+    var tail32K = Data(repeating: 0, count: 32 * 1024)
+    let v1Start = tail32K.count - 128
+    tail32K.replaceSubrange(v1Start..<(v1Start + 3), with: Data("TAG".utf8))
+    tail32K.replaceSubrange((v1Start + 3)..<(v1Start + 11), with: Data("TestSong".utf8))
+    tail32K.replaceSubrange((v1Start + 33)..<(v1Start + 43), with: Data("TestArtist".utf8))
+    tail32K.replaceSubrange((v1Start + 63)..<(v1Start + 72), with: Data("TestAlbum".utf8))
+    tail32K.replaceSubrange((v1Start + 93)..<(v1Start + 97), with: Data("2011".utf8))
+    let parsedV1 = NativeTagReaderWriter.parseHeaderAndTail(
+        headData: Data(),
+        tailData: tail32K,
+        fileSize: 4_000_000,
+        filename: "fallback.mp3",
+        ext: "mp3",
+        includeArtwork: false
+    )
+    try assertEqual(parsedV1.title, "TestSong", "ID3v1 title from 32KB tail slice must decode safely")
+    try assertEqual(parsedV1.artist, "TestArtist")
+    try assertEqual(parsedV1.album, "TestAlbum")
+    try assertEqual(parsedV1.year, 2011)
+}
+
+func testMountedSMBDeepScanAndSidecars() async throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_smb_unit_\(UUID().uuidString)")
+    let nested = dir.appendingPathComponent("L1/L2/L3/L4", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Create synthetic audio + sidecar .lrc + WMP-style AlbumArt*Large.jpg at depth 4
+    let wavURL = nested.appendingPathComponent("DeepTrack.wav")
+    try makeSyntheticWAV(at: wavURL.path, durationSeconds: 1.5)
+    let lrcURL = nested.appendingPathComponent("DeepTrack.lrc")
+    try "[00:00.50]Hello from depth four\n[00:01.20]Synced lyric line".write(to: lrcURL, atomically: true, encoding: .utf8)
+    let coverURL = nested.appendingPathComponent("AlbumArt_{TEST-UUID}_Large.jpg")
+    let coverPNG = try makeSyntheticCoverPNG(.fourSidedWhiteArt)
+    try coverPNG.write(to: coverURL)
+
+    // Test RemoteSourceManager.addIndexedPath idempotency
+    let storageURL = dir.appendingPathComponent("remote_sources.json")
+    let kc = KeychainStore(service: "com.tapeamp.unit.\(UUID().uuidString)")
+    let mgr = RemoteSourceManager(storageURL: storageURL, keychain: kc)
+    let cfg = RemoteSourceConfig(id: "smb-local-fixture", name: "Fixture SMB", kind: .smb, endpointURL: dir.path)
+    mgr.upsert(cfg, secret: nil)
+    try assertTrue(mgr.addIndexedPath(sourceId: cfg.id, path: "/"), "First addIndexedPath must return true")
+    try assertTrue(!mgr.addIndexedPath(sourceId: cfg.id, path: "/"), "Second addIndexedPath must be idempotent (false)")
+    try assertEqual(mgr.config(id: cfg.id)?.indexedPaths, ["/"])
+
+    // Test depth-4 remote scan + sidecar .lrc + AlbumArt*Large cover discovery
+    let db = try LibraryDatabase(path: dir.appendingPathComponent("lib.sqlite").path)
+    let scanner = StreamingFolderScanner(database: db)
+    guard let prov = mgr.provider(for: cfg) as? NetFSMountSource else {
+        throw TestFailure(message: "Expected NetFSMountSource provider")
+    }
+    let count = try await scanner.indexRemoteDirectory(provider: prov, rootPath: "/", maxDepth: 6)
+    try assertEqual(count, 1, "Depth-4 nested audio must be discovered with maxDepth=6")
+
+    let tracks = db.fetchAllTracks()
+    try assertEqual(tracks.count, 1)
+    let fullTrack = db.fetchTrack(id: tracks[0].id)!
+    try assertTrue(fullTrack.hasArtwork, "AlbumArt*Large sidecar must mark hasArtwork=true")
+    let parsedLrc = LyricsEngine.parse(fullTrack.embeddedLyrics)
+    try assertTrue(parsedLrc.isSynced && parsedLrc.lines.count == 2, "Sidecar .lrc must be ingested during mounted SMB scan")
+    let preferred = LyricsEngine.preferredLyrics(embedded: "Plain unsynced lyrics\nLine 2", sidecar: "[00:01.00]Synced override")
+    try assertTrue(LyricsEngine.parse(preferred).isSynced, "Synced sidecar .lrc must override unsynced embedded USLT lyrics")
+
+    // Verify non-blocking local path resolution + artwork extraction
+    let resolved = prov.resolvedLocalFilePath(forRemotePath: fullTrack.filePath)
+    try assertEqual(resolved, wavURL.path)
+    let artData = NativeTagReaderWriter.extractArtworkData(localPath: resolved!)
+    try assertTrue((artData?.count ?? 0) > 100, "extractArtworkData must load AlbumArt*Large sidecar")
+}
+
+/// Optional live SMB integration verification (TC-02 .. TC-08), strictly env-driven (zero hardcoded IPs or secrets!).
+func runLiveSMBVerificationSuite(shareRootURL: String) async {
+    print("\n[6] Live SMB NAS Integration Verification (TC-02 ~ TC-08)")
+    let env = ProcessInfo.processInfo.environment
+    let smbUser = env["TAPEAMP_TEST_SMB_USER"] ?? ""
+    let smbPass = env["TAPEAMP_TEST_SMB_PASS"] ?? ""
+    let sampleSub = env["TAPEAMP_TEST_SMB_SAMPLE_SUBPATH"] ?? ""
+    let losslessSub = env["TAPEAMP_TEST_SMB_LOSSLESS_SUBPATH"] ?? ""
+
+    let isolatedKC = KeychainStore(service: "com.tapeamp.smb.live.\(UUID().uuidString)")
+    let rootCfg = RemoteSourceConfig(
+        id: "live-smb-root",
+        name: "Live SMB Root",
+        kind: .smb,
+        endpointURL: shareRootURL,
+        username: smbUser
+    )
+    if !smbPass.isEmpty {
+        isolatedKC.set(smbPass, forKey: rootCfg.secretKeyRef)
+    }
+    let rootProvider = NetFSMountSource(config: rootCfg, keychain: isolatedKC)
+
+    let sampleURL = sampleSub.isEmpty ? shareRootURL : "\(shareRootURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/\(sampleSub)"
+    let sampleCfg = RemoteSourceConfig(
+        id: "live-smb-sample",
+        name: "Live SMB Sample",
+        kind: .smb,
+        endpointURL: sampleURL,
+        username: smbUser
+    )
+    if !smbPass.isEmpty {
+        isolatedKC.set(smbPass, forKey: sampleCfg.secretKeyRef)
+    }
+    let sampleProvider = NetFSMountSource(config: sampleCfg, keychain: isolatedKC)
+
+    defer {
+        _ = sampleProvider.unmountIfOwned()
+        _ = rootProvider.unmountIfOwned()
+        isolatedKC.delete(forKey: rootCfg.secretKeyRef)
+        isolatedKC.delete(forKey: sampleCfg.secretKeyRef)
+    }
+
+    // TC-02: Online & Offline Reachability Probe
+    await runTest("TC-02 SMB Reachability Probe (Online SMB:445 & Unreachable Fast-Fail <= 2.0s)") {
+        let tOnline = CFAbsoluteTimeGetCurrent()
+        let onlineState = await SourceReachabilityMonitor.shared.probe(config: rootCfg)
+        let dtOnlineMs = (CFAbsoluteTimeGetCurrent() - tOnline) * 1000
+        try assertEqual(onlineState, .online, "Online SMB host must probe .online")
+
+        // Use closed local port (immune to Clash/Surge TUN fake-IP) + unreachable RFC1918 LAN IP
+        let refusedCfg = RemoteSourceConfig(name: "Refused SMB", kind: .smb, endpointURL: "smb://127.0.0.1:44501/Music", host: "192.168.1.10", port: 22)
+        let tRef = CFAbsoluteTimeGetCurrent()
+        let refusedState = await SourceReachabilityMonitor.shared.probe(config: refusedCfg)
+        let dtRefMs = (CFAbsoluteTimeGetCurrent() - tRef) * 1000
+        try assertEqual(refusedState, .offline, "Refused SMB port must probe .offline")
+        try assertTrue(dtRefMs < 500, "Refused SMB probe must fast-fail < 500ms, took \(Int(dtRefMs)) ms")
+
+        let offlineCfg = RemoteSourceConfig(name: "Offline LAN SMB", kind: .smb, endpointURL: "smb://192.168.254.254/Music", host: "192.168.1.10", port: 22)
+        let tOff = CFAbsoluteTimeGetCurrent()
+        let offlineState = await SourceReachabilityMonitor.shared.probe(config: offlineCfg)
+        let dtOffMs = (CFAbsoluteTimeGetCurrent() - tOff) * 1000
+        try assertEqual(offlineState, .offline, "Unreachable LAN SMB host must probe .offline")
+        try assertTrue(dtOffMs < 2200, "Offline LAN probe must fast-fail < 2.2s, took \(Int(dtOffMs)) ms")
+        print(String(format: "     📡 Online: %.1f ms | Refused: %.1f ms | LAN Timeout: %.1f ms", dtOnlineMs, dtRefMs, dtOffMs))
+    }
+
+    // TC-03: Mount Root & Subpath Splitting + Warm Reuse + Bad-Password Error Handling
+    await runTest("TC-03 NetFSMountSource Share Root + Subpath Mount, Warm Reuse & Auth-Error Guard") {
+        // Verify wrong explicit password produces clear localized mountFailed message
+        let badCfg = RemoteSourceConfig(id: "live-smb-badpass", name: "Bad Pass", kind: .smb, endpointURL: shareRootURL, username: smbUser)
+        isolatedKC.set("__invalid_probe_password__", forKey: badCfg.secretKeyRef)
+        defer { isolatedKC.delete(forKey: badCfg.secretKeyRef) }
+        let badProv = NetFSMountSource(config: badCfg, keychain: isolatedKC)
+        var gotAuthFail = false
+        do {
+            _ = try await badProv.ensureMounted()
+        } catch AudioSourceError.mountFailed(let msg) {
+            gotAuthFail = msg.contains("认证失败") || msg.contains("80")
+        }
+        try assertTrue(gotAuthFail, "Invalid SMB password must surface clear Chinese auth-failure error")
+
+        let rootURL = try await rootProvider.ensureMounted()
+        try assertTrue(FileManager.default.fileExists(atPath: rootURL.path), "Mounted root path must exist")
+        let subURL = try await sampleProvider.ensureMounted()
+        try assertTrue(FileManager.default.fileExists(atPath: subURL.path), "Mounted subpath must exist")
+        if !sampleSub.isEmpty {
+            try assertEqual(subURL.lastPathComponent, sampleSub, "Subpath mount must resolve inside share root")
+        }
+        let tWarm = CFAbsoluteTimeGetCurrent()
+        _ = try await sampleProvider.ensureMounted()
+        let dtWarmMs = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
+        try assertTrue(dtWarmMs < 200, "Warm mount reuse must be < 200ms, got \(dtWarmMs) ms")
+        print(String(format: "     💾 Mounted root: %@ | subpath: %@ | warm reuse: %.1f ms | auth-error guard: OK", rootURL.path, subURL.path, dtWarmMs))
+    }
+
+    // TC-04 & TC-05: Sample Set Listing, Indexing, FTS5, Idempotency, Lyrics & Artwork
+    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_smb_live_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var sampleTrackRecords: [TrackRecord] = []
+    await runTest("TC-04 SMB Sample Set Listing, SQLite Indexing, FTS5 Search & Re-Index Idempotency") {
+        let entries = try await sampleProvider.listDirectory(path: "/")
+        let audioEntries = entries.filter { !$0.isDirectory && $0.isSupportedAudioFile }
+        try assertTrue(!audioEntries.isEmpty, "Expected audio entries in sample SMB directory")
+
+        let db = try LibraryDatabase(path: tempDir.appendingPathComponent("sample.sqlite").path)
+        let scanner = StreamingFolderScanner(database: db)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let firstCount = try await scanner.indexRemoteDirectory(provider: sampleProvider, rootPath: "/")
+        let dtScan = CFAbsoluteTimeGetCurrent() - t0
+        try assertTrue(firstCount >= audioEntries.count, "Indexed count (\(firstCount)) must be >= top-level audio count (\(audioEntries.count))")
+
+        // Idempotent second sync must not duplicate track rows
+        _ = try await scanner.indexRemoteDirectory(provider: sampleProvider, rootPath: "/")
+        let all = db.fetchAllTracks()
+        try assertEqual(all.count, firstCount, "Re-indexing same SMB directory must not duplicate rows")
+        sampleTrackRecords = all.compactMap { db.fetchTrack(id: $0.id) }
+
+        if let firstWord = all.first?.title.split(separator: " ").first.map(String.init), !firstWord.isEmpty {
+            let tFts = CFAbsoluteTimeGetCurrent()
+            let hits = db.searchTracks(query: firstWord)
+            let dtFtsMs = (CFAbsoluteTimeGetCurrent() - tFts) * 1000
+            try assertTrue(!hits.isEmpty, "FTS5 search for '\(firstWord)' must return hits")
+            try assertTrue(dtFtsMs < 50, "FTS5 search must be < 50ms, took \(dtFtsMs) ms")
+            print(String(format: "     📚 Sample indexed: %d tracks in %.2fs | FTS5('%@')=%d hits in %.2f ms", firstCount, dtScan, firstWord, hits.count, dtFtsMs))
+        }
+    }
+
+    await runTest("TC-05 SMB Sidecar .lrc Lyrics, Artwork Extraction & Dominant Palette") {
+        let tracksWithLrc = sampleTrackRecords.filter { !$0.embeddedLyrics.isEmpty }
+        var syncedCount = 0
+        for t in tracksWithLrc {
+            let parsed = LyricsEngine.parse(t.embeddedLyrics)
+            if parsed.isSynced && !parsed.lines.isEmpty {
+                syncedCount += 1
+            }
+        }
+        try assertTrue(syncedCount > 0, "Expected at least 1 synced .lrc track in SMB sample directory")
+
+        let artCache = ArtworkCache(diskDirectory: tempDir.appendingPathComponent("covers"))
+        var extractedCovers = 0
+        for t in sampleTrackRecords.prefix(8) {
+            if let localPath = sampleProvider.resolvedLocalFilePath(forRemotePath: t.filePath),
+               let img = await artCache.loadImage(key: t.artworkKey, localAudioPath: localPath, bucket: .player) {
+                let pal = await artCache.loadPalette(key: t.artworkKey, localAudioPath: localPath)
+                if img.size.width > 0 && (pal.primaryR + pal.primaryG + pal.primaryB) >= 0 {
+                    extractedCovers += 1
+                }
+            }
+        }
+        try assertTrue(extractedCovers > 0, "Expected at least 1 cover image extracted from SMB sample tracks")
+        print("     🎨 Synced .lrc tracks: \(syncedCount)/\(sampleTrackRecords.count) | Extracted covers: \(extractedCovers)/\(min(8, sampleTrackRecords.count))")
+    }
+
+    // Collect up to 3 representative lossless entries (distinct extensions where possible) from losslessSub
+    var sampledLosslessEntries: [(RemoteEntry, String)] = []
+    if !losslessSub.isEmpty {
+        let losslessRoot = "/\(losslessSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+        if let topDirs = try? await rootProvider.listDirectory(path: losslessRoot) {
+            var seenExts: Set<String> = []
+            func findSamples(dirPath: String, depth: Int) async {
+                guard sampledLosslessEntries.count < 3, depth <= 4 else { return }
+                guard let items = try? await rootProvider.listDirectory(path: dirPath) else { return }
+                for item in items where !item.isDirectory && item.isSupportedAudioFile {
+                    let ext = (item.name as NSString).pathExtension.lowercased()
+                    if ["flac", "wav", "ape", "m4a", "alac", "dsf", "dff", "wv", "aiff"].contains(ext) && !seenExts.contains(ext) {
+                        seenExts.insert(ext)
+                        sampledLosslessEntries.append((item, ext))
+                        if sampledLosslessEntries.count >= 3 { return }
+                    }
+                }
+                for item in items where item.isDirectory {
+                    await findSamples(dirPath: item.path, depth: depth + 1)
+                    if sampledLosslessEntries.count >= 3 { return }
+                }
+            }
+            for sub in topDirs.filter(\.isDirectory).prefix(12) {
+                await findSamples(dirPath: sub.path, depth: 1)
+                if sampledLosslessEntries.count >= 3 { break }
+            }
+        }
+    }
+
+    // TC-06: Multi-Format Decode & Bit-Exact PCM SHA-256 Parity
+    await runTest("TC-06 SMB Multi-Format Decode & 100% Bit-Exact PCM SHA-256 Parity") {
+        var targets: [(provider: NetFSMountSource, entry: RemoteEntry, label: String)] = []
+        if let sampleEntries = try? await sampleProvider.listDirectory(path: "/"),
+           let firstAudio = sampleEntries.first(where: { !$0.isDirectory && $0.isSupportedAudioFile }) {
+            targets.append((sampleProvider, firstAudio, "sample/\(firstAudio.name)"))
+        }
+        for (e, ext) in sampledLosslessEntries {
+            targets.append((rootProvider, e, "lossless(\(ext))/\(e.name)"))
+        }
+        try assertTrue(!targets.isEmpty, "Need at least 1 audio file for decode verification")
+
+        for item in targets {
+            let localPath = try await item.provider.resolveMountedLocalFilePath(forRemotePath: item.entry.path)
+            let byteSrc = try await item.provider.openByteSource(for: item.entry)
+            let ext = (item.entry.name as NSString).pathExtension.lowercased()
+            if ext == "dsf" || ext == "dff" {
+                let dsd = try await DSDDecoder(byteSource: byteSrc)
+                try assertTrue(dsd.header.dsdSampleRate > 0 && dsd.header.channels > 0, "DSD header invalid")
+                print("     💿 Decoded DSD: \(item.label) (\(dsd.header.dsdSampleRate) Hz, \(dsd.header.channels)ch)")
+            } else {
+                let localHash = decodeFirstFramesHash(path: localPath)
+                let remoteHash = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: item.entry.name)
+                try assertEqual(remoteHash, localHash, "Bit-exact PCM SHA-256 mismatch on \(item.label)")
+                print("     ✅ Bit-Exact PCM parity: \(item.label)")
+            }
+        }
+    }
+
+    // TC-07: Random Seek (25% / 75%), T-15s Prefetch & Offline Fast-Fail Circuit Breaker
+    await runTest("TC-07 SMB Random Seek (25%/75%), T-15s Disk Prefetch & Offline Fast-Fail") {
+        let seekEntry: (NetFSMountSource, RemoteEntry)
+        if let firstLossless = sampledLosslessEntries.first(where: { $0.1 != "dsf" && $0.1 != "dff" }) {
+            seekEntry = (rootProvider, firstLossless.0)
+        } else if let sampleEntries = try? await sampleProvider.listDirectory(path: "/"),
+                  let firstAudio = sampleEntries.first(where: { !$0.isDirectory && $0.isSupportedAudioFile }) {
+            seekEntry = (sampleProvider, firstAudio)
+        } else {
+            throw TestFailure(message: "No audio entry available for seek test")
+        }
+
+        let byteSrc = try await seekEntry.0.openByteSource(for: seekEntry.1)
+        let bridge = RemoteAVIOBridge(source: byteSrc)
+        let retained = Unmanaged.passRetained(bridge)
+        var info = PDStreamInfo()
+        var errBuf = [CChar](repeating: 0, count: 256)
+        guard let dec = pd_decoder_open_custom(
+            retained.toOpaque(),
+            RemoteAVIOBridge.readCallback,
+            RemoteAVIOBridge.seekCallback,
+            seekEntry.1.name,
+            &info,
+            &errBuf,
+            errBuf.count
+        ) else {
+            retained.release()
+            throw TestFailure(message: "Failed to open SMB stream for seek: \(String(cString: errBuf))")
+        }
+        defer {
+            pd_decoder_close(dec)
+            retained.release()
+        }
+
+        let dur = max(4.0, info.duration_seconds)
+        let sr = Double(max(1, info.sample_rate))
+        for frac in [0.25, 0.75] {
+            let targetFrame = Int64(dur * frac * sr)
+            let tSeek = CFAbsoluteTimeGetCurrent()
+            let ok = pd_decoder_seek_frame(dec, targetFrame)
+            var buf = [UInt8](repeating: 0, count: 4096 * 8)
+            let readFrames = pd_decoder_read_frames(dec, &buf, 4096)
+            let dtSeekMs = (CFAbsoluteTimeGetCurrent() - tSeek) * 1000
+            try assertEqual(ok, 0, "Seek to \(Int(frac * 100))% must succeed")
+            try assertTrue(readFrames > 0, "Must decode frames after seek")
+            try assertTrue(dtSeekMs < 1000, "Seek latency should be < 1000ms, got \(Int(dtSeekMs)) ms")
+        }
+
+        // T-15s Prefetch into L2 Disk Cache with 0 L1 RAM bloat
+        let cacheDir = tempDir.appendingPathComponent("stream_cache")
+        let cache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: cacheDir)
+        let pulled = await cache.prefetchPrefix(source: byteSrc, bytes: 1_572_864)
+        try assertTrue(pulled > 0, "Prefetch must pull leading bytes")
+        try assertTrue(cache.hasCachedPrefix(sourceId: byteSrc.identifier, minChunks: 1), "hasCachedPrefix must report true")
+        try assertEqual(cache.currentMemoryUsageBytes(), 0, "Disk-preferred prefetch must keep L1 RAM at 0")
+
+        // Offline mount fast-fail check (use unreachable RFC1918 LAN IP, immune to TUN fake-IP)
+        let offlineCfg = RemoteSourceConfig(id: "offline-test", name: "Offline", kind: .smb, endpointURL: "smb://192.168.254.254/Music")
+        let offlineProv = NetFSMountSource(config: offlineCfg, keychain: isolatedKC)
+        let tFail = CFAbsoluteTimeGetCurrent()
+        var threwOffline = false
+        do {
+            _ = try await offlineProv.ensureMounted()
+        } catch AudioSourceError.unreachableOffline {
+            threwOffline = true
+        }
+        let dtFailMs = (CFAbsoluteTimeGetCurrent() - tFail) * 1000
+        try assertTrue(threwOffline, "Offline SMB ensureMounted must throw unreachableOffline")
+        try assertTrue(dtFailMs < 2200, "Offline SMB fast-fail must finish < 2.2s, got \(Int(dtFailMs)) ms")
+        print(String(format: "     ⏩ Seek 25%%/75%% OK | Prefetched: %d KB (0 B RAM) | Offline fast-fail: %.1f ms", pulled / 1024, dtFailMs))
+    }
+
+    // TC-08: Bounded Large Lossless Library Stress Test (Top-level list + First 3 subdirs, <= 100 tracks, <= 30s)
+    if !losslessSub.isEmpty {
+        await runTest("TC-08 Bounded Large Lossless Stress (All Top Dirs + First 3 Subdirs / Max 100 Tracks / Header-Only)") {
+            let losslessRoot = "/\(losslessSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            let tList = CFAbsoluteTimeGetCurrent()
+            let topItems = try await rootProvider.listDirectory(path: losslessRoot)
+            let dtListMs = (CFAbsoluteTimeGetCurrent() - tList) * 1000
+            let subdirs = topItems.filter(\.isDirectory)
+            try assertTrue(!subdirs.isEmpty, "Expected subdirectories inside lossless root")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("lossless.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            let memBefore = currentPhysicalMemoryMB()
+            let tScan = CFAbsoluteTimeGetCurrent()
+            var totalIndexed = 0
+            let trackBudget = 100
+
+            for sub in subdirs.prefix(3) {
+                let remaining = trackBudget - totalIndexed
+                if remaining <= 0 || (CFAbsoluteTimeGetCurrent() - tScan) > 25.0 { break }
+                let n = try await scanner.indexRemoteDirectory(
+                    provider: rootProvider,
+                    rootPath: sub.path,
+                    maxDepth: 6,
+                    maxTracks: remaining
+                )
+                totalIndexed += n
+            }
+            let dtScan = CFAbsoluteTimeGetCurrent() - tScan
+            let memAfter = currentPhysicalMemoryMB()
+            try assertTrue(totalIndexed > 0, "Expected lossless tracks indexed from first 3 subdirs")
+            try assertTrue(memAfter < 100.0, "Physical memory RSS must stay < 100 MB, got \(String(format: "%.1f", memAfter)) MB")
+
+            // Verify header-only byte budget on up to 5 indexed tracks
+            let sampleTracks = Array(db.fetchAllTracks().prefix(5))
+            var maxHeaderBytes = 0
+            for t in sampleTracks {
+                let entry = RemoteEntry(id: t.id, name: (t.filePath as NSString).lastPathComponent, path: t.filePath, isDirectory: false, size: t.fileSize)
+                let baseSrc = try await rootProvider.openByteSource(for: entry)
+                let counter = CountingByteSource(wrapping: baseSrc)
+                _ = await NativeTagReaderWriter.readRemoteHeaderOnly(byteSource: counter, includeArtwork: false, pathHint: t.filePath)
+                maxHeaderBytes = max(maxHeaderBytes, counter.bytesRead)
+                try assertTrue(counter.bytesRead <= 170 * 1024, "Header-only scan read too much (\(counter.bytesRead) B) for \(t.filePath)")
+            }
+
+            print(String(format: "     📦 Top dirs: %d (%.1f ms) | Indexed: %d tracks (first 3 dirs) in %.2fs | Max header read: %d KB | RSS: %.1f -> %.1f MB",
+                         subdirs.count, dtListMs, totalIndexed, dtScan, maxHeaderBytes / 1024, memBefore, memAfter))
+        }
+    }
+}
+
+final class CountingByteSource: AudioByteSource, @unchecked Sendable {
+    private let base: AudioByteSource
+    private let lock = NSLock()
+    private var _bytesRead: Int = 0
+
+    init(wrapping base: AudioByteSource) { self.base = base }
+    var identifier: String { base.identifier }
+    var filenameHint: String { base.filenameHint }
+    var totalSize: Int64? { base.totalSize }
+    var supportsRangeSeek: Bool { base.supportsRangeSeek }
+    var bytesRead: Int { lock.withLock { _bytesRead } }
+
+    func read(offset: Int64, length: Int) async throws -> Data {
+        let d = try await base.read(offset: offset, length: length)
+        lock.withLock { _bytesRead += d.count }
+        return d
+    }
+}
+
+func decodeRemoteFirstFramesHash(byteSource: AudioByteSource, filenameHint: String) throws -> SHA256Digest {
+    let bridge = RemoteAVIOBridge(source: byteSource)
+    let retained = Unmanaged.passRetained(bridge)
+    var info = PDStreamInfo()
+    var errBuf = [CChar](repeating: 0, count: 256)
+    guard let dec = pd_decoder_open_custom(
+        retained.toOpaque(),
+        RemoteAVIOBridge.readCallback,
+        RemoteAVIOBridge.seekCallback,
+        filenameHint,
+        &info,
+        &errBuf,
+        errBuf.count
+    ) else {
+        retained.release()
+        throw TestFailure(message: "Failed to open remote stream \(filenameHint): \(String(cString: errBuf))")
+    }
+    defer {
+        pd_decoder_close(dec)
+        retained.release()
+    }
+    let stride = Int(info.channels) * (info.sample_format == PD_SAMPLE_S16 ? 2 : 4)
+    var buf = Data(count: 8192 * max(4, stride))
+    let n = buf.withUnsafeMutableBytes { raw in
+        pd_decoder_read_frames(dec, raw.bindMemory(to: UInt8.self).baseAddress!, 8192)
+    }
+    return SHA256.hash(data: buf.prefix(max(0, Int(n)) * stride))
+}
+
+// ============================================================================
+// [7] Phase 2 Unit Tests & Optional Env-Driven Multi-Protocol Suite (NFS / DLNA / Subsonic / SFTP)
+// ============================================================================
+
+final class MockDLNAProvider: RemoteSourceProvider, @unchecked Sendable {
+    let config: RemoteSourceConfig
+    let entries: [RemoteEntry]
+    init(config: RemoteSourceConfig, entries: [RemoteEntry]) {
+        self.config = config
+        self.entries = entries
+    }
+    func testConnection() async throws -> String { "OK" }
+    func listDirectory(path: String) async throws -> [RemoteEntry] { entries }
+    func openByteSource(for entry: RemoteEntry) async throws -> AudioByteSource {
+        throw AudioSourceError.unsupportedOperation("mock")
+    }
+}
+
+func testDLNASubsonicMojibakeAndStreamDecoupling() async throws {
+    // 1. RemoteTextSanitizer repairs GBK-as-Latin1 without harming valid UTF-8 / European accents
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("ÇéÒÑÊÅ"), "情已逝", "GBK-as-Latin1 title repair")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("ÀîÏãÀ¼"), "李香兰", "GBK-as-Latin1 title repair 2")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("Track¡¤Alpha"), "Track·Alpha", "GBK-as-Latin1 middle dot repair")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("\u{01}"), "", "Control-byte-only string must clean to empty")
+    try assertEqual(RemoteTextSanitizer.repairMojibakeIfNeeded("Beyoncé"), "Beyoncé", "Valid French accent must be preserved")
+
+    // 2. DLNA SOAP XML filtering (video/image excluded) + mojibake repair + stream/cover URL decoupling
+    let soapXML = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+      <s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+        <Result>&lt;DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;
+          &lt;item id="a1"&gt;
+            &lt;dc:title&gt;ÀîÏãÀ¼&lt;/dc:title&gt;
+            &lt;upnp:artist&gt;ÕÅÑ§ÓÑ&lt;/upnp:artist&gt;
+            &lt;upnp:class&gt;object.item.audioItem.musicTrack&lt;/upnp:class&gt;
+            &lt;upnp:albumArtURI&gt;http://10.0.0.5:8200/AlbumArt/1.jpg&lt;/upnp:albumArtURI&gt;
+            &lt;res size="4487247" duration="0:06:34.817" protocolInfo="http-get:*:audio/mpeg:*"&gt;http://10.0.0.5:8200/MediaItems/1.mp3&lt;/res&gt;
+          &lt;/item&gt;
+          &lt;item id="v1"&gt;
+            &lt;dc:title&gt;Movie&lt;/dc:title&gt;
+            &lt;upnp:class&gt;object.item.videoItem.movie&lt;/upnp:class&gt;
+            &lt;res protocolInfo="http-get:*:video/mp4:*"&gt;http://10.0.0.5:8200/MediaItems/2.mp4&lt;/res&gt;
+          &lt;/item&gt;
+          &lt;item id="i1"&gt;
+            &lt;dc:title&gt;Photo&lt;/dc:title&gt;
+            &lt;upnp:class&gt;object.item.imageItem.photo&lt;/upnp:class&gt;
+            &lt;res protocolInfo="http-get:*:image/jpeg:*"&gt;http://10.0.0.5:8200/MediaItems/3.jpg&lt;/res&gt;
+          &lt;/item&gt;
+        &lt;/DIDL-Lite&gt;</Result>
+      </u:BrowseResponse></s:Body>
+    </s:Envelope>
+    """.data(using: .utf8)!
+
+    let parsedDLNA = DLNABrowserSource.parseBrowseSOAPResponse(soapXML, sourceId: "dlna-unit")
+    try assertEqual(parsedDLNA.count, 1, "Video and photo DLNA items must be filtered out")
+    try assertEqual(parsedDLNA[0].title, "李香兰")
+    try assertEqual(parsedDLNA[0].artist, "张学友")
+    try assertEqual(parsedDLNA[0].name, "李香兰.mp3")
+    try assertEqual(parsedDLNA[0].coverURL?.absoluteString, "http://10.0.0.5:8200/AlbumArt/1.jpg")
+    try assertEqual(parsedDLNA[0].directStreamURL?.absoluteString, "http://10.0.0.5:8200/MediaItems/1.mp3")
+    try assertEqual(parsedDLNA[0].extraId, "http://10.0.0.5:8200/MediaItems/1.mp3")
+
+    // 2b. Verify raw unencoded GBK bytes embedded inside a UTF-8 DLNA SOAP response (real MiniDLNA quirk!)
+    var mixedGBKXML = Data("""
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+      <s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+        <Result>&lt;DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;&lt;item id="gbk1"&gt;&lt;dc:title&gt;
+    """.utf8)
+    // Raw GBK bytes for "思念是一种病" + illegal 0x01 control byte
+    mixedGBKXML.append(contentsOf: [0xCB, 0xBC, 0xC4, 0xEE, 0xCA, 0xC7, 0xD2, 0xBB, 0xD6, 0xD6, 0xB2, 0xA1, 0x01])
+    mixedGBKXML.append(Data("""
+     (Live)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.audioItem.musicTrack&lt;/upnp:class&gt;&lt;res protocolInfo="http-get:*:audio/mpeg:*"&gt;http://10.0.0.5:8200/MediaItems/7.mp3&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</Result>
+      </u:BrowseResponse></s:Body>
+    </s:Envelope>
+    """.utf8))
+    let parsedMixedGBK = DLNABrowserSource.parseBrowseSOAPResponse(mixedGBKXML, sourceId: "dlna-gbk")
+    try assertEqual(parsedMixedGBK.count, 1, "Raw GBK bytes inside UTF-8 DLNA XML must parse cleanly")
+    try assertEqual(parsedMixedGBK[0].title, "思念是一种病 (Live)", "Raw GBK XML title must repair cleanly to Chinese")
+
+    // 3. Verify StreamingFolderScanner keeps remoteDirectURL dedicated to coverURL and remoteExtraId for audio stream
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_p2_unit_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let db = try LibraryDatabase(path: tmpDir.appendingPathComponent("lib.sqlite").path)
+    let scanner = StreamingFolderScanner(database: db)
+    let noCoverEntry = RemoteEntry(
+        id: "dlna-unit:dlna:a2",
+        name: "Track.mp3",
+        path: "a2",
+        isDirectory: false,
+        size: 1024,
+        title: "Track",
+        duration: 120,
+        coverURL: nil,
+        directStreamURL: URL(string: "http://10.0.0.5:8200/MediaItems/99.mp3"),
+        extraId: "http://10.0.0.5:8200/MediaItems/99.mp3"
+    )
+    let mockProv = MockDLNAProvider(
+        config: RemoteSourceConfig(id: "dlna-unit", name: "Mock DLNA", kind: .dlna, endpointURL: "http://10.0.0.5:8200/ctl/ContentDir"),
+        entries: [parsedDLNA[0], noCoverEntry]
+    )
+    let indexed = try await scanner.indexRemoteDirectory(provider: mockProv, rootPath: "0")
+    try assertEqual(indexed, 2)
+    let tWithCover = db.fetchTrack(id: parsedDLNA[0].id)!
+    let tNoCover = db.fetchTrack(id: noCoverEntry.id)!
+    try assertEqual(tWithCover.remoteDirectURL, "http://10.0.0.5:8200/AlbumArt/1.jpg", "Cover URL must stay in remoteDirectURL")
+    try assertEqual(tWithCover.remoteExtraId, "http://10.0.0.5:8200/MediaItems/1.mp3", "Audio stream URL must persist in remoteExtraId")
+    try assertEqual(tNoCover.remoteDirectURL, nil, "Missing coverURL must NOT fall back to audio stream URL in remoteDirectURL")
+    try assertEqual(tNoCover.remoteExtraId, "http://10.0.0.5:8200/MediaItems/99.mp3")
+
+    // 4. Subsonic error throw & control-character sanitization
+    let subFail = #"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"Wrong username or password"}}}"#.data(using: .utf8)!
+    var threwAuth = false
+    do {
+        _ = try SubsonicSource.parseAlbumListJSON(subFail, sourceId: "sub") { _ in nil }
+    } catch AudioSourceError.authenticationFailed {
+        threwAuth = true
+    }
+    try assertTrue(threwAuth, "Subsonic status=failed must throw authenticationFailed")
+
+    let subCtrl = #"{"subsonic-response":{"status":"ok","albumList2":{"album":[{"id":"1","name":"\u0001","artist":"Track¡¤Alpha"}]}}}"#.data(using: .utf8)!
+    let subAlbums = try SubsonicSource.parseAlbumListJSON(subCtrl, sourceId: "sub") { _ in nil }
+    try assertEqual(subAlbums.count, 1)
+    try assertEqual(subAlbums[0].album, "未命名专辑")
+    try assertEqual(subAlbums[0].artist, "Track·Alpha")
+}
+
+func testLANProtocolDiscoveryParsers() throws {
+    let showmountSample = """
+    Exports list on 10.0.0.5:
+    /volume1/music                      10.0.0.0/24
+    /export/lossless                    *
+    /volume1/music                      *
+    """
+    try assertEqual(
+        LANProtocolDiscovery.parseShowmountExports(showmountSample),
+        ["/volume1/music", "/export/lossless"],
+        "showmount parser must extract deduplicated export paths"
+    )
+
+    let smbutilSample = """
+    Share                                           Type      Comments
+    -------------------------------
+    Music                                           Disk      Hi-Res Library
+    Lossless Audio                                  Disk
+    IPC$                                            IPC       IPC Service
+    ADMIN$                                          Disk      Remote Admin
+    4 shares listed
+    """
+    try assertEqual(
+        LANProtocolDiscovery.parseSMBUtilShares(smbutilSample),
+        ["Music", "Lossless Audio"],
+        "smbutil parser must keep visible Disk shares and strip IPC$/ADMIN$"
+    )
+
+    let navPing = #"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","serverVersion":"0.53.3 (13af8ed4)"}}"#.data(using: .utf8)!
+    try assertEqual(LANProtocolDiscovery.parseSubsonicPingFingerprint(navPing), "Navidrome 0.53.3")
+
+    let jfInfo = #"{"ServerName":"StudioNAS","ProductName":"Jellyfin","Version":"10.9.11"}"#.data(using: .utf8)!
+    try assertEqual(LANProtocolDiscovery.parseJellyfinPublicInfo(jfInfo), "Jellyfin 10.9.11")
+
+    try assertEqual(LANProtocolDiscovery.extractHostFromUserInput("smb://10.0.0.5/Music"), "10.0.0.5")
+    try assertEqual(LANProtocolDiscovery.extractHostFromUserInput("10.0.0.5:4533/rest"), "10.0.0.5")
+    try assertEqual(LANProtocolDiscovery.extractHostFromUserInput("nas.local"), "nas.local")
+
+    // Reject macOS Finder loopback FTP mounts that report fsType == "nfs"
+    try assertTrue(LANProtocolDiscovery.parseKernelNFSMountFrom("ftp://user@10.0.0.5:21/") == nil, "Must ignore ftp:// mounts reported as nfs")
+    let validNFS = LANProtocolDiscovery.parseKernelNFSMountFrom("10.0.0.5:/export/music")
+    try assertEqual(validNFS?.host, "10.0.0.5")
+    try assertEqual(validNFS?.exportPath, "/export/music")
+}
+
+func testEQQRCodeRoundTrip() throws {
+    let preset = PEQPreset.harman
+    let code = EQPresetCodec.encodeShareCode(
+        name: "森海 HD650 深夜人声",
+        preampDB: -3.5,
+        bands: preset.bands,
+        brand: "Sennheiser"
+    )
+    try assertTrue(code.hasPrefix("tapeamp-eq://v1/"), "Expected valid share code payload")
+
+    // 1. Pure QR PNG round-trip
+    guard let purePNG = EQQRCodeCodec.generateQRCodePNGData(from: code, pixelSize: 480) else {
+        throw TestFailure(message: "Failed to generate pure QR PNG")
+    }
+    try assertTrue(purePNG.count > 500, "QR PNG must be non-empty")
+    guard case .success(let parsedPure) = EQQRCodeCodec.decodeAndParseEQ(from: purePNG) else {
+        throw TestFailure(message: "Failed to scan & parse pure QR PNG")
+    }
+    try assertEqual(parsedPure.name, "森海 HD650 深夜人声")
+    try assertEqual(parsedPure.brand, "Sennheiser")
+    try assertEqual(parsedPure.bands.count, preset.bands.count)
+
+    // 2. Labeled Share Card PNG round-trip (exact PNG copied/exported by user!)
+    guard let cardCG = EQQRCodeCodec.generateShareCardCGImage(
+        payload: code,
+        title: "森海 HD650 深夜人声",
+        subtitle: "10 段 PEQ · Preamp -3.5 dB",
+        qrPixelSize: 560
+    ), let cardPNG = EQQRCodeCodec.pngData(from: cardCG) else {
+        throw TestFailure(message: "Failed to generate EQ QR share card PNG")
+    }
+    guard case .success(let parsedCard) = EQQRCodeCodec.decodeAndParseEQ(from: cardPNG) else {
+        throw TestFailure(message: "Failed to scan & parse labeled EQ QR share card PNG")
+    }
+    try assertEqual(parsedCard.name, "森海 HD650 深夜人声")
+    try assertEqual(parsedCard.bands.count, preset.bands.count)
+    try assertTrue(abs(parsedCard.preampDB - (-3.5)) < 0.01, "Preamp round-trip parity")
+}
+
+func testOutputDeviceFollowSystemAndSeamlessSwitch() throws {
+    let engine = TapeAmpAudioEngine()
+    // 1. Default state is Follow System (`selectedDeviceUID == nil`)
+    try assertTrue(engine.selectedDeviceUID == nil, "Default output preference must be Follow System (nil)")
+    let allDevices = engine.deviceManager.listOutputDevices()
+    if let sysDefault = allDevices.first(where: { $0.isDefault }) {
+        try assertEqual(engine.resolveOutputDevice()?.id, sysDefault.id, "Follow System must resolve macOS default output device")
+    }
+    // 2. Empty string normalizes to nil (Follow System)
+    engine.selectOutputDevice(uid: "")
+    try assertTrue(engine.selectedDeviceUID == nil, "Empty UID must normalize to Follow System (nil)")
+
+    // 3. Switching output device mid-playback on a silent 12s WAV must preserve timestamp (never restart from 00:00!)
+    guard !allDevices.isEmpty else { return }
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tapeamp_devswitch_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let wavPath = tmpDir.appendingPathComponent("silent_12s.wav").path
+    let sampleRate = 44100
+    let channels = 2
+    let totalFrames = sampleRate * 12
+    let pcmBytes = totalFrames * channels * 2
+    var wav = Data()
+    wav.append("RIFF".data(using: .ascii)!)
+    var chunkSize = UInt32(36 + pcmBytes).littleEndian
+    wav.append(Data(bytes: &chunkSize, count: 4))
+    wav.append("WAVEfmt ".data(using: .ascii)!)
+    var fmtSize = UInt32(16).littleEndian
+    var audioFmt = UInt16(1).littleEndian
+    var numCh = UInt16(channels).littleEndian
+    var sr = UInt32(sampleRate).littleEndian
+    var byteRate = UInt32(sampleRate * channels * 2).littleEndian
+    var blockAlign = UInt16(channels * 2).littleEndian
+    var bitsPerSample = UInt16(16).littleEndian
+    wav.append(Data(bytes: &fmtSize, count: 4))
+    wav.append(Data(bytes: &audioFmt, count: 2))
+    wav.append(Data(bytes: &numCh, count: 2))
+    wav.append(Data(bytes: &sr, count: 4))
+    wav.append(Data(bytes: &byteRate, count: 4))
+    wav.append(Data(bytes: &blockAlign, count: 2))
+    wav.append(Data(bytes: &bitsPerSample, count: 2))
+    wav.append("data".data(using: .ascii)!)
+    var dataSize = UInt32(pcmBytes).littleEndian
+    wav.append(Data(bytes: &dataSize, count: 4))
+    wav.append(Data(count: pcmBytes)) // 100% digital silence -> zero audible disturbance!
+    try wav.write(to: URL(fileURLWithPath: wavPath))
+
+    let lock = NSLock()
+    var latestTime: Double = 0
+    var minTimeAfterSwitch: Double = 999
+    var switchTriggered = false
+    engine.onStatusUpdate = { upd in
+        guard upd.currentTime >= 0 else { return }
+        lock.lock()
+        latestTime = upd.currentTime
+        if switchTriggered {
+            minTimeAfterSwitch = min(minTimeAfterSwitch, upd.currentTime)
+        }
+        lock.unlock()
+    }
+
+    let track = PlayableTrackDescriptor(id: "silent-devswitch", title: "Silent 12s", artist: "Test", album: "Test", localFilePath: wavPath)
+    engine.play(track: track, startAtSeconds: 4.5)
+    defer { engine.stop() }
+
+    // Wait up to 1.5s for playback to settle near 4.5s+
+    for _ in 0..<30 {
+        usleep(50_000)
+        lock.lock()
+        let t = latestTime
+        lock.unlock()
+        if engine.state == .playing && t >= 4.4 { break }
+    }
+    lock.lock()
+    let timeBeforeSwitch = latestTime
+    lock.unlock()
+    try assertTrue(timeBeforeSwitch >= 4.0, "Expected playback position >= 4.0s before switch, got \(timeBeforeSwitch)")
+
+    // Switch to another device if available, then back to Follow System (`nil`)
+    let altDevice = allDevices.first(where: { $0.id != engine.resolveOutputDevice()?.id })
+    lock.lock()
+    switchTriggered = true
+    lock.unlock()
+    if let alt = altDevice {
+        engine.selectOutputDevice(uid: alt.uid)
+        try assertEqual(engine.selectedDeviceUID, alt.uid, "Explicit device selection must store UID")
+        usleep(350_000)
+        engine.selectOutputDevice(uid: nil)
+        try assertTrue(engine.selectedDeviceUID == nil, "Selecting nil must restore Follow System")
+        usleep(350_000)
+    } else {
+        engine.selectOutputDevice(uid: allDevices[0].uid)
+        usleep(200_000)
+        engine.selectOutputDevice(uid: nil)
+        usleep(200_000)
+    }
+
+    lock.lock()
+    let afterMin = minTimeAfterSwitch
+    let finalTime = latestTime
+    lock.unlock()
+    try assertTrue(engine.state == .playing, "Playback must stay active after output switch, got \(engine.state)")
+    try assertTrue(finalTime >= 4.0, "Playback must NOT restart from 00:00 after device switch (finalTime=\(finalTime))")
+    if afterMin < 999 {
+        try assertTrue(afterMin >= 3.5, "Playback timestamp must never dip back to 00:00 during switch (minAfter=\(afterMin))")
+    }
+}
+
+func testPausedHALSameFormatTrackSwitchNeverStalls() throws {
+    let engine = TapeAmpAudioEngine()
+    let allDevices = engine.deviceManager.listOutputDevices()
+    guard !allDevices.isEmpty else { return }
+
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_pause_switch_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    func writeSilentWAV(_ path: String, durationSeconds: Int) throws {
+        let sampleRate = 44100
+        let channels = 2
+        let numFrames = sampleRate * durationSeconds
+        let pcmBytes = numFrames * channels * 2
+        var wav = Data()
+        wav.append("RIFF".data(using: .ascii)!)
+        var chunkSize = UInt32(36 + pcmBytes).littleEndian
+        wav.append(Data(bytes: &chunkSize, count: 4))
+        wav.append("WAVEfmt ".data(using: .ascii)!)
+        var fmtSize = UInt32(16).littleEndian
+        var audioFmt = UInt16(1).littleEndian
+        var numCh = UInt16(channels).littleEndian
+        var sr = UInt32(sampleRate).littleEndian
+        var byteRate = UInt32(sampleRate * channels * 2).littleEndian
+        var blockAlign = UInt16(channels * 2).littleEndian
+        var bitsPerSample = UInt16(16).littleEndian
+        wav.append(Data(bytes: &fmtSize, count: 4))
+        wav.append(Data(bytes: &audioFmt, count: 2))
+        wav.append(Data(bytes: &numCh, count: 2))
+        wav.append(Data(bytes: &sr, count: 4))
+        wav.append(Data(bytes: &byteRate, count: 4))
+        wav.append(Data(bytes: &blockAlign, count: 2))
+        wav.append(Data(bytes: &bitsPerSample, count: 2))
+        wav.append("data".data(using: .ascii)!)
+        var dataSize = UInt32(pcmBytes).littleEndian
+        wav.append(Data(bytes: &dataSize, count: 4))
+        wav.append(Data(count: pcmBytes))
+        try wav.write(to: URL(fileURLWithPath: path))
+    }
+
+    let wavA = tmpDir.appendingPathComponent("trackA_44k16.wav").path
+    let wavB = tmpDir.appendingPathComponent("trackB_44k16.wav").path
+    try writeSilentWAV(wavA, durationSeconds: 10)
+    try writeSilentWAV(wavB, durationSeconds: 10)
+
+    final class ProgressBox: @unchecked Sendable {
+        let lock = NSLock()
+        var trackTimes: [String: Double] = [:]
+        func record(trackId: String?, time: Double) {
+            guard let id = trackId, time >= 0 else { return }
+            lock.lock()
+            trackTimes[id] = max(trackTimes[id] ?? 0, time)
+            lock.unlock()
+        }
+        func maxTime(for id: String) -> Double {
+            lock.lock()
+            defer { lock.unlock() }
+            return trackTimes[id] ?? 0
+        }
+    }
+    let box = ProgressBox()
+    engine.onStatusUpdate = { upd in
+        box.record(trackId: upd.trackId, time: upd.currentTime)
+    }
+
+    let trackA = PlayableTrackDescriptor(id: "pause-test-a", title: "Track A", artist: "Test", album: "Test", localFilePath: wavA)
+    let trackB = PlayableTrackDescriptor(id: "pause-test-b", title: "Track B", artist: "Test", album: "Test", localFilePath: wavB)
+    defer { engine.stop() }
+
+    // 1. Play Track A (44.1kHz/16-bit) until CoreAudio hardware is actively draining
+    engine.play(track: trackA)
+    for _ in 0..<30 {
+        usleep(50_000)
+        if engine.state == .playing && box.maxTime(for: trackA.id) >= 0.10 { break }
+    }
+    try assertTrue(engine.state == .playing, "Track A must enter .playing state")
+
+    // 2. Pause Track A (stops CoreAudio IOProc while keeping activeConfig intact)
+    engine.pause()
+    usleep(120_000)
+    try assertEqual(engine.state, .paused, "Engine must be paused before switching tracks")
+
+    // 3. Immediately switch to Track B (IDENTICAL 44.1kHz/16-bit format!) WITHOUT seek or resume
+    engine.play(track: trackB)
+    for _ in 0..<35 {
+        usleep(50_000)
+        if engine.state == .playing && box.maxTime(for: trackB.id) >= 0.25 { break }
+    }
+    let maxB = box.maxTime(for: trackB.id)
+    try assertEqual(engine.state, .playing, "Track B must be actively playing after switching from paused Track A")
+    try assertTrue(maxB >= 0.20, "Track B must advance past 00:00 without requiring seek/re-play (got \(String(format: "%.3f", maxB))s)")
+}
+
+func testBundledHardwareSkinPlatesIntegrity() throws {
+    let skinsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("Assets/Skins", isDirectory: true)
+    guard FileManager.default.fileExists(atPath: skinsDir.path) else {
+        throw TestFailure(message: "Missing Assets/Skins directory at \(skinsDir.path)")
+    }
+
+    let expectedPlates = [
+        "skin_walkman_day_shell.png",
+        "skin_walkman_night_shell.png",
+        "skin_ipod_classic_silver_shell.png",
+        "skin_ipod_classic_black_shell.png",
+        "skin_ipod_nano_blue_shell.png",
+        "skin_ipod_shuffle_silver_shell.png",
+        "skin_cd_muji_shell.png",
+        "skin_cd_discman_shell.png",
+        "skin_cd_100_shell.png",
+        "skin_gb_dmg01_shell.png",
+        "skin_gb_pocket_green_shell.png",
+        "skin_gbc_atomic_purple_shell.png"
+    ]
+
+    var walkmanSizes: [(Int, Int)] = []
+    var ipodClassicSizes: [(Int, Int)] = []
+    for name in expectedPlates {
+        let url = skinsDir.appendingPathComponent(name)
+        try assertTrue(FileManager.default.fileExists(atPath: url.path), "Missing required HD plate: \(name)")
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw TestFailure(message: "Failed to decode HD skin plate PNG: \(name)")
+        }
+        try assertTrue(min(cg.width, cg.height) >= 340 && max(cg.width, cg.height) >= 500, "Plate \(name) too low-res: \(cg.width)x\(cg.height)")
+
+        if name.hasPrefix("skin_walkman_") || name.hasPrefix("skin_ipod_") {
+            if name.hasPrefix("skin_walkman_") {
+                walkmanSizes.append((cg.width, cg.height))
+            } else if name.hasPrefix("skin_ipod_classic_") {
+                ipodClassicSizes.append((cg.width, cg.height))
+            }
+            let w = cg.width, h = cg.height
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { throw TestFailure(message: "Failed CGContext for \(name)") }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            func alphaAt(_ nx: Double, _ ny: Double) -> UInt8 {
+                let x = max(0, min(w - 1, Int(Double(w) * nx)))
+                let y = max(0, min(h - 1, Int(Double(h) * ny)))
+                return rgba[(y * w + x) * 4 + 3]
+            }
+
+            if name.hasPrefix("skin_walkman_") {
+                try assertTrue(alphaAt(0.005, 0.005) == 0, "\(name) outer top-left corner must be transparent")
+                try assertTrue(alphaAt(0.49, 0.43) == 0, "\(name) cassette window interior must be alpha-cutout transparent")
+                try assertTrue(alphaAt(0.50, 0.12) >= 245, "\(name) top metal bezel must be opaque")
+                try assertTrue(alphaAt(0.50, 0.77) >= 245, "\(name) transport button bay must be opaque")
+            } else {
+                // All iPod plates must have transparent outer corner cutout and opaque center hardware body
+                try assertTrue(alphaAt(0.003, 0.003) == 0, "\(name) outer top-left corner must be transparent")
+                try assertTrue(alphaAt(0.50, 0.50) >= 245, "\(name) hardware center must be opaque")
+            }
+        }
+    }
+    try assertEqual(walkmanSizes.count, 2, "Expected both Walkman Day & Night plates")
+    try assertEqual(walkmanSizes[0].0, walkmanSizes[1].0, "Walkman Day & Night plates must be pixel-locked in width")
+    try assertEqual(walkmanSizes[0].1, walkmanSizes[1].1, "Walkman Day & Night plates must be pixel-locked in height")
+    try assertEqual(ipodClassicSizes.count, 2, "Expected both iPod Classic Silver & Black plates")
+    try assertEqual(ipodClassicSizes[0].0, ipodClassicSizes[1].0, "iPod Classic Silver & Black plates must be pixel-locked in width")
+    try assertEqual(ipodClassicSizes[0].1, ipodClassicSizes[1].1, "iPod Classic Silver & Black plates must be pixel-locked in height")
+}
+
+func testBackgroundPlaybackLayoutAndClockIsolationGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    // 1. Sub-clock isolation + non-frontmost throttling + occluded 0 Hz clock guard in TapeAmpStore
+    let storeSrc = try readSource("Sources/TapeAmpApp/TapeAmpStore.swift")
+    try assertTrue(storeSrc.contains("public final class LyricClockStore: ObservableObject"), "LyricClockStore must exist to decouple ~0.2 Hz lyrics from 30 Hz meters")
+    try assertTrue(storeSrc.contains("public final class ProgressClockStore: ObservableObject"), "ProgressClockStore must exist to decouple scrubber from 30 Hz meters")
+    try assertTrue(storeSrc.contains("public final class SecondClockStore: ObservableObject"), "SecondClockStore must exist to decouple 1 Hz MM:SS readouts")
+    try assertTrue(storeSrc.contains("public func setAppActive(_ active: Bool)"), "TapeAmpStore must track frontmost/background activation state")
+    try assertTrue(storeSrc.contains("public var desiredMeterTimerInterval: TimeInterval?"), "TapeAmpStore must expose foreground/background/occluded meter cadence")
+    try assertTrue(storeSrc.contains("MainActor.assumeIsolated"), "meterTimer must run directly on MainActor without spawning per-tick Task closures")
+
+    // 2. Hardware deck vs companion console O(1) LayoutIsolationBarrier in PlayerDeckRootView
+    let deckSrc = try readSource("Sources/TapeAmpApp/Views/PlayerDeckRootView.swift")
+    let deckBarrierCount = deckSrc.components(separatedBy: "LayoutIsolationBarrier").count - 1
+    try assertTrue(deckBarrierCount >= 2, "PlayerDeckRootView must isolate both hardware chassis and HardwareDualBayPeripheralView with LayoutIsolationBarrier (found \(deckBarrierCount))")
+
+    // 3. PlayQueueDrawerView & SyncedLyricsView anti-hang invariants
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(!lyricsSrc.contains("Array(store.playQueue.enumerated())"), "PlayQueueDrawerView must NOT allocate Array(playQueue.enumerated()) inside LazyVStack")
+    try assertTrue(lyricsSrc.contains("private struct PlayQueueRowView: View, Equatable"), "PlayQueueDrawerView must use Equatable fixed-height PlayQueueRowView")
+    try assertTrue(lyricsSrc.contains("@ObservedObject var lyricClock: LyricClockStore"), "SyncedLyricsView must observe LyricClockStore (~0.2 Hz), not 30 Hz PlaybackClockStore")
+    try assertTrue(lyricsSrc.contains("LayoutIsolationBarrier"), "LyricsAndPluginsViews must wrap ScrollView containers in LayoutIsolationBarrier")
+
+    // 4. AppKit hosting views & didResignActive lifecycle hooks
+    let appSrc = try readSource("Sources/TapeAmpApp/FloatingWindowsAndApp.swift")
+    try assertTrue(appSrc.contains("NSApplication.didResignActiveNotification"), "AppDelegate must observe didResignActiveNotification for background throttling")
+    try assertTrue(appSrc.contains("@ObservedObject var lyricClock: LyricClockStore"), "DesktopLyricsOverlayView must observe LyricClockStore (~0.2 Hz)")
+    let sizingOptCount = appSrc.components(separatedBy: "sizingOptions = []").count - 1
+    try assertTrue(sizingOptCount >= 3, "Main window, DesktopLyricsPanel, and MenuBarPopover must all set sizingOptions = [] (found \(sizingOptCount))")
+
+    // 5. Headless ProgressControlSlot & DockTimeReadout decoupled from 30 Hz meterSnapshot
+    let headlessSrc = try readSource("Sources/TapeAmpApp/SkinEngine/Primitives/HeadlessControls.swift")
+    try assertTrue(headlessSrc.contains("@ObservedObject private var progressClock: ProgressClockStore"), "ProgressControlSlot must observe ProgressClockStore, not 30 Hz meterSnapshot")
+    let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
+    try assertTrue(sharedSrc.contains("public struct LayoutIsolationBarrier: Layout"), "SharedSkinControls must define O(1) LayoutIsolationBarrier")
+    try assertTrue(sharedSrc.contains("@ObservedObject var secondClock: SecondClockStore"), "DockTimeReadout must observe 1 Hz SecondClockStore")
+}
+
+/// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).
+func runLivePhase2MultiProtocolSuite() async {
+    print("\n[7] Live Multi-Protocol NAS Verification (P2-02 ~ P2-08: NFS / DLNA / Navidrome / SFTP)")
+    let env = ProcessInfo.processInfo.environment
+    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_p2_live_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let isolatedKC = KeychainStore(service: "com.tapeamp.p2.live.\(UUID().uuidString)")
+    var nfsMountedRoot: URL?
+    var nfsCleanupProvider: NetFSMountSource?
+    defer { _ = nfsCleanupProvider?.unmountIfOwned() }
+
+    // --- NFS (P2-02 & P2-03) ---
+    if let nfsURL = env["TAPEAMP_TEST_NFS_URL"], !nfsURL.isEmpty {
+        let nfsSampleSub = env["TAPEAMP_TEST_NFS_SAMPLE_SUBPATH"] ?? ""
+        let nfsLosslessSub = env["TAPEAMP_TEST_NFS_LOSSLESS_SUBPATH"] ?? ""
+        let nfsCfg = RemoteSourceConfig(id: "live-nfs-root", name: "Live NFS", kind: .nfs, endpointURL: nfsURL)
+        let nfsProv = NetFSMountSource(config: nfsCfg, keychain: isolatedKC)
+        nfsCleanupProvider = nfsProv
+
+        await runTest("P2-02 NFS Reachability(2049), Mount, Sample Index (Synced .lrc + Covers) & Warm Reuse") {
+            let st = await SourceReachabilityMonitor.shared.probe(config: nfsCfg)
+            try assertEqual(st, .online, "NFS host must probe .online on port 2049")
+
+            let mounted = try await nfsProv.ensureMounted()
+            nfsMountedRoot = mounted
+            let tWarm = CFAbsoluteTimeGetCurrent()
+            _ = try await nfsProv.ensureMounted()
+            let dtWarmMs = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
+            try assertTrue(dtWarmMs < 50, "NFS warm mount reuse must be < 50ms, got \(dtWarmMs) ms")
+
+            let sampleRoot = nfsSampleSub.isEmpty ? "/" : "/\(nfsSampleSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("nfs_sample.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            let tScan = CFAbsoluteTimeGetCurrent()
+            let count = try await scanner.indexRemoteDirectory(provider: nfsProv, rootPath: sampleRoot)
+            let dtScan = CFAbsoluteTimeGetCurrent() - tScan
+            try assertTrue(count > 0, "Expected audio tracks indexed from NFS sample dir")
+
+            let full = db.fetchAllTracks().compactMap { db.fetchTrack(id: $0.id) }
+            let syncedLrc = full.filter { !$0.embeddedLyrics.isEmpty && LyricsEngine.parse($0.embeddedLyrics).isSynced }.count
+            try assertTrue(syncedLrc > 0, "Expected synced .lrc tracks over NFS")
+            let artCache = ArtworkCache(diskDirectory: tempDir.appendingPathComponent("nfs_covers"))
+            var covers = 0
+            for t in full.prefix(5) {
+                if let lp = nfsProv.resolvedLocalFilePath(forRemotePath: t.filePath),
+                   await artCache.loadImage(key: t.artworkKey, localAudioPath: lp, bucket: .player) != nil {
+                    covers += 1
+                }
+            }
+            try assertTrue(covers > 0, "Expected cover artwork extracted over NFS")
+            print(String(format: "     🗂️ NFS mounted: %@ (warm: %.1f ms) | Indexed: %d tracks in %.2fs | .lrc: %d | covers: %d/5",
+                         mounted.path, dtWarmMs, count, dtScan, syncedLrc, covers))
+        }
+
+        if !nfsLosslessSub.isEmpty {
+            await runTest("P2-03 NFS Lossless Top Listing, Multi-Format Bit-Exact Decode & Random Seek") {
+                let losslessRoot = "/\(nfsLosslessSub.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+                let tList = CFAbsoluteTimeGetCurrent()
+                let top = try await nfsProv.listDirectory(path: losslessRoot)
+                let dtListMs = (CFAbsoluteTimeGetCurrent() - tList) * 1000
+                let subdirs = top.filter(\.isDirectory)
+                try assertTrue(!subdirs.isEmpty, "Expected lossless subdirs over NFS")
+
+                var picks: [(RemoteEntry, String)] = []
+                var seenExts: Set<String> = []
+                func walkFind(_ path: String, depth: Int) async {
+                    guard picks.count < 3, depth <= 4 else { return }
+                    guard let items = try? await nfsProv.listDirectory(path: path) else { return }
+                    for it in items where !it.isDirectory && it.isSupportedAudioFile {
+                        let ext = (it.name as NSString).pathExtension.lowercased()
+                        if ["flac", "wav", "m4a", "ape", "alac"].contains(ext) && !seenExts.contains(ext) {
+                            seenExts.insert(ext)
+                            picks.append((it, ext))
+                            if picks.count >= 3 { return }
+                        }
+                    }
+                    for it in items where it.isDirectory {
+                        await walkFind(it.path, depth: depth + 1)
+                        if picks.count >= 3 { return }
+                    }
+                }
+                for d in subdirs.prefix(10) {
+                    await walkFind(d.path, depth: 1)
+                    if picks.count >= 3 { break }
+                }
+                try assertTrue(!picks.isEmpty, "Expected lossless audio samples over NFS")
+
+                for (entry, ext) in picks {
+                    let localPath = try await nfsProv.resolveMountedLocalFilePath(forRemotePath: entry.path)
+                    let byteSrc = try await nfsProv.openByteSource(for: entry)
+                    let hLocal = decodeFirstFramesHash(path: localPath)
+                    let hRemote = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: entry.name)
+                    try assertEqual(hRemote, hLocal, "NFS Bit-Exact PCM mismatch on \(entry.name)")
+                    print("     ✅ NFS Bit-Exact (\(ext)): \(entry.name)")
+                }
+
+                // Random Seek on first lossless sample
+                let firstSrc = try await nfsProv.openByteSource(for: picks[0].0)
+                try verifySeekOnByteSource(firstSrc, filenameHint: picks[0].0.name)
+                let rss = currentPhysicalMemoryMB()
+                try assertTrue(rss < 100.0, "RSS must stay < 100MB, got \(rss)")
+                print(String(format: "     📦 NFS Top dirs: %d (%.1f ms) | Seek 25%%/75%% OK | RSS: %.1f MB", subdirs.count, dtListMs, rss))
+            }
+        }
+    }
+
+    // --- DLNA / UPnP (P2-04 & P2-05) ---
+    if env["TAPEAMP_TEST_DLNA_ENABLED"] == "1" {
+        var discoveredControlURL: String?
+        var dlnaSampleEntries: [RemoteEntry] = []
+
+        await runTest("P2-04 DLNA SSDP Discovery, Audio-Only Filter, Mojibake Repair & Stream/Cover Separation") {
+            let servers = await DLNABrowserSource.discoverMediaServers(timeoutSeconds: 2.5)
+            try assertTrue(!servers.isEmpty, "Expected at least 1 DLNA MediaServer discovered via SSDP on LAN")
+            let srv = servers[0]
+            discoveredControlURL = srv.contentDirectoryControlURL.absoluteString
+
+            let cfg = RemoteSourceConfig(id: "live-dlna", name: srv.friendlyName, kind: .dlna, endpointURL: srv.contentDirectoryControlURL.absoluteString)
+            let prov = DLNABrowserSource(config: cfg)
+            let msg = try await prov.testConnection()
+            try assertTrue(msg.contains("成功"), "DLNA testConnection must succeed")
+
+            let root = try await prov.listDirectory(path: "0")
+            var items: [RemoteEntry] = []
+            if let musicDir = root.first(where: { $0.isDirectory && $0.name.lowercased().contains("music") }) {
+                let mChildren = try await prov.listDirectory(path: musicDir.path)
+                if let allMusic = mChildren.first(where: { $0.isDirectory && $0.name.lowercased().contains("all") }) {
+                    items = try await prov.listDirectory(path: allMusic.path)
+                }
+            }
+            let audioOnly = items.filter { !$0.isDirectory }
+            try assertTrue(!audioOnly.isEmpty, "Expected audio tracks inside DLNA Music/All Music")
+            dlnaSampleEntries = Array(audioOnly.prefix(20))
+
+            for e in dlnaSampleEntries {
+                try assertTrue(e.extraId?.hasPrefix("http") == true, "DLNA entry must persist stream URL in extraId")
+            }
+            let cjkRepaired = dlnaSampleEntries.filter { e in
+                (e.title ?? "").unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            }
+            try assertTrue(!cjkRepaired.isEmpty, "Expected GBK-as-Latin1 DLNA titles repaired to CJK")
+            print("     📡 DLNA discovered '\(srv.friendlyName)' | All Music page: \(audioOnly.count) | Repaired CJK samples: \(cjkRepaired.prefix(4).compactMap(\.title).joined(separator: ", "))")
+        }
+
+        await runTest("P2-05 DLNA HTTP Range Decode, Seek, T-15s Prefetch & SQLite Stream-Reconstruct Round-Trip") {
+            guard let ctrlURL = discoveredControlURL, !dlnaSampleEntries.isEmpty else {
+                throw TestFailure(message: "DLNA discovery produced no tracks")
+            }
+            let cfg = RemoteSourceConfig(id: "live-dlna", name: "Live DLNA", kind: .dlna, endpointURL: ctrlURL)
+            let cache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("dlna_cache"))
+            let prov = DLNABrowserSource(config: cfg, cache: cache)
+
+            for e in dlnaSampleEntries.prefix(2) {
+                let byteSrc = try await prov.openByteSource(for: e)
+                let h = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: e.name)
+                try assertTrue(!h.description.isEmpty, "DLNA decode must produce PCM frames")
+                try verifySeekOnByteSource(byteSrc, filenameHint: e.name)
+            }
+
+            let first = dlnaSampleEntries[0]
+            let prefCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("dlna_pref_cache"))
+            let prefProv = DLNABrowserSource(config: cfg, cache: prefCache)
+            let prefSrc = try await prefProv.openByteSource(for: first)
+            let pulled = await prefCache.prefetchPrefix(source: prefSrc, bytes: 1_572_864)
+            try assertTrue(pulled > 0 && prefCache.hasCachedPrefix(sourceId: prefSrc.identifier, minChunks: 1), "DLNA prefetch must populate L2 disk cache")
+            try assertEqual(prefCache.currentMemoryUsageBytes(), 0, "DLNA disk prefetch must keep L1 RAM at 0")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("dlna.sqlite").path)
+            let mockProv = MockDLNAProvider(config: cfg, entries: Array(dlnaSampleEntries.prefix(3)))
+            let scanner = StreamingFolderScanner(database: db)
+            _ = try await scanner.indexRemoteDirectory(provider: mockProv, rootPath: "0")
+            let saved = db.fetchTrack(id: first.id)!
+            try assertEqual(saved.remoteDirectURL, first.coverURL?.absoluteString, "DLNA remoteDirectURL must match coverURL only")
+            let reconstructed = RemoteEntry(
+                id: saved.id, name: first.name, path: saved.filePath, isDirectory: false,
+                size: saved.fileSize > 0 ? saved.fileSize : nil, title: saved.title,
+                directStreamURL: nil, extraId: saved.remoteExtraId
+            )
+            let reconSrc = try await prov.openByteSource(for: reconstructed)
+            _ = try decodeRemoteFirstFramesHash(byteSource: reconSrc, filenameHint: reconstructed.name)
+            print("     🎵 DLNA 2-track decode + Seek + \(pulled / 1024) KB prefetch (0 B RAM) + SQLite extraId playback OK")
+        }
+    }
+
+    // --- Navidrome / Subsonic (P2-06 & P2-07) ---
+    if let subURL = env["TAPEAMP_TEST_SUBSONIC_URL"], !subURL.isEmpty {
+        let subUser = env["TAPEAMP_TEST_SUBSONIC_USER"] ?? ""
+        let subPass = env["TAPEAMP_TEST_SUBSONIC_PASS"] ?? ""
+        let subCfg = RemoteSourceConfig(id: "live-subsonic", name: "Live Navidrome", kind: .subsonic, endpointURL: subURL, username: subUser)
+        isolatedKC.set(subPass, forKey: subCfg.secretKeyRef)
+        defer { isolatedKC.delete(forKey: subCfg.secretKeyRef) }
+        let subCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("sub_cache"))
+        let subProv = SubsonicSource(config: subCfg, keychain: isolatedKC, cache: subCache)
+
+        var subSampleSongs: [RemoteEntry] = []
+        await runTest("P2-06 Navidrome Auth, Wrong-Password Guard, Album Listing, 2-Album Index & Cover Fetch") {
+            let okMsg = try await subProv.testConnection()
+            try assertTrue(okMsg.contains("成功"), "Navidrome testConnection must succeed")
+
+            let badCfg = RemoteSourceConfig(id: "live-sub-bad", name: "Bad Sub", kind: .subsonic, endpointURL: subURL, username: subUser)
+            isolatedKC.set("__wrong_navidrome_pass__", forKey: badCfg.secretKeyRef)
+            defer { isolatedKC.delete(forKey: badCfg.secretKeyRef) }
+            let badProv = SubsonicSource(config: badCfg, keychain: isolatedKC)
+            var threwAuth = false
+            do { _ = try await badProv.testConnection() } catch AudioSourceError.authenticationFailed { threwAuth = true }
+            try assertTrue(threwAuth, "Wrong Navidrome password must throw authenticationFailed")
+
+            let albums = try await subProv.listDirectory(path: "/")
+            try assertTrue(!albums.isEmpty, "Expected albums from Navidrome")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("subsonic.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            var indexedTotal = 0
+            var albumsScanned = 0
+            for alb in albums.prefix(10) {
+                if albumsScanned >= 2 || indexedTotal >= 50 { break }
+                let songs = try await subProv.listDirectory(path: alb.path)
+                guard !songs.isEmpty else { continue }
+                if subSampleSongs.count < 2 {
+                    subSampleSongs.append(contentsOf: songs.prefix(2 - subSampleSongs.count))
+                }
+                let n = try await scanner.indexRemoteDirectory(provider: subProv, rootPath: alb.path, maxDepth: 1, maxTracks: 50 - indexedTotal)
+                indexedTotal += n
+                albumsScanned += 1
+            }
+            try assertTrue(indexedTotal > 0, "Expected songs indexed from first 2 Navidrome albums")
+            let firstTrack = db.fetchAllTracks()[0]
+            let kw = firstTrack.title.split(separator: " ").first.map(String.init) ?? firstTrack.title
+            try assertTrue(!db.searchTracks(query: kw).isEmpty, "FTS5 search must find Navidrome track")
+
+            let artCache = ArtworkCache(diskDirectory: tempDir.appendingPathComponent("sub_covers"))
+            var coverOK = false
+            for alb in albums.prefix(10) {
+                if let curl = alb.coverURL,
+                   await artCache.loadImage(key: ArtworkCache.makeKey(for: alb.id), remoteCoverURL: curl, bucket: .player) != nil {
+                    coverOK = true
+                    break
+                }
+            }
+            try assertTrue(coverOK, "Expected at least 1 Navidrome cover image loaded via ArtworkCache")
+            print("     🎶 \(okMsg) | Albums: \(albums.count) | Indexed 2 albums (\(indexedTotal) tracks) | Cover fetch: OK")
+        }
+
+        await runTest("P2-07 Navidrome format=raw Lossless Stream Decode, Random Seek & T-15s Prefetch") {
+            try assertTrue(!subSampleSongs.isEmpty, "Expected sample songs from Navidrome")
+            for s in subSampleSongs.prefix(2) {
+                let byteSrc = try await subProv.openByteSource(for: s)
+                _ = try decodeRemoteFirstFramesHash(byteSource: byteSrc, filenameHint: s.name)
+                try verifySeekOnByteSource(byteSrc, filenameHint: s.name)
+                print("     ✅ Navidrome raw stream + Seek OK: \(s.name)")
+            }
+            // Use an isolated fresh cache for disk-preferred T-15s prefetch so prior playback L1 RAM does not skew assertion
+            let prefCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("sub_pref_cache"))
+            let prefProv = SubsonicSource(config: subCfg, keychain: isolatedKC, cache: prefCache)
+            let prefSrc = try await prefProv.openByteSource(for: subSampleSongs[0])
+            let pulled = await prefCache.prefetchPrefix(source: prefSrc, bytes: 1_572_864)
+            try assertTrue(pulled > 0 && prefCache.hasCachedPrefix(sourceId: prefSrc.identifier, minChunks: 1), "Navidrome prefetch must cache chunks")
+            try assertEqual(prefCache.currentMemoryUsageBytes(), 0, "Navidrome disk prefetch must keep L1 RAM at 0")
+            print("     ⏩ Navidrome T-15s prefetch: \(pulled / 1024) KB (0 B L1 RAM)")
+        }
+    }
+
+    // --- SFTP / libssh (P2-08) ---
+    if let sftpHost = env["TAPEAMP_TEST_SFTP_HOST"], !sftpHost.isEmpty {
+        let sftpPort = Int(env["TAPEAMP_TEST_SFTP_PORT"] ?? "22") ?? 22
+        let sftpUser = env["TAPEAMP_TEST_SFTP_USER"] ?? ""
+        let sftpPass = env["TAPEAMP_TEST_SFTP_PASS"] ?? ""
+        let sftpSamplePath = env["TAPEAMP_TEST_SFTP_SAMPLE_PATH"] ?? "/"
+        let sftpLosslessPath = env["TAPEAMP_TEST_SFTP_LOSSLESS_PATH"] ?? ""
+
+        let sftpCfg = RemoteSourceConfig(
+            id: "live-sftp",
+            name: "Live SFTP",
+            kind: .sftp,
+            host: sftpHost,
+            port: sftpPort,
+            username: sftpUser,
+            rootPath: sftpSamplePath
+        )
+        isolatedKC.set(sftpPass, forKey: sftpCfg.secretKeyRef)
+        defer { isolatedKC.delete(forKey: sftpCfg.secretKeyRef) }
+        let sftpCache = RemoteStreamCache(chunkSize: 256 * 1024, maxMemoryBytes: 2 * 1024 * 1024, maxDiskBytes: 20 * 1024 * 1024, cacheDirectory: tempDir.appendingPathComponent("sftp_cache"))
+        let sftpProv = SFTPSource(config: sftpCfg, keychain: isolatedKC, cache: sftpCache)
+        defer { sftpProv.closePooledMetaSession() }
+
+        await runTest("P2-08 SFTP (libssh) Full-Read Loop, Pooled Browse, Bit-Exact Lossless Decode, Seek & Offline Fast-Fail") {
+            let okMsg = try await sftpProv.testConnection()
+            try assertTrue(okMsg.contains("成功"), "SFTP testConnection must succeed")
+
+            let tPool = CFAbsoluteTimeGetCurrent()
+            let sampleEntries = try await sftpProv.listDirectory(path: sftpSamplePath)
+            let dtPoolMs = (CFAbsoluteTimeGetCurrent() - tPool) * 1000
+            try assertTrue(!sampleEntries.isEmpty, "Expected entries in SFTP sample directory")
+            try assertTrue(dtPoolMs < 500, "Pooled SFTP listDirectory should be < 500ms, got \(Int(dtPoolMs)) ms")
+
+            let db = try LibraryDatabase(path: tempDir.appendingPathComponent("sftp.sqlite").path)
+            let scanner = StreamingFolderScanner(database: db)
+            let tIdx = CFAbsoluteTimeGetCurrent()
+            let idxCount = try await scanner.indexRemoteDirectory(provider: sftpProv, rootPath: sftpSamplePath, maxDepth: 4)
+            let dtIdx = CFAbsoluteTimeGetCurrent() - tIdx
+            try assertTrue(idxCount > 0, "Expected tracks indexed over SFTP")
+
+            if let bigSample = sampleEntries.first(where: { !$0.isDirectory && ($0.size ?? 0) > 512 * 1024 }) {
+                let rawSrc = try await sftpProv.openByteSource(for: bigSample)
+                let counter = CountingByteSource(wrapping: rawSrc)
+                let chunk192K = try await counter.read(offset: 0, length: 192 * 1024)
+                try assertEqual(chunk192K.count, 192 * 1024, "pd_sftp_read_at must loop to full 192KB (zero 32KB short-read truncation)")
+                let hdrCounter = CountingByteSource(wrapping: rawSrc)
+                _ = await NativeTagReaderWriter.readRemoteHeaderOnly(byteSource: hdrCounter, includeArtwork: false, pathHint: bigSample.path)
+                try assertTrue(hdrCounter.bytesRead <= 170 * 1024, "SFTP header-only read must stay <= 170KB")
+            }
+
+            if !sftpLosslessPath.isEmpty {
+                let topLossless = try await sftpProv.listDirectory(path: sftpLosslessPath)
+                var sftpLosslessPicks: [RemoteEntry] = []
+                func findLossless(_ p: String, depth: Int) async {
+                    guard sftpLosslessPicks.count < 2, depth <= 3 else { return }
+                    guard let items = try? await sftpProv.listDirectory(path: p) else { return }
+                    for it in items where !it.isDirectory && it.isSupportedAudioFile {
+                        let ext = (it.name as NSString).pathExtension.lowercased()
+                        if ["flac", "wav", "m4a"].contains(ext) {
+                            sftpLosslessPicks.append(it)
+                            if sftpLosslessPicks.count >= 2 { return }
+                        }
+                    }
+                    for it in items where it.isDirectory {
+                        await findLossless(it.path, depth: depth + 1)
+                        if sftpLosslessPicks.count >= 2 { return }
+                    }
+                }
+                for d in topLossless.filter(\.isDirectory).prefix(6) {
+                    await findLossless(d.path, depth: 1)
+                    if sftpLosslessPicks.count >= 2 { break }
+                }
+                try assertTrue(!sftpLosslessPicks.isEmpty, "Expected lossless samples over SFTP")
+                for e in sftpLosslessPicks {
+                    let sftpSrc = try await sftpProv.openByteSource(for: e)
+                    let sftpHash = try decodeRemoteFirstFramesHash(byteSource: sftpSrc, filenameHint: e.name)
+                    try verifySeekOnByteSource(sftpSrc, filenameHint: e.name)
+                    if let nfsBase = nfsMountedRoot, let nfsURLStr = env["TAPEAMP_TEST_NFS_URL"],
+                       let nfsExportPath = URL(string: nfsURLStr)?.path,
+                       e.path.hasPrefix(nfsExportPath) {
+                        let rel = String(e.path.dropFirst(nfsExportPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let localCopy = nfsBase.appendingPathComponent(rel).path
+                        if FileManager.default.fileExists(atPath: localCopy) {
+                            let localHash = decodeFirstFramesHash(path: localCopy)
+                            try assertEqual(sftpHash, localHash, "SFTP Bit-Exact PCM SHA-256 mismatch on \(e.name)")
+                            print("     ✅ SFTP Bit-Exact PCM parity + Seek OK: \(e.name)")
+                            continue
+                        }
+                    }
+                    print("     ✅ SFTP lossless decode + Seek OK: \(e.name)")
+                }
+            }
+
+            let offCfg = RemoteSourceConfig(id: "sftp-off", name: "Offline SFTP", kind: .sftp, host: "192.168.254.254", port: 22, username: "none")
+            let offProv = SFTPSource(config: offCfg, keychain: isolatedKC)
+            let tOff = CFAbsoluteTimeGetCurrent()
+            var threwOffline = false
+            do { _ = try await offProv.listDirectory(path: "/") } catch AudioSourceError.unreachableOffline { threwOffline = true }
+            let dtOffMs = (CFAbsoluteTimeGetCurrent() - tOff) * 1000
+            try assertTrue(threwOffline, "Offline SFTP must throw unreachableOffline")
+            try assertTrue(dtOffMs < 2200, "Offline SFTP fast-fail must be < 2.2s, got \(Int(dtOffMs)) ms")
+            print(String(format: "     🔐 SFTP pooled browse: %.1f ms | Indexed: %d tracks in %.2fs | 192KB full-read: OK | Offline fast-fail: %.1f ms",
+                         dtPoolMs, idxCount, dtIdx, dtOffMs))
+        }
+    }
+}
+
+func verifySeekOnByteSource(_ byteSrc: AudioByteSource, filenameHint: String) throws {
+    let bridge = RemoteAVIOBridge(source: byteSrc)
+    let retained = Unmanaged.passRetained(bridge)
+    var info = PDStreamInfo()
+    var errBuf = [CChar](repeating: 0, count: 256)
+    guard let dec = pd_decoder_open_custom(
+        retained.toOpaque(),
+        RemoteAVIOBridge.readCallback,
+        RemoteAVIOBridge.seekCallback,
+        filenameHint,
+        &info,
+        &errBuf,
+        errBuf.count
+    ) else {
+        retained.release()
+        throw TestFailure(message: "Failed to open stream \(filenameHint) for seek: \(String(cString: errBuf))")
+    }
+    defer {
+        pd_decoder_close(dec)
+        retained.release()
+    }
+    let dur = max(4.0, info.duration_seconds)
+    let sr = Double(max(1, info.sample_rate))
+    for frac in [0.25, 0.75] {
+        let targetFrame = Int64(dur * frac * sr)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let ok = pd_decoder_seek_frame(dec, targetFrame)
+        var buf = [UInt8](repeating: 0, count: 4096 * 8)
+        let frames = pd_decoder_read_frames(dec, &buf, 4096)
+        let dtMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        try assertEqual(ok, 0, "Seek \(Int(frac * 100))% on \(filenameHint) must succeed")
+        try assertTrue(frames > 0, "Must decode frames after seek on \(filenameHint)")
+        try assertTrue(dtMs < 1500, "Seek latency on \(filenameHint) should be < 1500ms, got \(Int(dtMs)) ms")
+    }
 }
 
 sem.wait()

@@ -26,8 +26,16 @@ chmod +x "$MACOS_DIR/TapeAmp"
 echo "==> [3/6] Generating Direction C TapeAmp.icns + 3 switchable Dock icons..."
 swift "$PROJECT_DIR/scripts/generate_icon.swift" "$RESOURCES_DIR" "$PROJECT_DIR/Assets/Icons"
 
-echo "==> [4/6] Copying official plugins & Info.plist..."
+echo "==> [4/6] Copying official plugins, skin plates & Info.plist..."
 cp -R "$PROJECT_DIR/Plugins/"* "$RESOURCES_DIR/Plugins/"
+if [[ -d "$PROJECT_DIR/Assets/Skins" ]]; then
+    mkdir -p "$RESOURCES_DIR/Skins"
+    find "$PROJECT_DIR/Assets/Skins" -maxdepth 1 \( -name '*.png' -o -name '*.webp' -o -name '*.jpg' \) -exec cp {} "$RESOURCES_DIR/Skins/" \;
+fi
+if [[ -d "$PROJECT_DIR/Assets/EQ" ]]; then
+    mkdir -p "$RESOURCES_DIR/EQ"
+    cp -R "$PROJECT_DIR/Assets/EQ/"* "$RESOURCES_DIR/EQ/"
+fi
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

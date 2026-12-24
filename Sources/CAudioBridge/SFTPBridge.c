@@ -37,7 +37,7 @@ PDSFTPSession *pd_sftp_connect(const char *host,
         return NULL;
     }
 
-    long timeout = 10;
+    long timeout = 5;
     ssh_options_set(ssh, SSH_OPTIONS_HOST, host);
     ssh_options_set(ssh, SSH_OPTIONS_PORT, &port);
     ssh_options_set(ssh, SSH_OPTIONS_USER, username);
@@ -59,6 +59,20 @@ PDSFTPSession *pd_sftp_connect(const char *host,
     }
     if (auth != SSH_AUTH_SUCCESS && password && password[0] != '\0') {
         auth = ssh_userauth_password(ssh, NULL, password);
+    }
+    if (auth != SSH_AUTH_SUCCESS && password && password[0] != '\0') {
+        // Fallback for Debian/Linux OpenSSH servers using PAM keyboard-interactive
+        int krc = ssh_userauth_kbdint(ssh, NULL, NULL);
+        while (krc == SSH_AUTH_INFO) {
+            int nprompts = ssh_userauth_kbdint_getnprompts(ssh);
+            for (int ip = 0; ip < nprompts; ip++) {
+                ssh_userauth_kbdint_setanswer(ssh, (unsigned int)ip, password);
+            }
+            krc = ssh_userauth_kbdint(ssh, NULL, NULL);
+        }
+        if (krc == SSH_AUTH_SUCCESS) {
+            auth = SSH_AUTH_SUCCESS;
+        }
     }
     if (auth != SSH_AUTH_SUCCESS) {
         auth = ssh_userauth_publickey_auto(ssh, NULL, password);
@@ -150,9 +164,24 @@ PDSFTPFile *pd_sftp_open_file(PDSFTPSession *session, const char *remote_path) {
 }
 
 int64_t pd_sftp_read_at(PDSFTPFile *file, uint64_t offset, uint8_t *out_buf, size_t len) {
+    if (!file || !file->handle || !out_buf) return -1;
+    if (len == 0) return 0;
     if (sftp_seek64(file->handle, offset) != 0) return -1;
-    ssize_t n = sftp_read(file->handle, out_buf, len);
-    return (int64_t)n;
+    // SFTP packets are commonly capped at 32-64KB per sftp_read(); loop until full len or true EOF!
+    size_t total = 0;
+    while (total < len) {
+        size_t chunk = len - total;
+        if (chunk > 65536) chunk = 65536;
+        ssize_t n = sftp_read(file->handle, out_buf + total, chunk);
+        if (n < 0) {
+            return total > 0 ? (int64_t)total : -1;
+        }
+        if (n == 0) {
+            break; // True EOF
+        }
+        total += (size_t)n;
+    }
+    return (int64_t)total;
 }
 
 void pd_sftp_close_file(PDSFTPFile *file) {

@@ -3,102 +3,237 @@ import TapeAmpAudio
 import TapeAmpLibrary
 
 // ============================================================================
-// 1. HiFi Studio: Illuminated Dual Analog VU Meter (McIntosh / Warm Amber)
+// 1. HiFi Studio: Illuminated Dual Analog VU Meter (McIntosh Blue Backlit)
 // ============================================================================
+
+public enum AnalogVUDialStyle: Sendable {
+    case compact
+    case standard
+    case flagship
+}
 
 public struct DualAnalogVUMeterView: View {
     public let leftLevel: Float
     public let rightLevel: Float
     public var compact: Bool = false
+    public var style: AnalogVUDialStyle? = nil
 
-    public init(leftLevel: Float, rightLevel: Float, compact: Bool = false) {
+    public init(
+        leftLevel: Float,
+        rightLevel: Float,
+        compact: Bool = false,
+        style: AnalogVUDialStyle? = nil
+    ) {
         self.leftLevel = leftLevel
         self.rightLevel = rightLevel
         self.compact = compact
+        self.style = style
+    }
+
+    private var resolvedStyle: AnalogVUDialStyle {
+        style ?? (compact ? .compact : .standard)
     }
 
     public var body: some View {
-        HStack(spacing: compact ? 8 : 12) {
-            SingleVUDial(channelLabel: "L · CH1", level: leftLevel, compact: compact)
-            SingleVUDial(channelLabel: "R · CH2", level: rightLevel, compact: compact)
+        let s = resolvedStyle
+        HStack(spacing: s == .compact ? 8 : (s == .flagship ? 14 : 12)) {
+            SingleAnalogVUDialView(channelLabel: "L · CH1", level: leftLevel, style: s)
+            SingleAnalogVUDialView(channelLabel: "R · CH2", level: rightLevel, style: s)
         }
     }
 }
 
-private struct SingleVUDial: View {
-    let channelLabel: String
-    let level: Float
-    let compact: Bool
+/// High-precision backlit McIntosh-blue Analog VU Meter dial (supports compact, standard & flagship oversized Pre-Amp).
+public struct SingleAnalogVUDialView: View {
+    public let channelLabel: String
+    public let level: Float
+    public var style: AnalogVUDialStyle = .standard
 
-    var body: some View {
+    public init(channelLabel: String, level: Float, style: AnalogVUDialStyle = .standard) {
+        self.channelLabel = channelLabel
+        self.level = level
+        self.style = style
+    }
+
+    private var dialWidth: CGFloat {
+        switch style {
+        case .compact: return 105
+        case .standard: return 148
+        case .flagship: return 232
+        }
+    }
+
+    private var dialHeight: CGFloat {
+        switch style {
+        case .compact: return 44
+        case .standard: return 62
+        case .flagship: return 112
+        }
+    }
+
+    public var body: some View {
+        let isCompact = (style == .compact)
+        let isFlagship = (style == .flagship)
+
         Canvas { ctx, size in
             let rect = CGRect(origin: .zero, size: size)
-            let rounded = Path(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: 6)
+            let cornerR: CGFloat = isFlagship ? 9 : 6
+            let rounded = Path(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: cornerR)
 
-            // Backlit McIntosh blue / warm vintage meter dial face
+            // Backlit McIntosh ocean-blue radial + linear illumination
             ctx.fill(rounded, with: .linearGradient(
                 Gradient(colors: [
-                    Color(red: 0.05, green: 0.16, blue: 0.28),
-                    Color(red: 0.08, green: 0.28, blue: 0.45),
-                    Color(red: 0.04, green: 0.13, blue: 0.24)
+                    Color(red: 0.04, green: 0.14, blue: 0.27),
+                    Color(red: 0.08, green: 0.30, blue: 0.50),
+                    Color(red: 0.05, green: 0.21, blue: 0.38),
+                    Color(red: 0.03, green: 0.11, blue: 0.22)
                 ]),
-                startPoint: .zero,
-                endPoint: CGPoint(x: size.width, y: size.height)
+                startPoint: CGPoint(x: size.width * 0.5, y: 0),
+                endPoint: CGPoint(x: size.width * 0.5, y: size.height)
             ))
-            ctx.stroke(rounded, with: .color(Color.white.opacity(0.28)), lineWidth: 1)
 
-            let pivot = CGPoint(x: size.width * 0.5, y: size.height * 1.18)
-            let radius = min(size.width * 0.62, size.height * 0.96)
+            if isFlagship {
+                // Soft top backlight bulb bloom
+                let bloomCenter = CGPoint(x: size.width * 0.5, y: size.height * 0.12)
+                ctx.fill(rounded, with: .radialGradient(
+                    Gradient(colors: [
+                        Color(red: 0.35, green: 0.78, blue: 1.0).opacity(0.24),
+                        Color.clear
+                    ]),
+                    center: bloomCenter,
+                    startRadius: 4,
+                    endRadius: size.width * 0.62
+                ))
+            }
+
+            ctx.stroke(rounded, with: .color(Color.white.opacity(isFlagship ? 0.34 : 0.28)), lineWidth: isFlagship ? 1.3 : 1.0)
+
+            let pivot = CGPoint(x: size.width * 0.5, y: size.height * (isFlagship ? 1.16 : 1.18))
+            let radius = min(size.width * 0.56, size.height * (isFlagship ? 0.90 : 0.96))
             let startAngle = -132.0 * Double.pi / 180.0
             let endAngle = -48.0 * Double.pi / 180.0
 
-            // Draw dB arc scale (green/cyan up to 0dB, red overload zone)
+            // Draw dB arc scale (ice-cyan up to 0dB, crimson overload zone)
             let zeroFrac = 0.76
             let zeroAngle = startAngle + (endAngle - startAngle) * zeroFrac
 
             var normalArc = Path()
             normalArc.addArc(center: pivot, radius: radius, startAngle: .radians(startAngle), endAngle: .radians(zeroAngle), clockwise: false)
-            ctx.stroke(normalArc, with: .color(Color(red: 0.55, green: 0.88, blue: 1.0)), lineWidth: compact ? 1.5 : 2.0)
+            ctx.stroke(normalArc, with: .color(Color(red: 0.58, green: 0.90, blue: 1.0)), lineWidth: isCompact ? 1.5 : (isFlagship ? 2.4 : 2.0))
 
             var redArc = Path()
             redArc.addArc(center: pivot, radius: radius, startAngle: .radians(zeroAngle), endAngle: .radians(endAngle), clockwise: false)
-            ctx.stroke(redArc, with: .color(Color(red: 1.0, green: 0.30, blue: 0.26)), lineWidth: compact ? 2.0 : 2.8)
+            ctx.stroke(redArc, with: .color(Color(red: 1.0, green: 0.30, blue: 0.26)), lineWidth: isCompact ? 2.0 : (isFlagship ? 3.2 : 2.8))
 
-            // Tick marks
-            for i in 0...10 {
-                let t = Double(i) / 10.0
-                let ang = startAngle + (endAngle - startAngle) * t
-                let innerR = radius - (i % 2 == 0 ? 6 : 3.5)
-                let p0 = CGPoint(x: pivot.x + CGFloat(cos(ang)) * innerR, y: pivot.y + CGFloat(sin(ang)) * innerR)
-                let p1 = CGPoint(x: pivot.x + CGFloat(cos(ang)) * (radius + 2), y: pivot.y + CGFloat(sin(ang)) * (radius + 2))
-                var tick = Path()
-                tick.move(to: p0); tick.addLine(to: p1)
-                ctx.stroke(tick, with: .color(t >= zeroFrac ? Color.red.opacity(0.9) : Color.white.opacity(0.75)), lineWidth: 1)
+            // Secondary subtle inner power-wattage arc on Flagship model
+            if isFlagship {
+                var subArc = Path()
+                subArc.addArc(center: pivot, radius: radius - 14, startAngle: .radians(startAngle + 0.04), endAngle: .radians(endAngle - 0.04), clockwise: false)
+                ctx.stroke(subArc, with: .color(Color.white.opacity(0.20)), lineWidth: 0.8)
             }
 
-            // Channel & VU text
-            ctx.draw(Text(channelLabel).font(.system(size: compact ? 7 : 8.5, weight: .bold, design: .monospaced)).foregroundColor(Color.white.opacity(0.65)), at: CGPoint(x: size.width * 0.22, y: size.height * 0.22))
-            ctx.draw(Text("VU").font(.system(size: compact ? 8 : 10, weight: .heavy, design: .serif)).foregroundColor(Color(red: 0.72, green: 0.92, blue: 1.0)), at: CGPoint(x: size.width * 0.82, y: size.height * 0.22))
+            // Tick marks
+            let tickCount = isFlagship ? 16 : 10
+            for i in 0...tickCount {
+                let t = Double(i) / Double(tickCount)
+                let ang = startAngle + (endAngle - startAngle) * t
+                let major = (i % 2 == 0)
+                let innerR = radius - (major ? (isFlagship ? 8.5 : 6.0) : (isFlagship ? 4.5 : 3.5))
+                let p0 = CGPoint(x: pivot.x + CGFloat(cos(ang)) * innerR, y: pivot.y + CGFloat(sin(ang)) * innerR)
+                let p1 = CGPoint(x: pivot.x + CGFloat(cos(ang)) * (radius + (isFlagship ? 3 : 2)), y: pivot.y + CGFloat(sin(ang)) * (radius + (isFlagship ? 3 : 2)))
+                var tick = Path()
+                tick.move(to: p0); tick.addLine(to: p1)
+                ctx.stroke(tick, with: .color(t >= zeroFrac ? Color(red: 1.0, green: 0.36, blue: 0.32) : Color.white.opacity(major ? 0.88 : 0.55)), lineWidth: major ? 1.2 : 0.8)
+            }
+
+            // Crisp dB numeric scale markers on Flagship model
+            if isFlagship {
+                let scaleMarks: [(String, Double)] = [
+                    ("-20", 0.03), ("-10", 0.26), ("-5", 0.48), ("-3", 0.62), ("0", 0.76), ("+3", 0.96)
+                ]
+                for (lbl, t) in scaleMarks {
+                    let ang = startAngle + (endAngle - startAngle) * t
+                    let labelR = radius + 12
+                    let pt = CGPoint(x: pivot.x + CGFloat(cos(ang)) * labelR, y: pivot.y + CGFloat(sin(ang)) * labelR)
+                    ctx.draw(
+                        Text(lbl)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(t >= zeroFrac ? Color(red: 1.0, green: 0.42, blue: 0.38) : Color(red: 0.78, green: 0.94, blue: 1.0)),
+                        at: pt
+                    )
+                }
+            }
+
+            // Channel & VU typography
+            ctx.draw(
+                Text(channelLabel)
+                    .font(.system(size: isCompact ? 7 : (isFlagship ? 9.5 : 8.5), weight: .bold, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.72)),
+                at: CGPoint(x: size.width * (isFlagship ? 0.16 : 0.22), y: size.height * (isFlagship ? 0.16 : 0.22))
+            )
+            ctx.draw(
+                Text("VU")
+                    .font(.system(size: isCompact ? 8 : (isFlagship ? 13 : 10), weight: .heavy, design: .serif))
+                    .foregroundColor(Color(red: 0.74, green: 0.94, blue: 1.0)),
+                at: CGPoint(x: size.width * (isFlagship ? 0.86 : 0.82), y: size.height * (isFlagship ? 0.17 : 0.22))
+            )
+
+            // Peak overload indicator dot on flagship meter
+            let clamped = Double(max(0, min(1, level)))
+            if isFlagship {
+                let isPeaking = clamped >= 0.78
+                let ledRect = CGRect(x: size.width * 0.86 - 3.5, y: size.height * 0.82 - 3.5, width: 7, height: 7)
+                ctx.fill(Path(ellipseIn: ledRect), with: .color(isPeaking ? Color(red: 1.0, green: 0.28, blue: 0.24) : Color.red.opacity(0.22)))
+                if isPeaking {
+                    ctx.stroke(Path(ellipseIn: ledRect.insetBy(dx: -2, dy: -2)), with: .color(Color.red.opacity(0.45)), lineWidth: 1.5)
+                }
+                ctx.draw(
+                    Text("PEAK")
+                        .font(.system(size: 7, weight: .bold, design: .monospaced))
+                        .foregroundColor(isPeaking ? Color(red: 1.0, green: 0.45, blue: 0.4) : Color.white.opacity(0.35)),
+                    at: CGPoint(x: size.width * 0.76, y: size.height * 0.82)
+                )
+                ctx.draw(
+                    Text("dB OUTPUT")
+                        .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.42)),
+                    at: CGPoint(x: size.width * 0.5, y: size.height * 0.66)
+                )
+            }
 
             // Deflected analog needle with warm shadow
-            let clamped = Double(max(0, min(1, level)))
             let needleAngle = startAngle + (endAngle - startAngle) * clamped
             let needleTip = CGPoint(
-                x: pivot.x + CGFloat(cos(needleAngle)) * (radius + 3),
-                y: pivot.y + CGFloat(sin(needleAngle)) * (radius + 3)
+                x: pivot.x + CGFloat(cos(needleAngle)) * (radius + (isFlagship ? 5 : 3)),
+                y: pivot.y + CGFloat(sin(needleAngle)) * (radius + (isFlagship ? 5 : 3))
             )
             var needle = Path()
             needle.move(to: pivot)
             needle.addLine(to: needleTip)
-            ctx.stroke(needle, with: .color(Color.black.opacity(0.45)), lineWidth: 3.0)
-            ctx.stroke(needle, with: .color(Color(red: 1.0, green: 0.84, blue: 0.36)), lineWidth: 1.6)
+            ctx.stroke(needle, with: .color(Color.black.opacity(0.48)), lineWidth: isFlagship ? 3.4 : 3.0)
+            ctx.stroke(needle, with: .color(Color(red: 1.0, green: 0.85, blue: 0.38)), lineWidth: isFlagship ? 1.9 : 1.6)
+
+            // Bottom pivot cap shadow
+            if isFlagship {
+                let capRect = CGRect(x: size.width * 0.5 - 14, y: size.height - 9, width: 28, height: 18)
+                ctx.fill(Path(ellipseIn: capRect), with: .color(Color.black.opacity(0.72)))
+                ctx.stroke(Path(ellipseIn: capRect), with: .color(Color.white.opacity(0.22)), lineWidth: 0.9)
+
+                // Subtle top glass reflection sheen
+                let sheenRect = CGRect(x: 2, y: 2, width: size.width - 4, height: size.height * 0.36)
+                ctx.fill(Path(roundedRect: sheenRect, cornerRadius: cornerR - 1), with: .linearGradient(
+                    Gradient(colors: [Color.white.opacity(0.11), Color.clear]),
+                    startPoint: CGPoint(x: size.width * 0.5, y: 2),
+                    endPoint: CGPoint(x: size.width * 0.5, y: sheenRect.maxY)
+                ))
+            }
         }
-        .frame(width: compact ? 105 : 148, height: compact ? 44 : 62)
+        .frame(width: dialWidth, height: dialHeight)
     }
 }
 
 // ============================================================================
-// 2. Winamp Classic Skin: Iconic Beveled Retro LCD + 32-Band Spectrum Deck
+// 2. Winamp Classic Skin: Compact / Fallback Beveled Retro LCD + Spectrum Deck
 // ============================================================================
 
 public struct WinampDeckView: View {
@@ -195,7 +330,6 @@ public struct WinampDeckView: View {
     private var winampFullDeckBody: some View {
         VStack(spacing: 7) {
             HStack(spacing: 8) {
-                // Left LCD Box: Playback icon + Digital Clock + Real-Time 32-Band Spectrum
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Circle()
@@ -215,7 +349,6 @@ public struct WinampDeckView: View {
                 .background(Color.black)
                 .overlay(Rectangle().stroke(Color(red: 0.32, green: 0.35, blue: 0.44), lineWidth: 1))
 
-                // Right LCD Box: Marquee Track Title + kHz / kbps / STEREO LCD Pills + Volume
                 VStack(alignment: .leading, spacing: 5) {
                     Text(marqueeText)
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -237,7 +370,6 @@ public struct WinampDeckView: View {
                             .foregroundColor(Color(red: 0.08, green: 0.96, blue: 0.36))
                     }
 
-                    // Retro Seek Bar
                     Slider(
                         value: Binding(
                             get: { clock.duration > 0 ? clock.currentTime / clock.duration : 0 },
@@ -251,7 +383,6 @@ public struct WinampDeckView: View {
             }
             .padding(.horizontal, 8)
 
-            // Bottom Row: Chunky Beveled Winamp Transport Buttons + EQ / DSP / MINI Triggers
             HStack(spacing: 8) {
                 winampTransportButtons(compact: false)
                 Spacer()
@@ -381,564 +512,10 @@ public struct WinampSpectrumCanvas: View {
     }
 }
 
-// ============================================================================
-// 3. Signature Cassette Tape Deck Skin (Spinning Reels + Physical Spool Transfer!)
-// ============================================================================
-
-public struct CassetteTapeDeckView: View {
-    @ObservedObject var store: TapeAmpStore
-    @ObservedObject var clock: PlaybackClockStore
-    public var compact: Bool = false
-
-    public init(store: TapeAmpStore, compact: Bool = false) {
-        self.store = store
-        self.clock = store.clock
-        self.compact = compact
-    }
-
-    private var progress: Double {
-        guard clock.duration > 0 else { return 0 }
-        return max(0, min(1, clock.currentTime / clock.duration))
-    }
-
-    public var body: some View {
-        VStack(spacing: compact ? 8 : 10) {
-            // Animated Translucent Cassette Shell (TimelineView only animates when playing!)
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: store.playbackState != .playing)) { timeline in
-                let angle = store.playbackState == .playing
-                    ? timeline.date.timeIntervalSinceReferenceDate * 2.4
-                    : 0.0
-                ZStack {
-                    CassetteShellCanvas(
-                        progress: progress,
-                        spinRadians: angle,
-                        isPlaying: store.playbackState == .playing,
-                        trackTitle: store.currentTrack?.title ?? "INSERT HI-RES CASSETTE",
-                        artistName: store.currentTrack?.artist ?? "TAPEAMP WALKMAN",
-                        tapeGradeBadge: tapeGradeBadge,
-                        compact: compact
-                    )
-                    // Small album art decal on left of cassette sticker
-                    if let img = store.currentArtworkImage {
-                        HStack {
-                            Image(nsImage: img)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: compact ? 28 : 38, height: compact ? 28 : 38)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.black.opacity(0.35), lineWidth: 1))
-                                .padding(.leading, compact ? 18 : 26)
-                                .padding(.bottom, compact ? 42 : 66)
-                            Spacer()
-                        }
-                    }
-                }
-                .frame(height: compact ? 122 : 178)
-            }
-
-            // Warm Amber/Teal Peak LED Meter Strip + Progress Counter
-            HStack(spacing: 10) {
-                Text(formatClock(clock.currentTime))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(red: 0.95, green: 0.56, blue: 0.24))
-
-                CassetteLEDMeterStrip(left: clock.meterSnapshot.leftRMS, right: clock.meterSnapshot.rightRMS)
-                    .frame(height: 10)
-
-                Text(formatClock(clock.duration))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(red: 0.67, green: 0.63, blue: 0.58))
-            }
-            .padding(.horizontal, 12)
-
-            // Tactile Mechanical Deck Controls
-            HStack(spacing: compact ? 6 : 10) {
-                deckMechanicalButton("backward.fill", label: "REW", active: false) { store.playPreviousTrack() }
-                deckMechanicalButton(store.playbackState == .playing ? "pause.fill" : "play.fill", label: store.playbackState == .playing ? "PAUSE" : "PLAY", active: store.playbackState == .playing) {
-                    store.togglePlayPause()
-                }
-                deckMechanicalButton("stop.fill", label: "STOP", active: false) { store.audioEngine.stop() }
-                deckMechanicalButton("forward.fill", label: "FF", active: false) { store.playNextTrack() }
-
-                if !compact {
-                    Spacer()
-                    if let track = store.currentTrack {
-                        Button(action: { store.toggleFavorite(for: track) }) {
-                            Image(systemName: track.isFavorite ? "heart.fill" : "heart")
-                                .foregroundColor(track.isFavorite ? .red : Color(red: 0.78, green: 0.74, blue: 0.68))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Button(action: { store.showAudioSettingsSheet = true }) {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(store.signalPath.purity == .bitPerfect ? Color(red: 0.25, green: 0.88, blue: 0.72) : Color.orange)
-                                .frame(width: 6, height: 6)
-                            Text(store.signalPath.purity == .bitPerfect ? "DIRECT" : "DSP")
-                                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.45))
-                        .cornerRadius(4)
-                        .foregroundColor(Color(red: 0.96, green: 0.93, blue: 0.88))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-        }
-        .padding(.vertical, 10)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.18, green: 0.17, blue: 0.16), Color(red: 0.11, green: 0.10, blue: 0.095)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color(red: 0.95, green: 0.88, blue: 0.76).opacity(0.18), lineWidth: 1)
-        )
-        .cornerRadius(12)
-    }
-
-    private var tapeGradeBadge: String {
-        if let fmt = store.currentStreamFormat {
-            let grade = fmt.isHiRes ? "TYPE IV METAL" : "CrO2 CHROME"
-            return "\(grade) · \(fmt.displayBadge)"
-        }
-        if let t = store.currentTrack {
-            let grade = t.isHiRes ? "TYPE IV METAL" : "CrO2 CHROME"
-            return "\(grade) · \(t.specBadge)"
-        }
-        return "TYPE IV METAL · 90 MIN"
-    }
-
-    private func deckMechanicalButton(_ icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 2) {
-                Image(systemName: icon)
-                    .font(.system(size: compact ? 10 : 12, weight: .bold))
-                Text(label)
-                    .font(.system(size: 7.5, weight: .heavy, design: .monospaced))
-            }
-            .foregroundColor(active ? Color(red: 0.98, green: 0.50, blue: 0.22) : Color(red: 0.86, green: 0.83, blue: 0.78))
-            .frame(width: compact ? 42 : 52, height: compact ? 30 : 36)
-            .background(
-                LinearGradient(
-                    colors: active
-                        ? [Color(red: 0.13, green: 0.12, blue: 0.11), Color(red: 0.22, green: 0.20, blue: 0.19)]
-                        : [Color(red: 0.28, green: 0.26, blue: 0.24), Color(red: 0.17, green: 0.16, blue: 0.15)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .stroke(active ? Color(red: 0.95, green: 0.45, blue: 0.20) : Color.white.opacity(0.18), lineWidth: 1)
-            )
-            .cornerRadius(5)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// Renders the translucent cassette shell, spinning toothed reels, and physically accurate tape spool transfer!
-private struct CassetteShellCanvas: View {
-    let progress: Double
-    let spinRadians: Double
-    let isPlaying: Bool
-    let trackTitle: String
-    let artistName: String
-    let tapeGradeBadge: String
-    let compact: Bool
-
-    var body: some View {
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
-            let shellRect = CGRect(x: 8, y: 4, width: w - 16, height: h - 8)
-            let shellPath = Path(roundedRect: shellRect, cornerRadius: 10)
-
-            // Smoked translucent cassette shell body
-            ctx.fill(shellPath, with: .linearGradient(
-                Gradient(colors: [
-                    Color(red: 0.24, green: 0.23, blue: 0.22),
-                    Color(red: 0.14, green: 0.135, blue: 0.13),
-                    Color(red: 0.18, green: 0.175, blue: 0.17)
-                ]),
-                startPoint: CGPoint(x: shellRect.minX, y: shellRect.minY),
-                endPoint: CGPoint(x: shellRect.maxX, y: shellRect.maxY)
-            ))
-            ctx.stroke(shellPath, with: .color(Color.white.opacity(0.20)), lineWidth: 1.2)
-
-            // 4 corner metal screws
-            let screwInset: CGFloat = 16
-            let screwPts = [
-                CGPoint(x: shellRect.minX + screwInset, y: shellRect.minY + 12),
-                CGPoint(x: shellRect.maxX - screwInset, y: shellRect.minY + 12),
-                CGPoint(x: shellRect.minX + screwInset, y: shellRect.maxY - 12),
-                CGPoint(x: shellRect.maxX - screwInset, y: shellRect.maxY - 12)
-            ]
-            for pt in screwPts {
-                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 3, y: pt.y - 3, width: 6, height: 6)), with: .color(Color.white.opacity(0.25)))
-            }
-
-            // Printed warm cream cassette label sticker (top half)
-            let labelRect = CGRect(x: shellRect.minX + 12, y: shellRect.minY + 10, width: shellRect.width - 24, height: shellRect.height * 0.42)
-            let labelPath = Path(roundedRect: labelRect, cornerRadius: 5)
-            ctx.fill(labelPath, with: .color(Color(red: 0.94, green: 0.90, blue: 0.82)))
-            // Classic Walkman orange + chrome stripe across bottom of label
-            let stripeRect = CGRect(x: labelRect.minX, y: labelRect.maxY - 8, width: labelRect.width, height: 8)
-            ctx.fill(Path(stripeRect), with: .linearGradient(
-                Gradient(colors: [Color(red: 0.95, green: 0.45, blue: 0.20), Color(red: 0.22, green: 0.78, blue: 0.68)]),
-                startPoint: CGPoint(x: stripeRect.minX, y: stripeRect.midY),
-                endPoint: CGPoint(x: stripeRect.maxX, y: stripeRect.midY)
-            ))
-
-            // Track Title & Tape Grade Typography on Sticker
-            let textX = labelRect.minX + (compact ? 46 : 60)
-            ctx.draw(
-                Text(trackTitle)
-                    .font(.system(size: compact ? 10 : 12.5, weight: .bold, design: .rounded))
-                    .foregroundColor(Color(red: 0.12, green: 0.11, blue: 0.10)),
-                at: CGPoint(x: textX, y: labelRect.minY + (compact ? 11 : 15)),
-                anchor: .leading
-            )
-            ctx.draw(
-                Text(artistName)
-                    .font(.system(size: compact ? 8.5 : 10, weight: .medium))
-                    .foregroundColor(Color(red: 0.36, green: 0.33, blue: 0.30)),
-                at: CGPoint(x: textX, y: labelRect.minY + (compact ? 23 : 30)),
-                anchor: .leading
-            )
-            ctx.draw(
-                Text(tapeGradeBadge)
-                    .font(.system(size: compact ? 7.5 : 8.5, weight: .heavy, design: .monospaced))
-                    .foregroundColor(Color(red: 0.80, green: 0.32, blue: 0.10)),
-                at: CGPoint(x: labelRect.maxX - 8, y: labelRect.minY + (compact ? 23 : 45)),
-                anchor: .trailing
-            )
-
-            // Translucent Tape Window housing the two spinning reels!
-            let winY = labelRect.maxY + 6
-            let winH = shellRect.height * 0.39
-            let winW = min(shellRect.width - 36, 260)
-            let winRect = CGRect(x: (w - winW) / 2, y: winY, width: winW, height: winH)
-            let winPath = Path(roundedRect: winRect, cornerRadius: 8)
-            ctx.fill(winPath, with: .color(Color.black.opacity(0.74)))
-            ctx.stroke(winPath, with: .color(Color.white.opacity(0.24)), lineWidth: 1)
-
-            // Physical constant-area magnetic tape pack radii:
-            // Supply reel (left) shrinks as progress goes 0 -> 1; Take-up reel (right) grows as 0 -> 1!
-            let hubR: CGFloat = compact ? 10 : 14
-            let maxTapeR: CGFloat = min(winH * 0.45, compact ? 20 : 28)
-            let minArea = hubR * hubR + 25
-            let maxArea = maxTapeR * maxTapeR
-            let leftTapeR = sqrt(maxArea - CGFloat(progress) * (maxArea - minArea))
-            let rightTapeR = sqrt(minArea + CGFloat(progress) * (maxArea - minArea))
-
-            let leftCenter = CGPoint(x: winRect.minX + winRect.width * 0.27, y: winRect.midY)
-            let rightCenter = CGPoint(x: winRect.minX + winRect.width * 0.73, y: winRect.midY)
-
-            // Draw magnetic oxide tape packs (dark chocolate/metallic sheen)
-            drawTapePack(ctx: ctx, center: leftCenter, radius: leftTapeR)
-            drawTapePack(ctx: ctx, center: rightCenter, radius: rightTapeR)
-
-            // Draw taut magnetic tape strand running between bottom of both spools
-            var tapeStrand = Path()
-            tapeStrand.move(to: CGPoint(x: leftCenter.x, y: leftCenter.y + leftTapeR - 1))
-            tapeStrand.addLine(to: CGPoint(x: rightCenter.x, y: rightCenter.y + rightTapeR - 1))
-            ctx.stroke(tapeStrand, with: .color(Color(red: 0.48, green: 0.34, blue: 0.26)), lineWidth: 1.8)
-
-            // Draw spinning white/silver 6-tooth hubs (faster when smaller radius!)
-            let leftSpeedFactor = Double(maxTapeR / max(hubR, leftTapeR))
-            let rightSpeedFactor = Double(maxTapeR / max(hubR, rightTapeR))
-            drawReelHub(ctx: ctx, center: leftCenter, hubRadius: hubR, angle: -spinRadians * leftSpeedFactor)
-            drawReelHub(ctx: ctx, center: rightCenter, hubRadius: hubR, angle: -spinRadians * rightSpeedFactor)
-
-            // Subtle progress gauge ticks in center window
-            ctx.draw(
-                Text("\(Int(progress * 100))%")
-                    .font(.system(size: compact ? 8 : 9, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(red: 0.95, green: 0.62, blue: 0.28).opacity(0.85)),
-                at: CGPoint(x: winRect.midX, y: winRect.midY)
-            )
-        }
-    }
-
-    private func drawTapePack(ctx: GraphicsContext, center: CGPoint, radius: CGFloat) {
-        let packRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        ctx.fill(Path(ellipseIn: packRect), with: .radialGradient(
-            Gradient(colors: [
-                Color(red: 0.24, green: 0.16, blue: 0.12),
-                Color(red: 0.14, green: 0.09, blue: 0.07),
-                Color(red: 0.28, green: 0.19, blue: 0.14)
-            ]),
-            center: center,
-            startRadius: 4,
-            endRadius: radius
-        ))
-        ctx.stroke(Path(ellipseIn: packRect), with: .color(Color.white.opacity(0.12)), lineWidth: 0.7)
-    }
-
-    private func drawReelHub(ctx: GraphicsContext, center: CGPoint, hubRadius: CGFloat, angle: Double) {
-        let outer = CGRect(x: center.x - hubRadius, y: center.y - hubRadius, width: hubRadius * 2, height: hubRadius * 2)
-        ctx.fill(Path(ellipseIn: outer), with: .color(Color(red: 0.88, green: 0.86, blue: 0.82)))
-        let innerR = hubRadius * 0.56
-        let inner = CGRect(x: center.x - innerR, y: center.y - innerR, width: innerR * 2, height: innerR * 2)
-        ctx.fill(Path(ellipseIn: inner), with: .color(Color(red: 0.12, green: 0.11, blue: 0.11)))
-
-        // 6 rotating spindle teeth
-        for i in 0..<6 {
-            let a = angle + Double(i) * (.pi / 3.0)
-            let p0 = CGPoint(x: center.x + CGFloat(cos(a)) * (innerR - 1), y: center.y + CGFloat(sin(a)) * (innerR - 1))
-            let p1 = CGPoint(x: center.x + CGFloat(cos(a)) * (hubRadius - 1), y: center.y + CGFloat(sin(a)) * (hubRadius - 1))
-            var spoke = Path()
-            spoke.move(to: p0); spoke.addLine(to: p1)
-            ctx.stroke(spoke, with: .color(Color(red: 0.22, green: 0.20, blue: 0.18)), lineWidth: 2.0)
-        }
-    }
-}
-
-private struct CassetteLEDMeterStrip: View {
-    let left: Float
-    let right: Float
-
-    var body: some View {
-        Canvas { ctx, size in
-            let segments = 20
-            let gap: CGFloat = 2
-            let segW = (size.width - CGFloat(segments - 1) * gap) / CGFloat(segments)
-            let halfH = (size.height - 2) / 2
-
-            for row in 0..<2 {
-                let level = row == 0 ? left : right
-                let lit = Int((max(0, min(1, level)) * Float(segments)).rounded())
-                let y = row == 0 ? 0 : (halfH + 2)
-                for s in 0..<segments {
-                    let x = CGFloat(s) * (segW + gap)
-                    let active = s < lit
-                    let color: Color
-                    if s >= 16 {
-                        color = active ? Color(red: 1.0, green: 0.26, blue: 0.20) : Color.red.opacity(0.16)
-                    } else if s >= 12 {
-                        color = active ? Color(red: 0.98, green: 0.74, blue: 0.18) : Color.orange.opacity(0.16)
-                    } else {
-                        color = active ? Color(red: 0.25, green: 0.88, blue: 0.72) : Color.teal.opacity(0.16)
-                    }
-                    ctx.fill(Path(roundedRect: CGRect(x: x, y: y, width: segW, height: halfH), cornerRadius: 1), with: .color(color))
-                }
-            }
-        }
-    }
-}
-
 public func formatClock(_ seconds: Double) -> String {
     guard seconds.isFinite && seconds >= 0 else { return "00:00" }
     let total = Int(seconds)
     let m = total / 60
     let s = total % 60
     return String(format: "%02d:%02d", m, s)
-}
-
-// ============================================================================
-// 4. Full-Window Authentic Winamp Classic 3-Module Stack (Main Deck + EQ + Playlist)
-// ============================================================================
-
-public struct WinampFullWindowView: View {
-    @ObservedObject var store: TapeAmpStore
-    public let palette: SkinPalette
-    @State private var showEQModule: Bool = true
-    @State private var playlistSearch: String = ""
-
-    private var shownTracks: [TrackRecord] {
-        let base = store.playQueue.isEmpty ? store.tracks : store.playQueue
-        let q = playlistSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter {
-            $0.title.lowercased().contains(q)
-                || $0.artist.lowercased().contains(q)
-                || $0.album.lowercased().contains(q)
-        }
-    }
-
-    public var body: some View {
-        VStack(spacing: 0) {
-            // Top bar with in-window Skin Switcher (⌘⇧T) + Mini Shade button
-            HStack(spacing: 10) {
-                Text("TAPEAMP · WINAMP CLASSIC STACK")
-                    .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                    .foregroundColor(Color(hex: "#fbbf24"))
-                Spacer()
-                Button(action: { store.onToggleMiniPlayer?() }) {
-                    Text("SHADE 迷你条")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.08))
-                        .foregroundColor(Color(hex: "#00ff66"))
-                        .cornerRadius(4)
-                }
-                .buttonStyle(.plain)
-
-                Button(action: { store.showSkinPopover.toggle() }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "paintpalette").font(.system(size: 11))
-                        Text("SKIN (⌘⇧T)").font(.system(size: 10, weight: .bold, design: .monospaced))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(store.showSkinPopover ? Color(hex: "#00ff66").opacity(0.22) : Color.white.opacity(0.08))
-                    .foregroundColor(Color(hex: "#00ff66"))
-                    .cornerRadius(4)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
-                    SkinSwitcherPopoverView(store: store, palette: palette)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-
-            HStack(alignment: .top, spacing: 14) {
-                // Left Column: Module 1 (Main Deck) + Module 2 (Collapsible 10-Band EQ)
-                VStack(spacing: 10) {
-                    WinampDeckView(store: store, shadeMode: false)
-
-                    // Module 2: Classic 10-Band Graphic Equalizer
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text("WINAMP EQUALIZER · 10-BAND")
-                                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                                .foregroundColor(Color(hex: "#fbbf24"))
-                            Spacer()
-                            Button(store.dspConfig.isPureDirectBypass ? "BYPASS" : "EQ ON") {
-                                store.togglePureDirectBypass()
-                            }
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(store.dspConfig.isPureDirectBypass ? Color.white.opacity(0.12) : Color(hex: "#00ff66").opacity(0.24))
-                            .foregroundColor(store.dspConfig.isPureDirectBypass ? .secondary : Color(hex: "#00ff66"))
-                            .cornerRadius(3)
-                            .buttonStyle(.plain)
-
-                            Button(showEQModule ? "收起" : "展开") {
-                                showEQModule.toggle()
-                            }
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(.secondary)
-                            .buttonStyle(.plain)
-                        }
-
-                        if showEQModule {
-                            HStack(spacing: 6) {
-                                ForEach(store.dspConfig.peqPreset.bands.indices, id: \.self) { idx in
-                                    let band = store.dspConfig.peqPreset.bands[idx]
-                                    VStack(spacing: 4) {
-                                        Slider(
-                                            value: Binding(
-                                                get: { store.dspConfig.peqPreset.bands[idx].gainDB },
-                                                set: { val in
-                                                    store.dspConfig.peqPreset.bands[idx].gainDB = val
-                                                    store.dspConfig.peqEnabled = true
-                                                    store.dspConfig.isPureDirectBypass = false
-                                                    store.applyDSPConfig()
-                                                }
-                                            ),
-                                            in: -12...12
-                                        )
-                                        .rotationEffect(.degrees(-90))
-                                        .frame(width: 34, height: 84)
-                                        .tint(Color(hex: "#00ff66"))
-                                        Text(band.frequency >= 1000 ? "\(Int(band.frequency/1000))K" : "\(Int(band.frequency))")
-                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                            .foregroundColor(Color(hex: "#8ca89a"))
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                }
-                            }
-                            .padding(.vertical, 6)
-                            .padding(.horizontal, 4)
-                            .background(Color.black.opacity(0.7))
-                            .cornerRadius(4)
-                        }
-                    }
-                    .padding(10)
-                    .background(
-                        LinearGradient(colors: [Color(red: 0.20, green: 0.22, blue: 0.28), Color(red: 0.11, green: 0.12, blue: 0.16)], startPoint: .top, endPoint: .bottom)
-                    )
-                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color(red: 0.48, green: 0.52, blue: 0.64), lineWidth: 1.2))
-                    .cornerRadius(4)
-
-                    Spacer()
-                }
-                .frame(width: 468)
-
-                // Right Column: Module 3 (Playlist Editor)
-                VStack(spacing: 8) {
-                    HStack {
-                        Text("WINAMP PLAYLIST EDITOR（\(shownTracks.count)）")
-                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                            .foregroundColor(Color(hex: "#fbbf24"))
-                        Spacer()
-                        TextField("搜索曲目…", text: $playlistSearch)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(Color(hex: "#00ff66"))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black)
-                            .overlay(Rectangle().stroke(Color(red: 0.34, green: 0.38, blue: 0.48), lineWidth: 1))
-                            .frame(width: 170)
-                    }
-
-                    ScrollView {
-                        LazyVStack(spacing: 1) {
-                            ForEach(Array(shownTracks.prefix(300).enumerated()), id: \.element.id) { idx, t in
-                                let isCur = t.id == store.currentTrack?.id
-                                HStack(spacing: 8) {
-                                    Text("\(idx + 1).")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundColor(isCur ? .white : Color(hex: "#00ff66").opacity(0.65))
-                                        .frame(width: 30, alignment: .trailing)
-                                    Text("\(t.artist) - \(t.title)")
-                                        .font(.system(size: 11.5, weight: isCur ? .bold : .regular, design: .monospaced))
-                                        .foregroundColor(isCur ? .white : Color(hex: "#00ff66"))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(formatClock(t.duration))
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundColor(isCur ? .white : Color(hex: "#00ff66").opacity(0.8))
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(isCur ? Color(hex: "#1d4ed8") : Color.clear)
-                                .contentShape(Rectangle())
-                                .onTapGesture(count: 2) {
-                                    store.playTrack(t, inQueue: shownTracks)
-                                }
-                            }
-                        }
-                        .padding(6)
-                    }
-                    .background(Color.black)
-                    .overlay(Rectangle().stroke(Color(red: 0.32, green: 0.36, blue: 0.46), lineWidth: 1))
-                }
-                .padding(10)
-                .background(
-                    LinearGradient(colors: [Color(red: 0.20, green: 0.22, blue: 0.28), Color(red: 0.11, green: 0.12, blue: 0.16)], startPoint: .top, endPoint: .bottom)
-                )
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color(red: 0.48, green: 0.52, blue: 0.64), lineWidth: 1.2))
-                .cornerRadius(4)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 16)
-        }
-        .background(Color(red: 0.08, green: 0.09, blue: 0.12).ignoresSafeArea())
-    }
 }

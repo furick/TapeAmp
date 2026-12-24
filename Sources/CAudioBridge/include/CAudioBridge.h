@@ -98,6 +98,12 @@ int pd_probe_custom(void * _Nullable opaque,
 // 3. libsoxr Ultra-High-Quality Resampler (VHQ Linear / Minimum Phase)
 // ============================================================================
 
+typedef enum {
+    PD_SOXR_QUALITY_HQ    = 0,  // SOXR_HQ (20-bit)
+    PD_SOXR_QUALITY_VHQ   = 1,  // SOXR_VHQ (28-bit, default)
+    PD_SOXR_QUALITY_32BIT = 2   // SOXR_32_BITQ (32-bit)
+} PDSoxrQuality;
+
 typedef struct PDSoxrResampler PDSoxrResampler;
 
 PDSoxrResampler * _Nullable pd_soxr_create(double in_rate,
@@ -105,11 +111,28 @@ PDSoxrResampler * _Nullable pd_soxr_create(double in_rate,
                                            int channels,
                                            bool minimum_phase);
 
-// Process interleaved float32 frames. Returns output frames produced (>=0) or <0 on error.
+PDSoxrResampler * _Nullable pd_soxr_create_ex(double in_rate,
+                                              double out_rate,
+                                              int channels,
+                                              PDSoxrQuality quality,
+                                              bool minimum_phase,
+                                              bool use_float64);
+
+// Process interleaved float32 frames (pass in_buf == NULL & in_frames == 0 to flush tail).
+// Returns output frames produced (>=0) or <0 on error.
 int pd_soxr_process_f32(PDSoxrResampler * _Nonnull r,
                         const float * _Nullable in_buf,
                         size_t in_frames,
                         float * _Nonnull out_buf,
+                        size_t out_capacity_frames,
+                        size_t * _Nullable out_in_consumed);
+
+// Process interleaved float64 frames (pass in_buf == NULL & in_frames == 0 to flush tail).
+// Returns output frames produced (>=0) or <0 on error.
+int pd_soxr_process_f64(PDSoxrResampler * _Nonnull r,
+                        const double * _Nullable in_buf,
+                        size_t in_frames,
+                        double * _Nonnull out_buf,
                         size_t out_capacity_frames,
                         size_t * _Nullable out_in_consumed);
 
