@@ -438,17 +438,23 @@ public struct HardwarePlateCanvas<DynamicLayer: View, OverlayLayer: View, Fallba
 
     @ViewBuilder
     private func plateSurface(size: CGSize) -> some View {
+        // CRITICAL: Never put `.allowsHitTesting(false)` on the chassis plate inside a transparent
+        // `BorderlessKeyableWindow`! Without a hit-testable surface, clicks on non-button areas of
+        // the solid aluminum/plastic shell pass through to the desktop wallpaper and trigger macOS's
+        // "Click wallpaper to reveal desktop" (sweeping TapeAmp off-screen like an unintended minimize).
+        // Transparent outer corners around rounded silhouettes remain naturally click-through via
+        // WindowServer alpha compositing.
         if let img = plateImage {
             Image(nsImage: img)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size.width, height: size.height)
-                .allowsHitTesting(false)
+                .contentShape(Rectangle())
         } else {
             fallbackPlate(size)
                 .frame(width: size.width, height: size.height)
-                .allowsHitTesting(false)
+                .contentShape(Rectangle())
         }
     }
 

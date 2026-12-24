@@ -6,8 +6,8 @@ import TapeAmpLibrary
 // ============================================================================
 // TapeAmp Independent Hardware Skin: iPod Shuffle (4th Gen Anodized Silver)
 // - Pure screenless anodized aluminum square jewel floating on desktop
-// - Concentric 5-way metallic pad (`+` / `-` 1:1 hardware volume, `⏮` / `⏭`,
-//   black center `⏯` + double-click favorite + trackpad scroll volume)
+// - Authentic 5-way physical metallic click pad (`+` / `-` 1:1 hardware volume,
+//   `⏮` / `⏭`, black center `⏯` + double-click favorite; strictly click-only, zero scroll wheel!)
 // - Physical top-left VoiceOver button (toggles Option 2A Companion Console)
 // - Physical top-right 3-position mode switch (Shuffle / Sequential / Repeat 1)
 // - Microscopic pinhole green/amber status LED (strictly 0 Hz at rest!)
@@ -29,7 +29,7 @@ public struct IPodShuffleDeckView: View {
         defaultSelectedID: "padRect"
     )
 
-    @StateObject private var padMotion = IPodWheelMotionController()
+    @State private var activePadZone: IPodWheelZone = .none
     @State private var isHovered: Bool = false
     @State private var ledFlash: ShuffleLEDFlash = .none
     @State private var statusPillText: String? = nil
@@ -76,63 +76,51 @@ public struct IPodShuffleDeckView: View {
             overlayLayer: { plateSize in
                 let padFrame = layout.padRect.denormalized(in: plateSize)
                 ZStack {
-                    IPodChassisScrollCatcher(isEnabled: !calibration.isActive) { out in
-                        guard out.steps != 0 else { return }
-                        let delta = Float(out.steps) * 0.035
-                        store.commandBus.adjustVolume(delta: delta)
-                        let pct = Int((Double(max(0, min(1, store.volume))) * 100.0).rounded())
-                        padMotion.flashZone(out.steps > 0 ? .top : .bottom)
-                        padMotion.fireButtonHaptic()
-                        triggerFlash(pct >= 100 || pct <= 0 ? .amber : .green)
-                        showPill("音量 \(pct)%")
-                    }
-                    .frame(width: plateSize.width, height: plateSize.height)
-
                     IPodWheelTactileFeedbackOverlay(
-                        activeZone: padMotion.activeZone,
+                        activeZone: activePadZone,
                         innerRatio: layout.padInnerRatio,
-                        isDarkWheel: padMotion.activeZone == .center
+                        isDarkWheel: activePadZone == .center
                     )
                     .frame(width: padFrame.width, height: padFrame.height)
                     .position(padFrame.centerPoint)
 
                     if !calibration.isActive {
-                        // Concentric 5-way metallic pad (+ / - / prev / next / center play)
+                        // Concentric 5-way metallic physical click pad (+ / - / prev / next / center play)
                         IPodShufflePadSurface(
                             innerRadiusRatio: layout.padInnerRatio,
                             onVolumeStep: { delta in
-                                padMotion.fireButtonHaptic()
+                                fireButtonHaptic()
                                 store.commandBus.adjustVolume(delta: delta)
                                 let pct = Int((Double(max(0, min(1, store.volume))) * 100.0).rounded())
                                 triggerFlash(pct >= 100 || pct <= 0 ? .amber : .green)
                                 showPill("音量 \(pct)%")
                             },
                             onPrevious: {
-                                padMotion.fireButtonHaptic()
+                                fireButtonHaptic()
                                 store.commandBus.previousTrack()
                                 triggerFlash(.green)
                                 showPill(store.currentTrack?.title ?? "上一曲")
                             },
                             onNext: {
-                                padMotion.fireButtonHaptic()
+                                fireButtonHaptic()
                                 store.commandBus.nextTrack()
                                 triggerFlash(.green)
                                 showPill(store.currentTrack?.title ?? "下一曲")
                             },
                             onPlayPause: {
-                                padMotion.fireButtonHaptic()
+                                fireButtonHaptic()
                                 store.commandBus.playPause()
                                 triggerFlash(store.playbackState == .playing ? .green : .amber)
                             },
                             onCenterDoubleClick: {
-                                padMotion.fireButtonHaptic()
+                                fireButtonHaptic()
                                 if store.currentTrack != nil {
                                     store.commandBus.toggleFavorite()
                                     triggerFlash(.amber)
                                     showPill(store.currentTrack?.isFavorite == true ? "♥ 已收藏" : "已取消收藏")
                                 }
                             },
-                            onActiveZoneChanged: { padMotion.activeZone = $0 }
+                            onActiveZoneChanged: { activePadZone = $0 }
                         )
                         .frame(width: padFrame.width, height: padFrame.height)
                         .position(padFrame.centerPoint)
@@ -224,8 +212,11 @@ public struct IPodShuffleDeckView: View {
         .onDisappear {
             flashTask?.cancel()
             pillTask?.cancel()
-            padMotion.cancelAll()
         }
+    }
+
+    private func fireButtonHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     // MARK: - Top Hardware Details & Feedback
@@ -373,13 +364,17 @@ private struct IPodShuffleFallbackPlate: View {
 public struct IPodShuffleMiniView: View {
     @ObservedObject var store: TapeAmpStore
     @State private var plateImage: NSImage? = nil
-    @StateObject private var padMotion = IPodWheelMotionController()
+    @State private var activePadZone: IPodWheelZone = .none
     @State private var isHovered: Bool = false
 
     private let layout = IPodShufflePlateLayout()
 
     public init(store: TapeAmpStore) {
         self.store = store
+    }
+
+    private func fireButtonHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     public var body: some View {
@@ -401,30 +396,22 @@ public struct IPodShuffleMiniView: View {
             overlayLayer: { plateSize in
                 let padFrame = layout.padRect.denormalized(in: plateSize)
                 ZStack {
-                    IPodChassisScrollCatcher(isEnabled: true) { out in
-                        guard out.steps != 0 else { return }
-                        store.commandBus.adjustVolume(delta: Float(out.steps) * 0.035)
-                        padMotion.flashZone(out.steps > 0 ? .top : .bottom)
-                        padMotion.fireButtonHaptic()
-                    }
-                    .frame(width: plateSize.width, height: plateSize.height)
-
                     IPodWheelTactileFeedbackOverlay(
-                        activeZone: padMotion.activeZone,
+                        activeZone: activePadZone,
                         innerRatio: layout.padInnerRatio,
-                        isDarkWheel: padMotion.activeZone == .center
+                        isDarkWheel: activePadZone == .center
                     )
                     .frame(width: padFrame.width, height: padFrame.height)
                     .position(padFrame.centerPoint)
 
                     IPodShufflePadSurface(
                         innerRadiusRatio: layout.padInnerRatio,
-                        onVolumeStep: { padMotion.fireButtonHaptic(); store.commandBus.adjustVolume(delta: $0) },
-                        onPrevious: { padMotion.fireButtonHaptic(); store.commandBus.previousTrack() },
-                        onNext: { padMotion.fireButtonHaptic(); store.commandBus.nextTrack() },
-                        onPlayPause: { padMotion.fireButtonHaptic(); store.commandBus.playPause() },
-                        onCenterDoubleClick: { padMotion.fireButtonHaptic(); store.commandBus.toggleFavorite() },
-                        onActiveZoneChanged: { padMotion.activeZone = $0 }
+                        onVolumeStep: { fireButtonHaptic(); store.commandBus.adjustVolume(delta: $0) },
+                        onPrevious: { fireButtonHaptic(); store.commandBus.previousTrack() },
+                        onNext: { fireButtonHaptic(); store.commandBus.nextTrack() },
+                        onPlayPause: { fireButtonHaptic(); store.commandBus.playPause() },
+                        onCenterDoubleClick: { fireButtonHaptic(); store.commandBus.toggleFavorite() },
+                        onActiveZoneChanged: { activePadZone = $0 }
                     )
                     .frame(width: padFrame.width, height: padFrame.height)
                     .position(padFrame.centerPoint)
@@ -464,9 +451,6 @@ public struct IPodShuffleMiniView: View {
         .deckContextMenu(store: store)
         .onAppear {
             plateImage = SkinPlateAssetLoader.shared.loadPlate(named: IPodShufflePlateLayout.plateAssetName)?.image
-        }
-        .onDisappear {
-            padMotion.cancelAll()
         }
     }
 }

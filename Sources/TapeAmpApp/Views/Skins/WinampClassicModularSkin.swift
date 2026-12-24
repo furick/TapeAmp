@@ -32,7 +32,7 @@ enum Winamp2Theme {
     static let lyricsMinSize = CGSize(width: 240, height: 174)
     static let lyricsMaxSize = CGSize(width: 680, height: 720)
     static let mediaLibraryDefaultSize = CGSize(width: 920, height: 580)
-    static let mediaLibraryMinSize = CGSize(width: 720, height: 440)
+    static let mediaLibraryMinSize = CGSize(width: 660, height: 440)
     static let mediaLibraryMaxSize = CGSize(width: 1440, height: 960)
     static let snapThreshold: CGFloat = 14
 
@@ -120,14 +120,27 @@ private final class WinampModuleWindow: NSWindow {
     }
 }
 
+private struct WinampMLSavedLayout: Codable {
+    var isDockedToCluster: Bool
+    var offsetXFromMain: Double
+    var offsetTopYFromMain: Double
+    var width: Double
+    var height: Double
+    var absoluteX: Double
+    var absoluteTopY: Double
+}
+
 @MainActor
 public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
+    private static let mlLayoutDefaultsKey = "com.tapeamp.winamp.mlLayout.v1"
+
     public let dockState = WinampDockState()
     private let store: TapeAmpStore
     private let onCloseEntireAppToBackground: () -> Void
 
     private var windows: [WinampModuleKind: WinampModuleWindow] = [:]
     private var savedFrames: [WinampModuleKind: NSRect] = [:]
+    private var savedMLLayout: WinampMLSavedLayout?
     private var preShadeMiniBackup: (eq: Bool, pl: Bool, cover: Bool, lyrics: Bool, ml: Bool, mainShaded: Bool)?
     public private(set) var isClusterVisible: Bool = false
 
@@ -146,7 +159,51 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
     public init(store: TapeAmpStore, onCloseEntireAppToBackground: @escaping () -> Void) {
         self.store = store
         self.onCloseEntireAppToBackground = onCloseEntireAppToBackground
+        if let data = UserDefaults.standard.data(forKey: Self.mlLayoutDefaultsKey),
+           let decoded = try? JSONDecoder().decode(WinampMLSavedLayout.self, from: data) {
+            self.savedMLLayout = decoded
+        }
         super.init()
+    }
+
+    private func persistMLLayout(from win: WinampModuleWindow) {
+        let f = win.frame
+        let unshadedH: CGFloat
+        if dockState.isMediaLibraryShaded {
+            unshadedH = max(
+                Winamp2Theme.mediaLibraryMinSize.height,
+                savedFrames[.mediaLibrary]?.height ?? CGFloat(savedMLLayout?.height ?? Double(Winamp2Theme.mediaLibraryDefaultSize.height))
+            )
+        } else {
+            unshadedH = f.height
+        }
+        let mainFrame = windows[.main]?.frame
+        let isDocked = mainFrame != nil && connectedDockedModules(startingFrom: .main).contains(.mediaLibrary)
+        let offsetX = mainFrame.map { Double(f.minX - $0.minX) } ?? (savedMLLayout?.offsetXFromMain ?? Double(Winamp2Theme.moduleWidth))
+        let offsetTopY = mainFrame.map { Double(f.maxY - $0.maxY) } ?? (savedMLLayout?.offsetTopYFromMain ?? 0)
+        let layout = WinampMLSavedLayout(
+            isDockedToCluster: isDocked,
+            offsetXFromMain: offsetX,
+            offsetTopYFromMain: offsetTopY,
+            width: Double(f.width),
+            height: Double(unshadedH),
+            absoluteX: Double(f.minX),
+            absoluteTopY: Double(f.maxY)
+        )
+        savedMLLayout = layout
+        if let data = try? JSONEncoder().encode(layout) {
+            UserDefaults.standard.set(data, forKey: Self.mlLayoutDefaultsKey)
+        }
+    }
+
+    private func shiftModules(_ kinds: Set<WinampModuleKind>, by delta: NSPoint) {
+        guard abs(delta.x) > 0.5 || abs(delta.y) > 0.5 else { return }
+        for k in kinds {
+            guard let w = windows[k] else { continue }
+            let nextOrigin = NSPoint(x: (w.frame.minX + delta.x).rounded(), y: (w.frame.minY + delta.y).rounded())
+            w.setFrameOrigin(nextOrigin)
+            savedFrames[k] = w.frame
+        }
     }
 
     public func showCluster(anchorCenter: NSPoint? = nil) {
@@ -228,6 +285,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 
     public func hideCluster() {
         guard isClusterVisible || !windows.isEmpty else { return }
+        if let mlWin = windows[.mediaLibrary] {
+            persistMLLayout(from: mlWin)
+        }
         for (kind, win) in windows {
             if kind == .mediaLibrary && dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
                 savedFrames[.mediaLibrary] = NSRect(
@@ -283,6 +343,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 
     public func closeMediaLibrary() {
         if let win = windows[.mediaLibrary] {
+            persistMLLayout(from: win)
             if dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
                 savedFrames[.mediaLibrary] = NSRect(
                     x: win.frame.minX,
@@ -480,6 +541,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
                 let frame = resolvedMediaLibraryOpenFrame(mainFrame: mainFrame)
                 let win = makeWindow(kind: .mediaLibrary, frame: frame)
                 windows[.mediaLibrary] = win
+                persistMLLayout(from: win)
                 win.makeKeyAndOrderFront(nil)
                 dockState.activeModule = .mediaLibrary
                 store.isWindowOccluded = false
@@ -488,64 +550,141 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func resolvedMediaLibraryOpenFrame(mainFrame: NSRect) -> NSRect {
+    private func resolvedMediaLibraryOpenFrame(mainFrame initialMainFrame: NSRect) -> NSRect {
         let screen = windows[.main]?.screen?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let pad: CGFloat = 8
 
-        if let saved = savedFrames[.mediaLibrary] {
-            let w = max(Winamp2Theme.mediaLibraryMinSize.width, min(Winamp2Theme.mediaLibraryMaxSize.width, min(saved.width, screen.width - 16)))
-            let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(Winamp2Theme.mediaLibraryMaxSize.height, min(saved.height, screen.height - 16)))
+        // 1. Restore persisted user placement (relative to MAIN when docked, or absolute when detached!)
+        if let saved = savedMLLayout {
+            let maxW = min(Winamp2Theme.mediaLibraryMaxSize.width, max(Winamp2Theme.mediaLibraryMinSize.width, screen.width - pad * 2))
+            let maxH = min(Winamp2Theme.mediaLibraryMaxSize.height, max(Winamp2Theme.mediaLibraryMinSize.height, screen.height - pad * 2))
+            let w = max(Winamp2Theme.mediaLibraryMinSize.width, min(maxW, CGFloat(saved.width))).rounded()
+            let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(maxH, CGFloat(saved.height))).rounded()
             let h = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
-            var x = saved.minX
-            var y = saved.maxY - h
-            x = max(screen.minX + 8, min(screen.maxX - w - 8, x))
-            y = max(screen.minY + 8, min(screen.maxY - h - 8, y))
-            return NSRect(x: x.rounded(), y: y.rounded(), width: w.rounded(), height: h.rounded())
+
+            if saved.isDockedToCluster, let liveMain = windows[.main]?.frame {
+                let connected = connectedDockedModules(startingFrom: .main)
+                let clusterFrames = connected.compactMap { windows[$0]?.frame }
+                var effectiveOffsetX = CGFloat(saved.offsetXFromMain)
+                var effectiveOffsetTopY = CGFloat(saved.offsetTopYFromMain)
+                var desiredRect = NSRect(
+                    x: (liveMain.minX + effectiveOffsetX).rounded(),
+                    y: (liveMain.maxY + effectiveOffsetTopY - h).rounded(),
+                    width: w,
+                    height: h
+                )
+
+                // If the sibling module ML was docked against (e.g. ART/LRC) was since closed, re-snap flush to cluster's right edge!
+                if !clusterFrames.contains(where: { rectsTouchMagnetically(desiredRect, $0, tolerance: 3.0) }) {
+                    let clusterMaxX = clusterFrames.map(\.maxX).max() ?? liveMain.maxX
+                    effectiveOffsetX = (clusterMaxX - liveMain.minX).rounded()
+                    effectiveOffsetTopY = 0
+                    desiredRect = NSRect(
+                        x: (liveMain.minX + effectiveOffsetX).rounded(),
+                        y: (liveMain.maxY - h).rounded(),
+                        width: w,
+                        height: h
+                    )
+                }
+
+                // Shift the docked Winamp cluster just enough to keep the saved 0pt magnetic dock intact inside screen!
+                let unionMinX = min(desiredRect.minX, clusterFrames.map(\.minX).min() ?? desiredRect.minX)
+                let unionMaxX = max(desiredRect.maxX, clusterFrames.map(\.maxX).max() ?? desiredRect.maxX)
+                let unionMinY = min(desiredRect.minY, clusterFrames.map(\.minY).min() ?? desiredRect.minY)
+                let unionMaxY = max(desiredRect.maxY, clusterFrames.map(\.maxY).max() ?? desiredRect.maxY)
+
+                var shiftX: CGFloat = 0
+                if unionMaxX - unionMinX <= screen.width - pad * 2 {
+                    if unionMaxX > screen.maxX - pad {
+                        shiftX = (screen.maxX - pad) - unionMaxX
+                    } else if unionMinX < screen.minX + pad {
+                        shiftX = (screen.minX + pad) - unionMinX
+                    }
+                }
+                var shiftY: CGFloat = 0
+                if unionMaxY - unionMinY <= screen.height - pad * 2 {
+                    if unionMinY < screen.minY + pad {
+                        shiftY = (screen.minY + pad) - unionMinY
+                    } else if unionMaxY > screen.maxY - pad {
+                        shiftY = (screen.maxY - pad) - unionMaxY
+                    }
+                }
+                shiftModules(connected, by: NSPoint(x: shiftX, y: shiftY))
+
+                let updatedMain = windows[.main]?.frame ?? liveMain
+                var finalX = (updatedMain.minX + effectiveOffsetX).rounded()
+                var finalTopY = (updatedMain.maxY + effectiveOffsetTopY).rounded()
+                finalX = max(screen.minX + pad, min(screen.maxX - w - pad, finalX))
+                finalTopY = max(screen.minY + h + pad, min(screen.maxY - pad, finalTopY))
+                return NSRect(x: finalX.rounded(), y: (finalTopY - h).rounded(), width: w, height: h)
+            }
+
+            let absX = max(screen.minX + pad, min(screen.maxX - w - pad, CGFloat(saved.absoluteX)))
+            let absTopY = max(screen.minY + h + pad, min(screen.maxY - pad, CGFloat(saved.absoluteTopY)))
+            return NSRect(x: absX.rounded(), y: (absTopY - h).rounded(), width: w, height: h)
         }
 
-        let rawW = min(Winamp2Theme.mediaLibraryDefaultSize.width, screen.width - mainFrame.width - 32)
-        let targetW = max(Winamp2Theme.mediaLibraryMinSize.width, min(Winamp2Theme.mediaLibraryMaxSize.width, rawW.rounded()))
-        let rawH = min(Winamp2Theme.mediaLibraryDefaultSize.height, screen.height - 48)
-        let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(Winamp2Theme.mediaLibraryMaxSize.height, rawH.rounded()))
-        let targetH = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
-
-        // If standalone ML opened before main cluster is visible, center cleanly inside visible screen
-        guard windows[.main] != nil else {
-            let clampedW = min(targetW, screen.width - 24)
-            let clampedH = min(targetH, screen.height - 24)
+        // 2. Standalone ML opened before Main cluster is visible: center cleanly inside visible screen
+        guard let liveMain = windows[.main]?.frame else {
+            let clampedW = max(Winamp2Theme.mediaLibraryMinSize.width, min(Winamp2Theme.mediaLibraryDefaultSize.width, (screen.width - 24).rounded()))
+            let clampedH = dockState.isMediaLibraryShaded
+                ? Winamp2Theme.shadeHeight
+                : max(Winamp2Theme.mediaLibraryMinSize.height, min(Winamp2Theme.mediaLibraryDefaultSize.height, (screen.height - 24).rounded()))
             let cx = max(screen.minX + 12, (screen.midX - clampedW / 2).rounded())
             let cy = max(screen.minY + 12, (screen.midY - clampedH / 2).rounded())
             return NSRect(x: cx, y: cy, width: clampedW, height: clampedH)
         }
 
-        let rightSiblings = [windows[.cover], windows[.lyrics]].compactMap { $0?.frame }
-        let artOrLrcOccupiesMainRight = rightSiblings.contains { abs($0.minX - mainFrame.maxX) <= 18 }
+        // 3. First-time magnetic dock: snap 0pt flush to the right edge of the connected Winamp cluster,
+        //    matching full stack height (top flush with MAIN, bottom flush with PL/LRC) and sliding cluster left if needed!
+        let connected = connectedDockedModules(startingFrom: .main)
+        let clusterFrames = connected.compactMap { windows[$0]?.frame }
+        let clusterMinX = clusterFrames.map(\.minX).min() ?? liveMain.minX
+        let clusterMaxX = clusterFrames.map(\.maxX).max() ?? liveMain.maxX
+        let clusterTopY = liveMain.maxY
+        let clusterBottomY = clusterFrames.map(\.minY).min() ?? liveMain.minY
+        let clusterWidth = clusterMaxX - clusterMinX
 
-        var candidateX = mainFrame.maxX
-        var candidateW = targetW
-        if artOrLrcOccupiesMainRight, let rightmostMaxX = rightSiblings.map(\.maxX).max() {
-            let spaceRight = (screen.maxX - rightmostMaxX - 12).rounded()
-            if spaceRight >= Winamp2Theme.mediaLibraryMinSize.width {
-                candidateX = rightmostMaxX
-                candidateW = min(targetW, spaceRight)
-            } else {
-                candidateX = mainFrame.maxX
+        let stackHeight = (clusterTopY - clusterBottomY).rounded()
+        let maxAvailH = max(Winamp2Theme.mediaLibraryMinSize.height, (screen.height - pad * 2).rounded())
+        let fullH = max(Winamp2Theme.mediaLibraryMinSize.height, min(min(Winamp2Theme.mediaLibraryMaxSize.height, maxAvailH), max(Winamp2Theme.mediaLibraryDefaultSize.height, stackHeight)))
+        let targetH = dockState.isMediaLibraryShaded ? Winamp2Theme.shadeHeight : fullH
+
+        let availBesideCluster = (screen.width - clusterWidth - pad * 2).rounded()
+        if availBesideCluster >= Winamp2Theme.mediaLibraryMinSize.width {
+            // Entire Winamp cluster + ML fits 0pt flush side-by-side with ZERO overlap!
+            let mlW = min(Winamp2Theme.mediaLibraryDefaultSize.width, availBesideCluster).rounded()
+            let overflowRight = (clusterMaxX + mlW) - (screen.maxX - pad)
+            if overflowRight > 0.5 {
+                let maxLeftShift = max(0, clusterMinX - (screen.minX + pad))
+                let shiftLeft = min(overflowRight, maxLeftShift)
+                shiftModules(connected, by: NSPoint(x: -shiftLeft, y: 0))
             }
+            let shiftedRightX = connected.compactMap { windows[$0]?.frame.maxX }.max() ?? initialMainFrame.maxX
+            let finalX = max(screen.minX + pad, min(screen.maxX - mlW - pad, shiftedRightX.rounded()))
+            var topY = windows[.main]?.frame.maxY ?? clusterTopY
+            if topY > screen.maxY - pad { topY = screen.maxY - pad }
+            if topY - targetH < screen.minY + pad { topY = screen.minY + pad + targetH }
+            return NSRect(x: finalX.rounded(), y: (topY - targetH).rounded(), width: mlW, height: targetH)
         }
 
-        let clampedW = min(candidateW, max(Winamp2Theme.mediaLibraryMinSize.width, (screen.width - 16).rounded()))
-        let clampedH = min(targetH, (screen.height - 16).rounded())
-        if candidateX + clampedW > screen.maxX - 8 {
-            candidateX = max(screen.minX + 8, (screen.maxX - clampedW - 8).rounded())
+        // Narrow screen fallback: dock 0pt flush to MAIN/EQ/PL right edge, sliding cluster left first to avoid covering MAIN!
+        let availBesideMain = max(Winamp2Theme.mediaLibraryMinSize.width, (screen.width - liveMain.width - pad * 2).rounded())
+        let mlW = min(Winamp2Theme.mediaLibraryDefaultSize.width, availBesideMain).rounded()
+        let overflowRight = (liveMain.maxX + mlW) - (screen.maxX - pad)
+        if overflowRight > 0.5 {
+            let maxLeftShift = max(0, clusterMinX - (screen.minX + pad))
+            let shiftLeft = min(overflowRight, maxLeftShift)
+            shiftModules(connected, by: NSPoint(x: -shiftLeft, y: 0))
         }
-        if candidateX < screen.minX + 8 {
-            candidateX = screen.minX + 8
-        }
-        var topY = mainFrame.maxY
-        if topY > screen.maxY - 8 { topY = screen.maxY - 8 }
-        if topY - clampedH < screen.minY + 8 { topY = screen.minY + 8 + clampedH }
-        return NSRect(x: candidateX.rounded(), y: (topY - clampedH).rounded(), width: clampedW, height: clampedH)
+        let shiftedMain = windows[.main]?.frame ?? liveMain
+        let finalX = max(screen.minX + pad, min(screen.maxX - mlW - pad, shiftedMain.maxX.rounded()))
+        var topY = shiftedMain.maxY
+        if topY > screen.maxY - pad { topY = screen.maxY - pad }
+        if topY - targetH < screen.minY + pad { topY = screen.minY + pad + targetH }
+        return NSRect(x: finalX.rounded(), y: (topY - targetH).rounded(), width: mlW, height: targetH)
     }
 
     public func toggleShade(for kind: WinampModuleKind) {
@@ -719,6 +858,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         for (k, w) in windows {
             savedFrames[k] = w.frame
         }
+        if let mlWin = windows[.mediaLibrary] {
+            persistMLLayout(from: mlWin)
+        }
         draggingKind = nil
         dragStartOrigins.removeAll()
     }
@@ -789,6 +931,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         guard resizingKind == kind else { return }
         if let win = windows[kind] {
             savedFrames[kind] = win.frame
+            if kind == .mediaLibrary {
+                persistMLLayout(from: win)
+            }
         }
         resizingKind = nil
     }
@@ -2560,7 +2705,7 @@ public struct WinampPlaylistModuleView: View {
         case customPlaylist(String, String)
     }
 
-    @State private var sourceMode: PlaylistSourceMode = .allLibrary
+    @State private var sourceMode: PlaylistSourceMode = .currentQueue
     @State private var loadedCustomTracks: [TrackRecord] = []
     @State private var searchQuery: String = ""
     @State private var selectedRowID: String?
@@ -2578,7 +2723,8 @@ public struct WinampPlaylistModuleView: View {
     private var baseTracks: [TrackRecord] {
         switch sourceMode {
         case .currentQueue:
-            return store.playQueue.isEmpty ? store.allFilteredTracks : store.playQueue
+            // Strict isolation: PL queue shows ONLY the active playQueue — opening/filtering/closing ML never mutates it!
+            return store.playQueue
         case .allLibrary:
             return store.allFilteredTracks.isEmpty ? store.tracks : store.allFilteredTracks
         case .favorites:
@@ -2688,10 +2834,17 @@ public struct WinampPlaylistModuleView: View {
                     WinampInsetWell {
                         let list = visibleTracks
                         if list.isEmpty {
-                            Text("NO TRACKS")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.5))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            VStack(spacing: 6) {
+                                Text(sourceMode == .currentQueue && searchQuery.isEmpty ? "PLAYLIST EMPTY" : "NO TRACKS")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.62))
+                                if sourceMode == .currentQueue && searchQuery.isEmpty {
+                                    Text("在 [ML] 媒体库双击播放或点击 ENQUEUE 添加")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundColor(Winamp2Theme.titleGold.opacity(0.6))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             ScrollView {
                                 LazyVStack(spacing: 0) {
@@ -2770,9 +2923,19 @@ public struct WinampPlaylistModuleView: View {
                                 isSearchFocused = true
                             }
                             Menu {
-                                Button("全部歌曲 (\(store.allFilteredTracks.count))") { sourceMode = .allLibrary }
                                 Button("当前队列 (\(store.playQueue.count))") { sourceMode = .currentQueue }
-                                Button("红心收藏") { sourceMode = .favorites }
+                                Button("全部歌曲 (\(store.stats.totalTracks))") {
+                                    if store.allFilteredTracks.isEmpty && store.stats.totalTracks > 0 {
+                                        store.prepareLibraryWindowForDisplay()
+                                    }
+                                    sourceMode = .allLibrary
+                                }
+                                Button("红心收藏 (\(store.stats.favoriteTracks))") {
+                                    if store.allFilteredTracks.isEmpty && store.stats.totalTracks > 0 {
+                                        store.prepareLibraryWindowForDisplay()
+                                    }
+                                    sourceMode = .favorites
+                                }
                                 Button("历史播放 (\(store.playHistory.count))") { sourceMode = .playHistory }
                                 if !store.playlists.isEmpty {
                                     Divider()

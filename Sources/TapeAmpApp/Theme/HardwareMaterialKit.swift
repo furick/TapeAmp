@@ -1207,14 +1207,13 @@ public struct HardwareDualBayPeripheralView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
                 }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 11)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: targetW, height: targetH)
+        .frame(minWidth: 0, maxWidth: targetW, minHeight: 0, maxHeight: targetH, alignment: .topLeading)
         .background(HardwareSurfaceBackdrop(material: mat, cornerRadius: 15))
         .overlay(alignment: .bottomTrailing) {
             if isLibOpen {
@@ -1267,9 +1266,7 @@ public struct HardwareDualBayPeripheralView: View {
                 isOn: isLibOpen,
                 material: mat
             ) {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    store.isHardwareLibraryExpanded.toggle()
-                }
+                store.isHardwareLibraryExpanded.toggle()
             }
             .help(isLibOpen ? "收起右侧宽幅曲库工作台 (⌘L)" : "向右展开宽幅曲库工作台 (⌘L)")
 
@@ -1343,9 +1340,7 @@ public struct HardwareDualBayPeripheralView: View {
                     diameter: 21,
                     helpText: "收起右侧伴随副屏，切入极简纯裸机态"
                 ) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        store.isHardwarePeripheralHidden = true
-                    }
+                    store.isHardwarePeripheralHidden = true
                 }
 
                 Rectangle()

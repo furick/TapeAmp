@@ -54,24 +54,24 @@ public struct PlayerDeckRootView: View {
             } else if store.activeSkin.isSingleWindowHardware {
                 let skin = store.activeSkin
                 let chassis = skin.soloHardwareChassisSize
-                HStack(alignment: .center, spacing: store.isHardwarePeripheralHidden ? 0 : skin.hardwareCompanionGap) {
-                    // LEFT: Pure Borderless Physical Hardware Chassis (ZERO dark void, ZERO floating hinge!)
+                let vAlign: VerticalAlignment = (skin == .ipodShuffle) ? .center : .top
+                HStack(alignment: vAlign, spacing: store.isHardwarePeripheralHidden ? 0 : skin.hardwareCompanionGap) {
+                    // LEFT: Rock-solid fixed-origin bare hardware chassis (NEVER pushed left by companion resize!)
                     hardwareSkinRootView
                         .frame(width: chassis.width, height: chassis.height)
+                        .fixedSize()
                         .overlay(alignment: .trailing) {
                             if store.isHardwarePeripheralHidden {
                                 HardwareSideEdgePullTab(material: palette.material) {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        store.isHardwarePeripheralHidden = false
-                                    }
+                                    store.isHardwarePeripheralHidden = false
                                 }
                             }
                         }
 
-                    // RIGHT: Option 2A Full-Height Companion Console / Horizontal Dual-Column Library Workbench
+                    // RIGHT: Option 2A Companion Console fills remaining window width cleanly (zero HStack overflow!)
                     if !store.isHardwarePeripheralHidden {
                         HardwareDualBayPeripheralView(store: store, palette: palette)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
                     }
                 }
                 .padding(skin.hardwareShadowMargin)
@@ -114,9 +114,7 @@ public struct PlayerDeckRootView: View {
                     store.showImmersiveView = false
                 }
             } else if store.activeSkin.isSingleWindowHardware && store.isHardwareLibraryExpanded {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    store.isHardwareLibraryExpanded = false
-                }
+                store.isHardwareLibraryExpanded = false
             }
         }
         .keyboardShortcut(.escape, modifiers: [])

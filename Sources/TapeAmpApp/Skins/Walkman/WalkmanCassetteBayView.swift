@@ -73,10 +73,8 @@ struct WalkmanCassetteBayView: View {
     let isPlaying: Bool
     let shouldAnimate: Bool
     let isSwapping: Bool
-    let cassetteOffsetYRatio: CGFloat
-    let cassetteTiltDeg: Double
-    let cassetteScale: CGFloat
-    let cassetteOpacity: Double
+    let isDoorDetached: Bool
+    let headEngaged: Bool
 
     var body: some View {
         GeometryReader { geo in
@@ -84,30 +82,26 @@ struct WalkmanCassetteBayView: View {
             let h = max(40, geo.size.height)
 
             ZStack {
-                // Rear static mechanical anodized deck chamber (0 Hz offscreen rasterized)
-                WalkmanMechanicalWellView(isDay: isDay)
+                // Rear static mechanical anodized deck chamber + retractable Permalloy head carriage
+                WalkmanMechanicalWellView(isDay: isDay, headEngaged: headEngaged)
                     .frame(width: w, height: h)
 
-                // Realistic translucent smoked-acrylic cassette seated cleanly in the well
-                WalkmanCassetteShellView(
-                    clock: clock,
-                    displayInfo: displayInfo,
-                    isDay: isDay,
-                    isPlaying: isPlaying,
-                    shouldAnimate: shouldAnimate,
-                    isSwapping: isSwapping
-                )
-                .frame(width: w * 0.935, height: h * 0.915)
-                .scaleEffect(cassetteScale)
-                .rotation3DEffect(
-                    .degrees(cassetteTiltDeg),
-                    axis: (x: 1, y: 0, z: 0),
-                    anchor: .top,
-                    perspective: 0.45
-                )
-                .offset(y: -h * 0.012 + h * cassetteOffsetYRatio)
-                .opacity(cassetteOpacity)
-                .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 4)
+                // When the 3D hinged door is closed & seated, the cassette sits recessed BEHIND the HD cutout bezel
+                // for razor-sharp edge depth. When the door flips open or swaps, the cassette rides inside the
+                // unclipped 3D hinged door pocket in `overlayLayer` so it visibly rises out of the angled lid!
+                if !isDoorDetached {
+                    WalkmanCassetteShellView(
+                        clock: clock,
+                        displayInfo: displayInfo,
+                        isDay: isDay,
+                        isPlaying: isPlaying,
+                        shouldAnimate: shouldAnimate,
+                        isSwapping: isSwapping
+                    )
+                    .frame(width: w * 0.935, height: h * 0.915)
+                    .offset(y: -h * 0.012)
+                    .shadow(color: .black.opacity(0.62), radius: 7, x: 0, y: 4)
+                }
             }
             .frame(width: w, height: h)
             .clipped()
@@ -118,165 +112,170 @@ struct WalkmanCassetteBayView: View {
 
 // MARK: - 2. Static Mechanical Recessed Interior Well (0 Hz Offscreen Cached)
 
-private struct WalkmanMechanicalWellView: View {
+struct WalkmanMechanicalWellView: View {
     let isDay: Bool
+    var headEngaged: Bool = true
 
     var body: some View {
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
+        ZStack {
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
 
-            // 1. Deep anodized gunmetal chamber floor
-            let floorRect = CGRect(origin: .zero, size: size)
-            ctx.fill(
-                Path(floorRect),
-                with: .linearGradient(
-                    Gradient(colors: [
-                        Color(hex: "#090c11"),
-                        Color(hex: "#131923"),
-                        Color(hex: "#0d1118"),
-                        Color(hex: "#07090d")
-                    ]),
-                    startPoint: CGPoint(x: 0, y: 0),
-                    endPoint: CGPoint(x: 0, y: h)
-                )
-            )
-
-            // Subtle horizontal brushed-gunmetal backplate lines
-            for y in stride(from: 4.0, to: h, by: 4.0) {
-                var line = Path()
-                line.move(to: CGPoint(x: 0, y: y))
-                line.addLine(to: CGPoint(x: w, y: y))
-                ctx.stroke(line, with: .color(.white.opacity(0.018)), lineWidth: 0.6)
-            }
-
-            // 2. Left & right vertical cassette guide rails
-            let railW = w * 0.028
-            let leftRail = CGRect(x: w * 0.012, y: h * 0.05, width: railW, height: h * 0.86)
-            let rightRail = CGRect(x: w - w * 0.012 - railW, y: h * 0.05, width: railW, height: h * 0.86)
-            for rail in [leftRail, rightRail] {
-                ctx.fill(Path(roundedRect: rail, cornerRadius: 2), with: .color(Color(hex: "#1d2430")))
-                ctx.stroke(Path(roundedRect: rail, cornerRadius: 2), with: .color(.white.opacity(0.08)), lineWidth: 0.7)
-            }
-
-            // 3. Subtle recessed motor plate & twin brass-ringed drive spindles (visible during swap!)
-            let plateRect = CGRect(x: w * 0.14, y: h * 0.24, width: w * 0.72, height: h * 0.50)
-            ctx.fill(
-                Path(roundedRect: plateRect, cornerRadius: 8),
-                with: .color(Color.black.opacity(0.32))
-            )
-            ctx.stroke(
-                Path(roundedRect: plateRect, cornerRadius: 8),
-                with: .color(Color.white.opacity(0.06)),
-                lineWidth: 0.8
-            )
-
-            let spindleY = h * 0.525
-            let spindleCenters = [CGPoint(x: w * 0.305, y: spindleY), CGPoint(x: w * 0.695, y: spindleY)]
-            let spindleOuterR = min(w, h) * 0.095
-            let spindleInnerR = spindleOuterR * 0.48
-            for c in spindleCenters {
-                // Machined flywheel ring
-                let outerRect = CGRect(x: c.x - spindleOuterR, y: c.y - spindleOuterR, width: spindleOuterR * 2, height: spindleOuterR * 2)
+                // 1. Deep anodized gunmetal chamber floor
+                let floorRect = CGRect(origin: .zero, size: size)
                 ctx.fill(
-                    Path(ellipseIn: outerRect),
-                    with: .radialGradient(
-                        Gradient(colors: [Color(hex: "#333d4d"), Color(hex: "#1a202b"), Color(hex: "#0c1017")]),
-                        center: c,
-                        startRadius: 2,
-                        endRadius: spindleOuterR
+                    Path(floorRect),
+                    with: .linearGradient(
+                        Gradient(colors: [
+                            Color(hex: "#090c11"),
+                            Color(hex: "#131923"),
+                            Color(hex: "#0d1118"),
+                            Color(hex: "#07090d")
+                        ]),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: 0, y: h)
                     )
                 )
-                ctx.stroke(Path(ellipseIn: outerRect), with: .color(Color(hex: isDay ? "#64748b" : "#b8964c").opacity(0.35)), lineWidth: 1.0)
 
-                // Spline drive shaft + 6 tiny teeth
-                let innerRect = CGRect(x: c.x - spindleInnerR, y: c.y - spindleInnerR, width: spindleInnerR * 2, height: spindleInnerR * 2)
-                ctx.fill(Path(ellipseIn: innerRect), with: .color(Color(hex: "#94a3b8").opacity(0.75)))
-                for i in 0..<6 {
-                    let angle = Double(i) * (.pi / 3.0)
-                    let cosA = CGFloat(cos(angle))
-                    let sinA = CGFloat(sin(angle))
-                    var tooth = Path()
-                    tooth.move(to: CGPoint(x: c.x + cosA * spindleInnerR * 0.6, y: c.y + sinA * spindleInnerR * 0.6))
-                    tooth.addLine(to: CGPoint(x: c.x + cosA * spindleInnerR * 1.18, y: c.y + sinA * spindleInnerR * 1.18))
-                    ctx.stroke(tooth, with: .color(Color(hex: "#cbd5e1").opacity(0.85)), lineWidth: 1.5)
+                // Subtle horizontal brushed-gunmetal backplate lines
+                for y in stride(from: 4.0, to: h, by: 4.0) {
+                    var line = Path()
+                    line.move(to: CGPoint(x: 0, y: y))
+                    line.addLine(to: CGPoint(x: w, y: y))
+                    ctx.stroke(line, with: .color(.white.opacity(0.018)), lineWidth: 0.6)
                 }
-                let shaftR = spindleInnerR * 0.35
+
+                // 2. Left & right vertical cassette guide rails
+                let railW = w * 0.028
+                let leftRail = CGRect(x: w * 0.012, y: h * 0.05, width: railW, height: h * 0.86)
+                let rightRail = CGRect(x: w - w * 0.012 - railW, y: h * 0.05, width: railW, height: h * 0.86)
+                for rail in [leftRail, rightRail] {
+                    ctx.fill(Path(roundedRect: rail, cornerRadius: 2), with: .color(Color(hex: "#1d2430")))
+                    ctx.stroke(Path(roundedRect: rail, cornerRadius: 2), with: .color(.white.opacity(0.08)), lineWidth: 0.7)
+                }
+
+                // 3. Recessed motor plate & twin brass-ringed drive spindles (exposed cleanly when door opens!)
+                let plateRect = CGRect(x: w * 0.14, y: h * 0.24, width: w * 0.72, height: h * 0.50)
                 ctx.fill(
-                    Path(ellipseIn: CGRect(x: c.x - shaftR, y: c.y - shaftR, width: shaftR * 2, height: shaftR * 2)),
-                    with: .color(Color(hex: "#0f172a"))
+                    Path(roundedRect: plateRect, cornerRadius: 8),
+                    with: .color(Color.black.opacity(0.32))
                 )
+                ctx.stroke(
+                    Path(roundedRect: plateRect, cornerRadius: 8),
+                    with: .color(Color.white.opacity(0.06)),
+                    lineWidth: 0.8
+                )
+
+                let spindleY = h * 0.525
+                let spindleCenters = [CGPoint(x: w * 0.305, y: spindleY), CGPoint(x: w * 0.695, y: spindleY)]
+                let spindleOuterR = min(w, h) * 0.095
+                let spindleInnerR = spindleOuterR * 0.48
+                for c in spindleCenters {
+                    let outerRect = CGRect(x: c.x - spindleOuterR, y: c.y - spindleOuterR, width: spindleOuterR * 2, height: spindleOuterR * 2)
+                    ctx.fill(
+                        Path(ellipseIn: outerRect),
+                        with: .radialGradient(
+                            Gradient(colors: [Color(hex: "#333d4d"), Color(hex: "#1a202b"), Color(hex: "#0c1017")]),
+                            center: c,
+                            startRadius: 2,
+                            endRadius: spindleOuterR
+                        )
+                    )
+                    ctx.stroke(Path(ellipseIn: outerRect), with: .color(Color(hex: isDay ? "#64748b" : "#b8964c").opacity(0.45)), lineWidth: 1.0)
+
+                    let innerRect = CGRect(x: c.x - spindleInnerR, y: c.y - spindleInnerR, width: spindleInnerR * 2, height: spindleInnerR * 2)
+                    ctx.fill(Path(ellipseIn: innerRect), with: .color(Color(hex: "#94a3b8").opacity(0.82)))
+                    for i in 0..<6 {
+                        let angle = Double(i) * (.pi / 3.0)
+                        let cosA = CGFloat(cos(angle))
+                        let sinA = CGFloat(sin(angle))
+                        var tooth = Path()
+                        tooth.move(to: CGPoint(x: c.x + cosA * spindleInnerR * 0.6, y: c.y + sinA * spindleInnerR * 0.6))
+                        tooth.addLine(to: CGPoint(x: c.x + cosA * spindleInnerR * 1.18, y: c.y + sinA * spindleInnerR * 1.18))
+                        ctx.stroke(tooth, with: .color(Color(hex: "#e2e8f0").opacity(0.92)), lineWidth: 1.5)
+                    }
+                    let shaftR = spindleInnerR * 0.35
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: c.x - shaftR, y: c.y - shaftR, width: shaftR * 2, height: shaftR * 2)),
+                        with: .color(Color(hex: "#0f172a"))
+                    )
+                }
             }
+            .drawingGroup()
 
-            // 4. Lower Mechanical Head Carriage: Permalloy Stereo Head + Twin Pinch Rollers
-            let carriageY = h * 0.855
-            let carriageH = h * 0.145
-            let carriageRect = CGRect(x: w * 0.05, y: carriageY, width: w * 0.90, height: carriageH)
-            ctx.fill(
-                Path(roundedRect: carriageRect, cornerRadius: 4),
-                with: .linearGradient(
-                    Gradient(colors: [Color(hex: "#181d26"), Color(hex: "#0b0e14")]),
-                    startPoint: CGPoint(x: 0, y: carriageY),
-                    endPoint: CGPoint(x: 0, y: h)
-                )
-            )
-            ctx.stroke(Path(roundedRect: carriageRect, cornerRadius: 4), with: .color(.white.opacity(0.08)), lineWidth: 0.7)
-
-            // Twin rubber pinch rollers + capstan pins
-            let rollerR = min(w, h) * 0.048
-            let rollerY = carriageY + carriageH * 0.50
-            for rx in [w * 0.24, w * 0.76] {
-                let rRect = CGRect(x: rx - rollerR, y: rollerY - rollerR, width: rollerR * 2, height: rollerR * 2)
-                ctx.fill(Path(ellipseIn: rRect), with: .color(Color(hex: "#1e2024")))
-                ctx.stroke(Path(ellipseIn: rRect), with: .color(.white.opacity(0.14)), lineWidth: 0.9)
-                let hubR = rollerR * 0.44
-                let hubRect = CGRect(x: rx - hubR, y: rollerY - hubR, width: hubR * 2, height: hubR * 2)
+            // 4. Lower Retractable Mechanical Head Carriage: Permalloy Stereo Head + Twin Pinch Rollers
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                let carriageY = h * 0.855
+                let carriageH = h * 0.145
+                let carriageRect = CGRect(x: w * 0.05, y: carriageY, width: w * 0.90, height: carriageH)
                 ctx.fill(
-                    Path(ellipseIn: hubRect),
-                    with: .color(isDay ? Color(hex: "#cbd5e1") : Color(hex: "#d4af37").opacity(0.85))
+                    Path(roundedRect: carriageRect, cornerRadius: 4),
+                    with: .linearGradient(
+                        Gradient(colors: [Color(hex: "#181d26"), Color(hex: "#0b0e14")]),
+                        startPoint: CGPoint(x: 0, y: carriageY),
+                        endPoint: CGPoint(x: 0, y: h)
+                    )
                 )
-                let pinR = rollerR * 0.16
+                ctx.stroke(Path(roundedRect: carriageRect, cornerRadius: 4), with: .color(.white.opacity(0.08)), lineWidth: 0.7)
+
+                let rollerR = min(w, h) * 0.048
+                let rollerY = carriageY + carriageH * 0.50
+                for rx in [w * 0.24, w * 0.76] {
+                    let rRect = CGRect(x: rx - rollerR, y: rollerY - rollerR, width: rollerR * 2, height: rollerR * 2)
+                    ctx.fill(Path(ellipseIn: rRect), with: .color(Color(hex: "#1e2024")))
+                    ctx.stroke(Path(ellipseIn: rRect), with: .color(.white.opacity(0.16)), lineWidth: 0.9)
+                    let hubR = rollerR * 0.44
+                    let hubRect = CGRect(x: rx - hubR, y: rollerY - hubR, width: hubR * 2, height: hubR * 2)
+                    ctx.fill(
+                        Path(ellipseIn: hubRect),
+                        with: .color(isDay ? Color(hex: "#cbd5e1") : Color(hex: "#d4af37").opacity(0.88))
+                    )
+                    let pinR = rollerR * 0.16
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: rx - pinR, y: rollerY - pinR, width: pinR * 2, height: pinR * 2)),
+                        with: .color(Color(hex: "#0f172a"))
+                    )
+                }
+
+                let headW = w * 0.18
+                let headH = carriageH * 0.76
+                let headRect = CGRect(x: (w - headW) * 0.5, y: carriageY + carriageH * 0.12, width: headW, height: headH)
                 ctx.fill(
-                    Path(ellipseIn: CGRect(x: rx - pinR, y: rollerY - pinR, width: pinR * 2, height: pinR * 2)),
-                    with: .color(Color(hex: "#0f172a"))
+                    Path(roundedRect: headRect, cornerRadius: 3),
+                    with: .linearGradient(
+                        Gradient(colors: [Color(hex: "#e2e8f0"), Color(hex: "#94a3b8"), Color(hex: "#475569")]),
+                        startPoint: CGPoint(x: headRect.minX, y: headRect.minY),
+                        endPoint: CGPoint(x: headRect.maxX, y: headRect.maxY)
+                    )
                 )
-            }
+                ctx.stroke(Path(roundedRect: headRect, cornerRadius: 3), with: .color(.white.opacity(0.48)), lineWidth: 0.7)
 
-            // Brushed Permalloy stereo magnetic head block centered at bottom
-            let headW = w * 0.18
-            let headH = carriageH * 0.76
-            let headRect = CGRect(x: (w - headW) * 0.5, y: carriageY + carriageH * 0.12, width: headW, height: headH)
-            ctx.fill(
-                Path(roundedRect: headRect, cornerRadius: 3),
-                with: .linearGradient(
-                    Gradient(colors: [Color(hex: "#cbd5e1"), Color(hex: "#94a3b8"), Color(hex: "#475569")]),
-                    startPoint: CGPoint(x: headRect.minX, y: headRect.minY),
-                    endPoint: CGPoint(x: headRect.maxX, y: headRect.maxY)
-                )
-            )
-            ctx.stroke(Path(roundedRect: headRect, cornerRadius: 3), with: .color(.white.opacity(0.42)), lineWidth: 0.7)
-
-            // Twin stereo magnetic gap slits + tiny copper coil cheeks
-            let slitW = headW * 0.10
-            let slitH = headH * 0.54
-            for offsetMul: CGFloat in [-0.18, 0.18] {
-                let sx = w * 0.5 + headW * offsetMul - slitW * 0.5
-                let sy = headRect.midY - slitH * 0.5
-                ctx.fill(Path(CGRect(x: sx, y: sy, width: slitW, height: slitH)), with: .color(Color(hex: "#0f172a")))
+                let slitW = headW * 0.10
+                let slitH = headH * 0.54
+                for offsetMul: CGFloat in [-0.18, 0.18] {
+                    let sx = w * 0.5 + headW * offsetMul - slitW * 0.5
+                    let sy = headRect.midY - slitH * 0.5
+                    ctx.fill(Path(CGRect(x: sx, y: sy, width: slitW, height: slitH)), with: .color(Color(hex: "#0f172a")))
+                }
+                let coilW = w * 0.022
+                for cx in [headRect.minX - coilW - 3, headRect.maxX + 3] {
+                    let cRect = CGRect(x: cx, y: headRect.minY + 2, width: coilW, height: headH - 4)
+                    ctx.fill(Path(roundedRect: cRect, cornerRadius: 1.5), with: .color(Color(hex: "#b45309").opacity(0.88)))
+                }
             }
-            let coilW = w * 0.022
-            for cx in [headRect.minX - coilW - 3, headRect.maxX + 3] {
-                let cRect = CGRect(x: cx, y: headRect.minY + 2, width: coilW, height: headH - 4)
-                ctx.fill(Path(roundedRect: cRect, cornerRadius: 1.5), with: .color(Color(hex: "#b45309").opacity(0.85)))
-            }
+            .drawingGroup()
+            .offset(y: headEngaged ? 0 : 6)
+            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: headEngaged)
         }
-        .drawingGroup()
     }
 }
 
 // MARK: - 3. Realistic Smoked-Acrylic Compact Cassette Shell
 
-private struct WalkmanCassetteShellView: View {
+struct WalkmanCassetteShellView: View {
     let clock: PlaybackClockStore
     let displayInfo: WalkmanCassetteDisplayInfo
     let isDay: Bool
@@ -943,12 +942,28 @@ private enum WalkmanTapeReelRenderer {
     }
 }
 
-// MARK: - 5. Top-Layer Realistic Glass Specular Reflection & Recessed Inset Shadow
+// MARK: - 5. Top-Layer 3D Hinged Translucent Cassette Door & Specular Glass
 
+/// Iconic Walkman bottom-hinged 3D flip-open cassette door!
+/// - When closed (`doorAngleDeg == 0` and `!isDoorDetached`), renders flush acrylic glass reflection + recessed bezel shadow.
+/// - When flipping open (`doorAngleDeg` up to `-38°`), tilts outward toward the viewer around `.bottom`, exposing
+///   brushed metallic door cheeks, top latch bezel, realistic cast shadow, and carrying the smoked-acrylic cassette
+///   shell inside the door pocket so cassettes visibly glide UP OUT of the tilted open lid and DROP IN on swap!
 struct WalkmanCassetteGlassOverlay: View {
+    let clock: PlaybackClockStore
+    let displayInfo: WalkmanCassetteDisplayInfo
     let isDay: Bool
+    let isPlaying: Bool
+    let shouldAnimate: Bool
+    let isSwapping: Bool
+    let isDoorDetached: Bool
+    let doorAngleDeg: Double
+    let cassetteSlideYRatio: CGFloat
+    let cassetteOpacity: Double
 
     var body: some View {
+        let openFactor = max(0.0, min(1.0, abs(doorAngleDeg) / 38.0))
+
         GeometryReader { geo in
             let w = max(20, geo.size.width)
             let h = max(20, geo.size.height)
@@ -956,70 +971,166 @@ struct WalkmanCassetteGlassOverlay: View {
             let clipShape = RoundedRectangle(cornerRadius: cornerR, style: .continuous)
 
             ZStack {
-                // Soft inner recessed inset shadow along top & sides (overhead bezel depth)
-                VStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [Color.black.opacity(0.46), Color.black.opacity(0.14), Color.clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: h * 0.12)
-                    Spacer(minLength: 0)
-                    LinearGradient(
-                        colors: [Color.clear, Color.black.opacity(0.24)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: h * 0.07)
+                // Soft inner recessed inset shadow along top & sides (fades softly as lid opens outward)
+                if openFactor < 0.95 {
+                    ZStack {
+                        VStack(spacing: 0) {
+                            LinearGradient(
+                                colors: [Color.black.opacity(0.46), Color.black.opacity(0.14), Color.clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: h * 0.12)
+                            Spacer(minLength: 0)
+                            LinearGradient(
+                                colors: [Color.clear, Color.black.opacity(0.24)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: h * 0.07)
+                        }
+
+                        HStack(spacing: 0) {
+                            LinearGradient(
+                                colors: [Color.black.opacity(0.32), Color.clear],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: w * 0.05)
+                            Spacer(minLength: 0)
+                            LinearGradient(
+                                colors: [Color.clear, Color.black.opacity(0.28)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: w * 0.05)
+                        }
+                    }
+                    .clipShape(clipShape)
+                    .opacity(1.0 - openFactor * 0.72)
                 }
 
-                HStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [Color.black.opacity(0.32), Color.clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: w * 0.05)
-                    Spacer(minLength: 0)
-                    LinearGradient(
-                        colors: [Color.clear, Color.black.opacity(0.28)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: w * 0.05)
-                }
+                // 3D Bottom-Hinged Translucent Door Pocket + Riding Cassette Shell
+                ZStack {
+                    // 1) Metallic 3D door pocket side cheeks & inner cassette cradle rails (visible as lid swings open)
+                    if openFactor > 0.02 {
+                        let cheekTop = isDay ? Color(hex: "#cbd5e1") : Color(hex: "#4b4638")
+                        let cheekBot = isDay ? Color(hex: "#64748b") : Color(hex: "#1c1914")
+                        let cheekW = max(5.0, w * 0.022)
 
-                // Diagonal realistic clear glass/acrylic specular reflection sheen
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.white.opacity(isDay ? 0.16 : 0.11), location: 0.00),
-                        .init(color: Color.white.opacity(isDay ? 0.06 : 0.04), location: 0.24),
-                        .init(color: Color.white.opacity(isDay ? 0.14 : 0.09), location: 0.31),
-                        .init(color: Color.clear, location: 0.34),
-                        .init(color: Color.clear, location: 0.68),
-                        .init(color: Color.white.opacity(isDay ? 0.05 : 0.035), location: 0.80),
-                        .init(color: Color.clear, location: 0.84)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+                        HStack(spacing: 0) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(LinearGradient(colors: [cheekTop, cheekBot], startPoint: .top, endPoint: .bottom))
+                                .frame(width: cheekW, height: h * 0.94)
+                                .shadow(color: .black.opacity(0.45), radius: 3, x: -1, y: 2)
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(LinearGradient(colors: [cheekTop, cheekBot], startPoint: .top, endPoint: .bottom))
+                                .frame(width: cheekW, height: h * 0.94)
+                                .shadow(color: .black.opacity(0.45), radius: 3, x: 1, y: 2)
+                        }
+                        .padding(.horizontal, 1)
+                        .opacity(openFactor)
+                    }
 
-                // Subtle bottom inner acrylic edge light-catch
-                clipShape
-                    .strokeBorder(
+                    // 2) Riding Cassette Shell (slides smoothly UP & OUT / DOWN & IN of the tilted open door pocket!)
+                    if isDoorDetached {
+                        WalkmanCassetteShellView(
+                            clock: clock,
+                            displayInfo: displayInfo,
+                            isDay: isDay,
+                            isPlaying: isPlaying && openFactor < 0.12,
+                            shouldAnimate: shouldAnimate && openFactor < 0.12,
+                            isSwapping: isSwapping
+                        )
+                        .frame(width: w * 0.935, height: h * 0.915)
+                        .offset(y: -h * 0.012 + h * cassetteSlideYRatio)
+                        .opacity(cassetteOpacity)
+                        .shadow(color: .black.opacity(0.58), radius: 8, x: 0, y: 5)
+                    }
+
+                    // 3) Clear Acrylic Front Viewing Glass + Dynamic Perspective Glare + Metallic Top Latch Lip
+                    ZStack {
+                        // Subtle translucent acrylic body tint (slightly more pronounced as lid tilts into room light)
+                        clipShape
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity((isDay ? 0.04 : 0.025) + openFactor * 0.09),
+                                        Color.clear,
+                                        Color.black.opacity(openFactor * 0.10)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+
+                        // Diagonal realistic clear glass/acrylic specular reflection sheen
                         LinearGradient(
-                            colors: [
-                                Color.black.opacity(0.35),
-                                Color.clear,
-                                Color.white.opacity(isDay ? 0.24 : 0.12)
+                            stops: [
+                                .init(color: Color.white.opacity((isDay ? 0.16 : 0.11) + openFactor * 0.12), location: 0.00),
+                                .init(color: Color.white.opacity((isDay ? 0.06 : 0.04) + openFactor * 0.04), location: 0.24),
+                                .init(color: Color.white.opacity((isDay ? 0.14 : 0.09) + openFactor * 0.10), location: 0.31),
+                                .init(color: Color.clear, location: 0.34),
+                                .init(color: Color.clear, location: 0.68),
+                                .init(color: Color.white.opacity((isDay ? 0.05 : 0.035) + openFactor * 0.06), location: 0.80),
+                                .init(color: Color.clear, location: 0.84)
                             ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1.0
-                    )
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+
+                        // Machined top metallic lip edge & crisp acrylic frame when door swings open
+                        if openFactor > 0.02 {
+                            VStack(spacing: 0) {
+                                Rectangle()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: isDay
+                                                ? [Color(hex: "#f8fafc").opacity(0.92), Color(hex: "#94a3b8").opacity(0.88)]
+                                                : [Color(hex: "#f5e3a8").opacity(0.85), Color(hex: "#8a6d28").opacity(0.85)],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(height: 3.2)
+                                Spacer(minLength: 0)
+                            }
+                            .opacity(openFactor)
+                        }
+
+                        // Acrylic door outer bevel rim
+                        clipShape
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        isDay
+                                            ? Color.white.opacity(0.28 + openFactor * 0.55)
+                                            : Color(hex: "#d4af37").opacity(0.18 + openFactor * 0.55),
+                                        Color.white.opacity(0.10 + openFactor * 0.18),
+                                        Color.black.opacity(0.35 + openFactor * 0.25)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1.0 + openFactor * 1.1
+                            )
+                    }
+                    .clipShape(clipShape)
+                }
+                .rotation3DEffect(
+                    .degrees(doorAngleDeg),
+                    axis: (x: 1, y: 0, z: 0),
+                    anchor: .bottom,
+                    perspective: 0.42
+                )
+                .shadow(
+                    color: Color.black.opacity(openFactor * 0.54),
+                    radius: 4 + openFactor * 14,
+                    x: 0,
+                    y: openFactor * 14
+                )
             }
-            .clipShape(clipShape)
         }
         .allowsHitTesting(false)
     }

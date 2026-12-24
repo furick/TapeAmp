@@ -29,10 +29,14 @@ public struct WalkmanHDPlateDeckView: View {
     )
 
     @State private var displayedCassette: WalkmanCassetteDisplayInfo = .empty
-    @State private var cassetteOffsetYRatio: CGFloat = 0.0
-    @State private var cassetteTiltDeg: Double = 0.0
-    @State private var cassetteScale: CGFloat = 1.0
+    @State private var isDoorOpen: Bool = false
+    @State private var isDoorDetached: Bool = false
+    @State private var doorAngleDeg: Double = 0.0
+    @State private var cassetteSlideYRatio: CGFloat = 0.0
     @State private var cassetteOpacity: Double = 1.0
+    @State private var isRunningSwapRitual: Bool = false
+    @State private var doorChoreographyTask: Task<Void, Never>?
+    @State private var lastWindowTapTime: CFAbsoluteTime = 0
 
     public init(store: TapeAmpStore) {
         self.store = store
@@ -76,11 +80,9 @@ public struct WalkmanHDPlateDeckView: View {
                     isDay: isDay,
                     isPlaying: store.playbackState == .playing,
                     shouldAnimate: store.shouldAnimateVisuals,
-                    isSwapping: swapCoordinator.isSwapping,
-                    cassetteOffsetYRatio: cassetteOffsetYRatio,
-                    cassetteTiltDeg: cassetteTiltDeg,
-                    cassetteScale: cassetteScale,
-                    cassetteOpacity: cassetteOpacity
+                    isSwapping: isRunningSwapRitual,
+                    isDoorDetached: isDoorDetached,
+                    headEngaged: !isDoorOpen && !isRunningSwapRitual
                 )
                 .frame(width: windowFrame.width, height: windowFrame.height)
                 .position(windowFrame.centerPoint)
@@ -92,6 +94,16 @@ public struct WalkmanHDPlateDeckView: View {
         .shadow(color: .black.opacity(isDay ? 0.24 : 0.48), radius: 14, x: 0, y: 7)
         .shadow(color: .black.opacity(isDay ? 0.12 : 0.24), radius: 3.5, x: 0, y: 2)
         .deckContextMenu(store: store) {
+            Button(isDoorOpen ? "合上磁带仓门 (⏏)" : "打开磁带仓门 (⏏)") {
+                toggleCassetteDoor(toggleLibraryIfOpening: false)
+            }
+
+            Button("开盖换带演示") {
+                runFullOpenDoorCassetteSwap(forceDemo: true)
+            }
+
+            Divider()
+
             Button {
                 store.walkmanColorway = .dayBlueSilver
             } label: {
@@ -136,7 +148,12 @@ public struct WalkmanHDPlateDeckView: View {
             swapCoordinator.seedAlbum(store.currentTrack?.album)
         }
         .onDisappear {
+            doorChoreographyTask?.cancel()
+            doorChoreographyTask = nil
             swapCoordinator.cancelAll()
+            if store.isWalkmanDoorOpen {
+                store.isWalkmanDoorOpen = false
+            }
         }
         .onChange(of: isDay) { _, nowDay in
             let prevController = nowDay ? nightCalibration : dayCalibration
@@ -150,32 +167,40 @@ public struct WalkmanHDPlateDeckView: View {
             nextController.reloadPlate(force: false)
         }
         .onChange(of: store.currentTrack?.album) { _, newAlbum in
-            swapCoordinator.observeTrackAlbumChange(newAlbum)
-        }
-        .onChange(of: store.hardwareSwapTrigger) { _, _ in
-            swapCoordinator.triggerSwap(to: store.currentTrack?.album ?? "")
-        }
-        .onChange(of: store.currentTrack?.id) { _, _ in
-            if !swapCoordinator.isEjecting {
+            guard let newAlbum, !newAlbum.isEmpty else {
+                displayedCassette = .from(store: store)
+                return
+            }
+            if !displayedCassette.albumKey.isEmpty && displayedCassette.albumKey != newAlbum {
+                runFullOpenDoorCassetteSwap(forceDemo: false)
+            } else {
                 displayedCassette = .from(store: store)
             }
         }
+        .onChange(of: store.hardwareSwapTrigger) { _, _ in
+            runFullOpenDoorCassetteSwap(forceDemo: false)
+        }
+        .onChange(of: store.currentTrack?.id) { _, _ in
+            if !isRunningSwapRitual {
+                displayedCassette = .from(store: store)
+                if isDoorOpen {
+                    closeCassetteDoor()
+                }
+            }
+        }
         .onChange(of: store.currentArtworkImage) { _, _ in
-            if !swapCoordinator.isEjecting {
+            if !isRunningSwapRitual {
                 displayedCassette = .from(store: store)
             }
         }
         .onChange(of: store.ambientPrimaryColor) { _, _ in
-            if !swapCoordinator.isEjecting {
+            if !isRunningSwapRitual {
                 displayedCassette = .from(store: store)
             }
         }
-        .onChange(of: swapCoordinator.phase) { _, newPhase in
-            applySwapAnimation(for: newPhase)
-        }
     }
 
-    // MARK: - Top Layer (Glass Reflection, LED, Invisible Hotspots, Recessed Scrubber)
+    // MARK: - Top Layer (3D Flip-Open Door & Glass, LED, Invisible Hotspots, Recessed Scrubber)
 
     @ViewBuilder
     private func topInteractiveAndGlassLayer(plateSize: CGSize) -> some View {
@@ -187,10 +212,44 @@ public struct WalkmanHDPlateDeckView: View {
         let calibrating = activeCalibration.isActive
 
         ZStack {
-            // 1. Diagonal glass/acrylic specular sheen + inner recessed shadow strictly clipped to cutout
-            WalkmanCassetteGlassOverlay(isDay: isDay)
-                .frame(width: glassFrame.width, height: glassFrame.height)
-                .position(glassFrame.centerPoint)
+            // 1. Interactive 3D Bottom-Hinged Translucent Cassette Door (pivots outward to -38° on eject/swap!)
+            WalkmanCassetteGlassOverlay(
+                clock: store.clock,
+                displayInfo: displayedCassette,
+                isDay: isDay,
+                isPlaying: store.playbackState == .playing,
+                shouldAnimate: store.shouldAnimateVisuals,
+                isSwapping: isRunningSwapRitual,
+                isDoorDetached: isDoorDetached,
+                doorAngleDeg: doorAngleDeg,
+                cassetteSlideYRatio: cassetteSlideYRatio,
+                cassetteOpacity: cassetteOpacity
+            )
+            .frame(width: glassFrame.width, height: glassFrame.height)
+            .position(glassFrame.centerPoint)
+            .zIndex(isDoorDetached ? 12 : 1)
+
+            // Double-click closed window to flip door open (or single-click open lid to snap shut)
+            if !calibrating {
+                Color.clear
+                    .frame(width: glassFrame.width, height: glassFrame.height)
+                    .contentShape(Rectangle())
+                    .position(glassFrame.centerPoint)
+                    .onTapGesture {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if isDoorOpen && !isRunningSwapRitual {
+                            lastWindowTapTime = 0
+                            closeCassetteDoor()
+                        } else if now - lastWindowTapTime <= NSEvent.doubleClickInterval {
+                            lastWindowTapTime = 0
+                            toggleCassetteDoor(toggleLibraryIfOpening: true)
+                        } else {
+                            lastWindowTapTime = now
+                        }
+                    }
+                    .help(isDoorOpen ? "点击合上磁带仓门" : "双击开盖换带并展开磁带库")
+                    .zIndex(2)
+            }
 
             // 2. Upper-left power/operation LED dot
             WalkmanStatusLEDView(
@@ -199,6 +258,7 @@ public struct WalkmanHDPlateDeckView: View {
                 diameter: plateSize.width * 0.017
             )
             .position(ledPos)
+            .zIndex(3)
 
             // 3. Lower brushed-metal recessed scrubber + micro time / transient Volume OSD readout
             WalkmanRecessedScrubberBay(
@@ -209,6 +269,7 @@ public struct WalkmanHDPlateDeckView: View {
             .frame(width: scrubberFrame.width, height: scrubberFrame.height)
             .position(scrubberFrame.centerPoint)
             .allowsHitTesting(!calibrating)
+            .zIndex(4)
 
             // 4. Invisible tactile metallic hardware button hotspots (ZERO printed labels!)
             if !calibrating {
@@ -221,6 +282,7 @@ public struct WalkmanHDPlateDeckView: View {
                 ) {
                     bus.previousTrack()
                 }
+                .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.playPause,
@@ -228,8 +290,12 @@ public struct WalkmanHDPlateDeckView: View {
                     tooltip: bus.isPlaying ? "暂停" : "播放",
                     shape: .roundedRect(5)
                 ) {
+                    if isDoorOpen && !isRunningSwapRitual {
+                        closeCassetteDoor()
+                    }
                     bus.playPause()
                 }
+                .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.stop,
@@ -240,6 +306,7 @@ public struct WalkmanHDPlateDeckView: View {
                     store.audioEngine.stop()
                     store.clock.currentTime = 0
                 }
+                .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.next,
@@ -249,15 +316,17 @@ public struct WalkmanHDPlateDeckView: View {
                 ) {
                     bus.nextTrack()
                 }
+                .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.eject,
                     plateSize: plateSize,
-                    tooltip: bus.isLibraryVisible ? "收起曲库" : "打开曲库",
+                    tooltip: isDoorOpen ? "合上磁带仓门" : "弹出开盖 · 展开磁带库",
                     shape: .roundedRect(6)
                 ) {
-                    bus.toggleLibrary()
+                    toggleCassetteDoor(toggleLibraryIfOpening: true)
                 }
+                .zIndex(5)
 
                 // 2 Lower Circular Utility Buttons
                 NormalizedHotspotButton(
@@ -268,6 +337,7 @@ public struct WalkmanHDPlateDeckView: View {
                 ) {
                     bus.openEQ()
                 }
+                .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.modeButton,
@@ -277,6 +347,7 @@ public struct WalkmanHDPlateDeckView: View {
                 ) {
                     bus.cycleCombinedPlaybackMode()
                 }
+                .zIndex(5)
 
                 // Right-Side Metallic Volume Rocker (+ / -)
                 NormalizedHotspotButton(
@@ -288,6 +359,7 @@ public struct WalkmanHDPlateDeckView: View {
                     bus.adjustVolume(delta: 0.06)
                     swapCoordinator.showVolumeOSD(bus.volume)
                 }
+                .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.volumeDown,
@@ -298,6 +370,7 @@ public struct WalkmanHDPlateDeckView: View {
                     bus.adjustVolume(delta: -0.06)
                     swapCoordinator.showVolumeOSD(bus.volume)
                 }
+                .zIndex(5)
 
                 // Passive scroll-wheel region across the full rocker (hitTest == nil, never blocks clicks!)
                 WalkmanScrollWheelRegionOverlay(
@@ -309,40 +382,127 @@ public struct WalkmanHDPlateDeckView: View {
                 )
                 .frame(width: rockerFullFrame.width, height: rockerFullFrame.height)
                 .position(rockerFullFrame.centerPoint)
+                .zIndex(6)
             }
         }
         .frame(width: plateSize.width, height: plateSize.height)
     }
 
-    // MARK: - Physical Cassette Swap Motion (MediaSwapCoordinator)
+    // MARK: - Iconic 3D Flip-Open Door & Physical Cassette Eject / Insert Choreography
 
-    private func applySwapAnimation(for phase: MediaSwapPhase) {
-        switch phase {
-        case .ejecting:
-            withAnimation(.easeIn(duration: 0.20)) {
-                cassetteOffsetYRatio = -0.46
-                cassetteTiltDeg = 7.5
-                cassetteScale = 0.96
-                cassetteOpacity = 0.08
-            }
+    private func fireDoorHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
 
-        case .inserting:
-            // Swap cassette shell payload while elevated behind the top bezel, then glide cleanly into place
-            displayedCassette = .from(store: store)
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                cassetteOffsetYRatio = 0.0
-                cassetteTiltDeg = 0.0
-                cassetteScale = 1.0
+    private func toggleCassetteDoor(toggleLibraryIfOpening: Bool) {
+        doorChoreographyTask?.cancel()
+        doorChoreographyTask = nil
+        isRunningSwapRitual = false
+
+        if isDoorOpen {
+            closeCassetteDoor()
+        } else {
+            fireDoorHaptic()
+            isDoorDetached = true
+            isDoorOpen = true
+            store.isWalkmanDoorOpen = true
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                doorAngleDeg = -38.0
+                cassetteSlideYRatio = -0.14
                 cassetteOpacity = 1.0
             }
+            if toggleLibraryIfOpening {
+                if !store.commandBus.isLibraryVisible {
+                    store.destination = .albums
+                    store.commandBus.openLibrary()
+                }
+            }
+        }
+    }
 
-        case .seated, .idle:
-            withAnimation(.easeOut(duration: 0.14)) {
-                cassetteOffsetYRatio = 0.0
-                cassetteTiltDeg = 0.0
-                cassetteScale = 1.0
+    private func closeCassetteDoor() {
+        doorChoreographyTask?.cancel()
+        isRunningSwapRitual = false
+        fireDoorHaptic()
+        isDoorOpen = false
+        store.isWalkmanDoorOpen = false
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+            doorAngleDeg = 0.0
+            cassetteSlideYRatio = 0.0
+            cassetteOpacity = 1.0
+        }
+        doorChoreographyTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 310_000_000)
+            guard !Task.isCancelled else { return }
+            if !isDoorOpen && !isRunningSwapRitual {
+                isDoorDetached = false
+            }
+            doorChoreographyTask = nil
+        }
+    }
+
+    /// 4-Stage Mechanical Ritual: Open 3D Hinged Door -> Eject Outgoing Tape Upward ->
+    /// Drop Incoming Album Tape Into Tilted Pocket -> Snap Door Shut & Engage Magnetic Head!
+    private func runFullOpenDoorCassetteSwap(forceDemo: Bool) {
+        doorChoreographyTask?.cancel()
+        isRunningSwapRitual = true
+        isDoorDetached = true
+
+        let wasAlreadyOpen = isDoorOpen
+        doorChoreographyTask = Task { @MainActor in
+            // Stage 1: Flip open the bottom-hinged 3D acrylic door (-38°), unlocking cassette from head
+            if !wasAlreadyOpen {
+                fireDoorHaptic()
+                isDoorOpen = true
+                store.isWalkmanDoorOpen = true
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                    doorAngleDeg = -38.0
+                    cassetteSlideYRatio = -0.10
+                    cassetteOpacity = 1.0
+                }
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                guard !Task.isCancelled else { return }
+            }
+
+            // Stage 2: Slide outgoing cassette cleanly UP & OUT of the tilted open door pocket
+            //          (calibrated to -0.56h so it glides right to the top Walkman rim with zero NSWindow clipping!)
+            withAnimation(.easeIn(duration: 0.24)) {
+                cassetteSlideYRatio = -0.56
+                cassetteOpacity = 0.0
+            }
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+
+            // Stage 3: Swap cassette label/artwork while chamber spindles & Permalloy head gleam exposed,
+            //          then glide incoming cassette smoothly DOWN from above into the angled pocket
+            if !forceDemo {
+                displayedCassette = .from(store: store)
+            }
+            cassetteSlideYRatio = -0.56
+            cassetteOpacity = 0.0
+            fireDoorHaptic()
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.76)) {
+                cassetteSlideYRatio = -0.06
                 cassetteOpacity = 1.0
             }
+            try? await Task.sleep(nanoseconds: 340_000_000)
+            guard !Task.isCancelled else { return }
+
+            // Stage 4: Snap hinged 3D acrylic door shut (0°), seating cassette & engaging Permalloy head
+            fireDoorHaptic()
+            isDoorOpen = false
+            store.isWalkmanDoorOpen = false
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                doorAngleDeg = 0.0
+                cassetteSlideYRatio = 0.0
+                cassetteOpacity = 1.0
+            }
+            try? await Task.sleep(nanoseconds: 310_000_000)
+            guard !Task.isCancelled else { return }
+
+            isRunningSwapRitual = false
+            isDoorDetached = false
+            doorChoreographyTask = nil
         }
     }
 

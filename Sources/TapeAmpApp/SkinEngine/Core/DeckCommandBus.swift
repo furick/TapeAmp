@@ -154,10 +154,8 @@ public struct DeckCommandBus {
         store.showFilterPopover = false
         if store.activeSkin.isSingleWindowHardware {
             if store.isHardwarePeripheralHidden {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    store.isHardwarePeripheralHidden = false
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                store.isHardwarePeripheralHidden = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     store.librarySkinPopoverToggleToken &+= 1
                 }
             } else {
@@ -186,13 +184,11 @@ public struct DeckCommandBus {
 
     public func toggleLibrary() {
         if store.activeSkin.isSingleWindowHardware {
-            withAnimation(.easeInOut(duration: 0.22)) {
-                if store.isHardwarePeripheralHidden {
-                    store.isHardwarePeripheralHidden = false
-                    store.isHardwareLibraryExpanded = true
-                } else {
-                    store.isHardwareLibraryExpanded.toggle()
-                }
+            if store.isHardwarePeripheralHidden {
+                store.isHardwarePeripheralHidden = false
+                store.isHardwareLibraryExpanded = true
+            } else {
+                store.isHardwareLibraryExpanded.toggle()
             }
         } else {
             store.onToggleLibraryWindow?()
@@ -201,13 +197,11 @@ public struct DeckCommandBus {
 
     public func openLibrary() {
         if store.activeSkin.isSingleWindowHardware {
-            withAnimation(.easeInOut(duration: 0.22)) {
-                if store.isHardwarePeripheralHidden {
-                    store.isHardwarePeripheralHidden = false
-                }
-                if !store.isHardwareLibraryExpanded {
-                    store.isHardwareLibraryExpanded = true
-                }
+            if store.isHardwarePeripheralHidden {
+                store.isHardwarePeripheralHidden = false
+            }
+            if !store.isHardwareLibraryExpanded {
+                store.isHardwareLibraryExpanded = true
             }
         } else {
             store.onOpenLibraryWindow?()
@@ -217,9 +211,7 @@ public struct DeckCommandBus {
     public func closeLibrary() {
         if store.activeSkin.isSingleWindowHardware {
             if store.isHardwareLibraryExpanded {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    store.isHardwareLibraryExpanded = false
-                }
+                store.isHardwareLibraryExpanded = false
             }
         } else if store.activeSkin == .winampClassic && store.isLibraryWindowVisible {
             store.onToggleLibraryWindow?()
@@ -231,23 +223,17 @@ public struct DeckCommandBus {
     }
 
     public func toggleCompanion() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            store.isHardwarePeripheralHidden.toggle()
-        }
+        store.isHardwarePeripheralHidden.toggle()
     }
 
     public func showCompanion() {
         guard store.isHardwarePeripheralHidden else { return }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            store.isHardwarePeripheralHidden = false
-        }
+        store.isHardwarePeripheralHidden = false
     }
 
     public func selectHardwareSubTab(_ tab: HardwareSubTab, revealCompanion: Bool = true) {
         if revealCompanion && store.isHardwarePeripheralHidden {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                store.isHardwarePeripheralHidden = false
-            }
+            store.isHardwarePeripheralHidden = false
         }
         store.hardwareSubTab = tab
         if tab == .comments, let pid = store.primaryCommentsPlugin?.id {

@@ -531,6 +531,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var mainWindow: NSWindow?
     private var savedCompactFrames: [PlayerWindowFamily: NSRect] = [:]
     private var savedExpandedHardwareFrame: NSRect?
+    private var preExpandCompactOriginX: CGFloat?
+    private var isProgrammaticWindowFrameChange: Bool = false
     private var currentPlayerFamily: PlayerWindowFamily?
     private var savedMiniWindowOrigin: NSPoint?
 
@@ -592,14 +594,10 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             self?.openOrFocusMainWindow()
         }
         store.onHardwareLibraryExpandedChanged = { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.adaptMainWindowForHardwareDockLayout(animated: true)
-            }
+            self?.adaptMainWindowForHardwareDockLayout(animated: false)
         }
         store.onHardwareDockLayoutChanged = { [weak self] in
-            DispatchQueue.main.async {
-                self?.adaptMainWindowForHardwareDockLayout(animated: true)
-            }
+            self?.adaptMainWindowForHardwareDockLayout(animated: false)
         }
         store.onHardwareWindowResizeDelta = { [weak self] dx, dy in
             self?.resizeExpandedHardwareLibraryBy(dx: dx, dy: dy)
@@ -800,13 +798,11 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 }
             }
         } else {
-            withAnimation(.easeInOut(duration: 0.22)) {
-                if store.isHardwarePeripheralHidden {
-                    store.isHardwarePeripheralHidden = false
-                }
-                if !store.isHardwareLibraryExpanded {
-                    store.isHardwareLibraryExpanded = true
-                }
+            if store.isHardwarePeripheralHidden {
+                store.isHardwarePeripheralHidden = false
+            }
+            if !store.isHardwareLibraryExpanded {
+                store.isHardwareLibraryExpanded = true
             }
         }
         mainWindow?.makeKeyAndOrderFront(nil)
@@ -840,14 +836,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             mainWindow?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         } else {
-            // 6 Single-Window Hardware Skins: restore Solo mode if hidden, else toggle Option 2A horizontal dual-column Library!
-            withAnimation(.easeInOut(duration: 0.22)) {
-                if store.isHardwarePeripheralHidden {
-                    store.isHardwarePeripheralHidden = false
-                    store.isHardwareLibraryExpanded = true
-                } else {
-                    store.isHardwareLibraryExpanded.toggle()
-                }
+            // 6+ Single-Window Hardware Skins: atomic zero-flicker expand/collapse of Option 2A dual-column Library!
+            if store.isHardwarePeripheralHidden {
+                store.isHardwarePeripheralHidden = false
+                store.isHardwareLibraryExpanded = true
+            } else {
+                store.isHardwareLibraryExpanded.toggle()
             }
         }
     }
@@ -943,13 +937,48 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
               let win = mainWindow else { return }
         let skin = store.activeSkin
         let targetSize = computeBorderlessHardwareSize(for: skin, screen: win.screen)
-        // Anchor left hardware top-left position rock-solid while expanding/retracting right companion console!
+        let isExpanding = store.isHardwareLibraryExpanded && !store.isHardwarePeripheralHidden
+
+        // Anchor left hardware top-left position rock-solid!
+        // If expanding near the right screen edge requires nudging left to fit on screen, remember the
+        // pre-expand X so collapsing restores smoothly unless the user manually dragged the expanded window.
+        var desiredX = win.frame.minX
+        if !isExpanding, let restoreX = preExpandCompactOriginX {
+            desiredX = restoreX
+            preExpandCompactOriginX = nil
+        }
+
         let targetOrigin = NSPoint(
-            x: win.frame.minX,
+            x: desiredX,
             y: win.frame.maxY - targetSize.height
         )
         let clamped = clampFrameToScreen(NSRect(origin: targetOrigin, size: targetSize), screen: win.screen)
-        win.setFrame(clamped, display: true, animate: animated)
+
+        if isExpanding && clamped.minX < win.frame.minX - 1.0 {
+            if preExpandCompactOriginX == nil {
+                preExpandCompactOriginX = win.frame.minX
+            }
+        } else if isExpanding {
+            preExpandCompactOriginX = nil
+        }
+
+        isProgrammaticWindowFrameChange = true
+        defer { isProgrammaticWindowFrameChange = false }
+
+        if animated {
+            win.setFrame(clamped, display: true, animate: true)
+        } else {
+            // Atomic single-frame update: sync NSWindow bounds + SwiftUI layout in the SAME CA transaction
+            // so the left hardware chassis never jumps left or flickers by even 1 pixel!
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            win.setFrame(clamped, display: true, animate: false)
+            win.contentView?.layoutSubtreeIfNeeded()
+            NSAnimationContext.endGrouping()
+            CATransaction.commit()
+        }
     }
 
     private func resizeExpandedHardwareLibraryBy(dx: CGFloat, dy: CGFloat) {
@@ -1073,13 +1102,23 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                     recreated.setFrame(centered, display: true)
                 }
             } else if needsBorderless {
-                // Borderless Hardware -> Borderless Hardware: smoothly adapt to the new skin's exact silhouette size!
+                // Borderless Hardware -> Borderless Hardware: atomic zero-flicker frame update to new skin's silhouette!
+                preExpandCompactOriginX = nil
                 let targetSize = computeBorderlessHardwareSize(for: skin, screen: win.screen)
                 let targetFrame = clampFrameToScreen(
                     NSRect(x: win.frame.minX, y: win.frame.maxY - targetSize.height, width: targetSize.width, height: targetSize.height),
                     screen: win.screen
                 )
-                win.setFrame(targetFrame, display: true, animate: true)
+                isProgrammaticWindowFrameChange = true
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                NSAnimationContext.beginGrouping()
+                NSAnimationContext.current.duration = 0
+                win.setFrame(targetFrame, display: true, animate: false)
+                win.contentView?.layoutSubtreeIfNeeded()
+                NSAnimationContext.endGrouping()
+                CATransaction.commit()
+                isProgrammaticWindowFrameChange = false
                 currentPlayerFamily = newFamily
                 if win.isMiniaturized { win.deminiaturize(nil) }
                 win.makeKeyAndOrderFront(nil)
@@ -1230,6 +1269,14 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     // MARK: - Energy Hard Rule #1: Occlusion & Window Lifecycle Delegates
 
+    public func windowDidMove(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === mainWindow else { return }
+        if !isProgrammaticWindowFrameChange {
+            // User manually dragged the window — respect their new anchor position on subsequent collapse
+            preExpandCompactOriginX = nil
+        }
+    }
+
     public func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let win = notification.object as? NSWindow, win === mainWindow else { return }
         let occluded = !win.occlusionState.contains(.visible)
@@ -1334,9 +1381,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 openOrFocusMainWindow()
             }
             if store.isHardwarePeripheralHidden {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    store.isHardwarePeripheralHidden = false
-                }
+                store.isHardwarePeripheralHidden = false
             }
             store.librarySkinPopoverToggleToken &+= 1
         }

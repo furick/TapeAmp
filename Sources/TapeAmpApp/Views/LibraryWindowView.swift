@@ -752,6 +752,8 @@ public struct LibraryWindowView: View {
                         }
                     }
                 }
+                .padding(.trailing, 4)
+                .background(HorizontalWheelScrollBridge())
             }
 
             Spacer(minLength: 8)

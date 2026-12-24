@@ -205,32 +205,46 @@ public final class TapeAmpStore: ObservableObject {
             UserDefaults.standard.set(libraryAppearance.rawValue, forKey: "com.tapeamp.libraryAppearance")
         }
     }
-    /// Controls the toggleable lower Library bay on the Option C dual-bay hardware peripheral.
+    /// Controls the toggleable right-side Library bay on the Option 2A hardware companion console.
     @Published public var isHardwareLibraryExpanded: Bool = false {
         didSet {
+            guard isHardwareLibraryExpanded != oldValue else { return }
             if isHardwareLibraryExpanded && isHardwarePeripheralHidden {
+                suppressNextHardwareLayoutCallback = true
                 isHardwarePeripheralHidden = false
             }
             if activeSkin.isSingleWindowHardware {
                 isLibraryWindowVisible = isHardwareLibraryExpanded
             }
+            // Resize NSWindow atomically FIRST before hydrating library state so SwiftUI never overflows old frame!
+            if !suppressNextHardwareLayoutCallback {
+                onHardwareLibraryExpandedChanged?(isHardwareLibraryExpanded)
+            } else {
+                suppressNextHardwareLayoutCallback = false
+            }
             if isHardwareLibraryExpanded {
                 prepareLibraryWindowForDisplay()
             }
-            onHardwareLibraryExpandedChanged?(isHardwareLibraryExpanded)
         }
     }
-    /// Active live sub-screen tab on the persistent upper bay (`[队列] [歌词] [热评]`).
+    /// Active live sub-screen tab on the persistent left sub-screen (`[队列] [歌词] [热评]`).
     @Published public var hardwareSubTab: HardwareSubTab = .lyrics
-    /// Optional hinge-collapse into pure Solo Bare Hardware floating directly on the desktop wallpaper.
+    /// Optional collapse into pure Solo Bare Hardware floating directly on the desktop wallpaper.
     @Published public var isHardwarePeripheralHidden: Bool = false {
         didSet {
+            guard isHardwarePeripheralHidden != oldValue else { return }
             if isHardwarePeripheralHidden && isHardwareLibraryExpanded {
+                suppressNextHardwareLayoutCallback = true
                 isHardwareLibraryExpanded = false
             }
-            onHardwareDockLayoutChanged?()
+            if !suppressNextHardwareLayoutCallback {
+                onHardwareDockLayoutChanged?()
+            } else {
+                suppressNextHardwareLayoutCallback = false
+            }
         }
     }
+    private var suppressNextHardwareLayoutCallback: Bool = false
     /// User-resized extra width/height on the expanded Option C Library peripheral (persisted across sessions).
     @Published public var hardwareLibraryExtraWidth: CGFloat = CGFloat(UserDefaults.standard.double(forKey: "com.tapeamp.hwLibExtraW.v2")) {
         didSet { UserDefaults.standard.set(Double(hardwareLibraryExtraWidth), forKey: "com.tapeamp.hwLibExtraW.v2") }

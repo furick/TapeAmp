@@ -627,6 +627,8 @@ public struct WinampMediaLibraryView: View {
                 }
             }
             .padding(.vertical, 1)
+            .padding(.trailing, 4)
+            .background(HorizontalWheelScrollBridge())
         }
     }
 

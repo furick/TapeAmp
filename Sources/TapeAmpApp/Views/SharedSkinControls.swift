@@ -1291,3 +1291,165 @@ public struct SkinSwitcherPopoverView: View {
         .buttonStyle(.plain)
     }
 }
+
+// ============================================================================
+// Horizontal ScrollView Mouse-Wheel Bridge (Vertical Wheel -> Smooth Horizontal Scroll)
+// Attach via `.background(HorizontalWheelScrollBridge())` to content inside `ScrollView(.horizontal)`.
+// - `hitTest` returns `nil` so clicks/hovers on pills are 100% untouched.
+// - Converts vertical mouse wheel & vertical trackpad gestures while hovering the horizontal strip
+//   into smooth horizontal scrolling; preserves native horizontal swipes untouched.
+// ============================================================================
+
+public struct HorizontalWheelScrollBridge: NSViewRepresentable {
+    public var discreteStepPoints: CGFloat
+
+    public init(discreteStepPoints: CGFloat = 104) {
+        self.discreteStepPoints = discreteStepPoints
+    }
+
+    public func makeNSView(context: Context) -> HorizontalWheelScrollBridgeNSView {
+        let view = HorizontalWheelScrollBridgeNSView()
+        view.discreteStepPoints = discreteStepPoints
+        return view
+    }
+
+    public func updateNSView(_ nsView: HorizontalWheelScrollBridgeNSView, context: Context) {
+        nsView.discreteStepPoints = discreteStepPoints
+    }
+
+    public static func dismantleNSView(_ nsView: HorizontalWheelScrollBridgeNSView, coordinator: ()) {
+        nsView.uninstallMonitor()
+    }
+}
+
+public final class HorizontalWheelScrollBridgeNSView: NSView {
+    var discreteStepPoints: CGFloat = 104
+
+    private var monitor: Any?
+    private var animatedTargetX: CGFloat?
+    private var lastDiscreteTimestamp: TimeInterval = 0
+
+    public override var isOpaque: Bool { false }
+
+    /// Never steal clicks, hovers, or tooltips from genre pill buttons.
+    public override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            uninstallMonitor()
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            installMonitorIfNeeded()
+        } else {
+            uninstallMonitor()
+        }
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func uninstallMonitor() {
+        if let token = monitor {
+            NSEvent.removeMonitor(token)
+            monitor = nil
+        }
+        animatedTargetX = nil
+    }
+
+    private func findEnclosingScrollView() -> NSScrollView? {
+        var cur: NSView? = self.superview
+        while let v = cur {
+            if let sv = v as? NSScrollView {
+                return sv
+            }
+            cur = v.superview
+        }
+        return nil
+    }
+
+    private func installMonitorIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self,
+                  !self.isHiddenOrHasHiddenAncestor,
+                  let hostWindow = self.window,
+                  hostWindow.isVisible,
+                  hostWindow.attachedSheet == nil,
+                  event.window === hostWindow,
+                  let scrollView = self.findEnclosingScrollView(),
+                  let docView = scrollView.documentView else {
+                return event
+            }
+
+            let ptInSV = scrollView.convert(event.locationInWindow, from: nil)
+            guard scrollView.bounds.contains(ptInSV) else {
+                return event
+            }
+
+            let clipView = scrollView.contentView
+            let maxX = max(0, docView.frame.width - clipView.bounds.width)
+            guard maxX > 1.0 else {
+                // Everything fits without overflow — leave normal scrolling untouched
+                return event
+            }
+
+            let dx = event.scrollingDeltaX
+            let dy = event.scrollingDeltaY
+            // If user is already performing a horizontal swipe/wheel, let NSScrollView handle it natively!
+            if abs(dx) > abs(dy) && abs(dx) > 0.01 {
+                self.animatedTargetX = nil
+                return event
+            }
+            guard abs(dy) > 0.001 else {
+                return event
+            }
+
+            let currentX = clipView.bounds.origin.x
+            if event.hasPreciseScrollingDeltas {
+                // Trackpad / Magic Mouse vertical two-finger gesture -> smooth 1:1 horizontal glide
+                self.animatedTargetX = nil
+                let nextX = max(0, min(maxX, currentX - dy * 1.15))
+                clipView.setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.origin.y))
+                scrollView.reflectScrolledClipView(clipView)
+            } else {
+                // Discrete notched mouse wheel: smooth animated page-like horizontal glide, accumulating fast ticks
+                let now = Date.timeIntervalSinceReferenceDate
+                let baseX: CGFloat
+                if let pending = self.animatedTargetX, (now - self.lastDiscreteTimestamp) < 0.24 {
+                    baseX = pending
+                } else {
+                    baseX = currentX
+                }
+                self.lastDiscreteTimestamp = now
+
+                let dir: CGFloat = dy < 0 ? 1.0 : -1.0 // wheel down -> scroll right to reveal more tags
+                let notches = max(1.0, min(3.0, abs(dy) >= 1.0 ? abs(dy).rounded() : 1.0))
+                let delta = dir * notches * self.discreteStepPoints
+                let nextX = max(0, min(maxX, (baseX + delta).rounded()))
+                self.animatedTargetX = nextX
+
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    ctx.allowsImplicitAnimation = true
+                    clipView.animator().setBoundsOrigin(NSPoint(x: nextX, y: clipView.bounds.origin.y))
+                } completionHandler: {
+                    Task { @MainActor [weak scrollView, weak clipView] in
+                        if let sv = scrollView, let cv = clipView {
+                            sv.reflectScrolledClipView(cv)
+                        }
+                    }
+                }
+            }
+            return nil
+        }
+    }
+}

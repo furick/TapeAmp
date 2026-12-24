@@ -139,14 +139,19 @@ public final class IPodWheelMotionController: ObservableObject {
     @Published public var isRotorMounted: Bool = false
     /// 0.0 at rest -> 1.0 while spinning/scrolling -> smoothly animates back to 0.0 before unmount.
     @Published public var activityOpacity: Double = 0.0
-    /// +1 clockwise, -1 counter-clockwise (determines comet tail direction).
+    /// Dynamic fluid speed energy (`0.0 ... 1.0`) controlling ribbon arc stretch, shimmer & trailing light beads.
+    @Published public var spinIntensity: Double = 0.0
+    /// +1 clockwise, -1 counter-clockwise (determines fluid ribbon tail direction).
     @Published public var spinDirection: Int = 1
-    /// Brief detent bevel shimmer (0 -> 1 -> 0) triggered on every discrete Click Wheel tick.
+    /// Brief tactile contact ripple pulse (0 -> 1) triggered on every discrete Click Wheel detent.
     @Published public var tickPulse: Double = 0.0
+    /// Monotonic detent counter triggering fresh expanding fingertip micro-ripples.
+    @Published public var rippleWave: Double = 0.0
     /// Active pressed cardinal/center button zone for subtle tactile press shadow.
     @Published public var activeZone: IPodWheelZone = .none
 
     private var fadeOutTask: Task<Void, Never>?
+    private var energyDecayTask: Task<Void, Never>?
     private var pulseResetTask: Task<Void, Never>?
     private var lastHapticTime: TimeInterval = 0
 
@@ -157,6 +162,7 @@ public final class IPodWheelMotionController: ObservableObject {
         if abs(angleDeltaDeg) > 0.01 {
             spinDirection = angleDeltaDeg >= 0 ? 1 : -1
             wheelAngleDeg += angleDeltaDeg
+            boostSpinEnergy(by: min(1.0, abs(angleDeltaDeg) / 22.0))
         }
         revealActivity()
         if emittedSteps != 0 {
@@ -170,7 +176,8 @@ public final class IPodWheelMotionController: ObservableObject {
         let dir = steps > 0 ? 1 : -1
         spinDirection = dir
         revealActivity()
-        withAnimation(.interactiveSpring(response: 0.17, dampingFraction: 0.80)) {
+        boostSpinEnergy(by: min(1.0, 0.36 + Double(abs(steps)) * 0.22))
+        withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.78)) {
             wheelAngleDeg += Double(steps) * degreesPerStep
         }
         fireDetentFeedback(direction: dir)
@@ -185,6 +192,7 @@ public final class IPodWheelMotionController: ObservableObject {
         // Keep angle unwrapped near current wheelAngleDeg so SwiftUI never spins 360° across the ±180° seam
         let diff = atan2(sin((targetDeg - wheelAngleDeg) * .pi / 180.0), cos((targetDeg - wheelAngleDeg) * .pi / 180.0)) * 180.0 / .pi
         wheelAngleDeg += diff
+        boostSpinEnergy(by: min(1.0, 0.28 + abs(diff) / 20.0))
         revealActivity()
         if emittedSteps != 0 {
             fireDetentFeedback(direction: emittedSteps > 0 ? 1 : -1)
@@ -213,7 +221,25 @@ public final class IPodWheelMotionController: ObservableObject {
 
     public func cancelAll() {
         fadeOutTask?.cancel()
+        energyDecayTask?.cancel()
         pulseResetTask?.cancel()
+    }
+
+    private func boostSpinEnergy(by sample: Double) {
+        let target = max(spinIntensity * 0.85, min(1.0, max(0.24, sample)))
+        withAnimation(.easeOut(duration: 0.10)) {
+            spinIntensity = target
+        }
+        energyDecayTask?.cancel()
+        energyDecayTask = Task {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.36)) {
+                    self.spinIntensity = 0.0
+                }
+            }
+        }
     }
 
     private func revealActivity() {
@@ -221,24 +247,25 @@ public final class IPodWheelMotionController: ObservableObject {
             isRotorMounted = true
         }
         if activityOpacity < 0.99 {
-            withAnimation(.easeOut(duration: 0.10)) {
+            withAnimation(.easeOut(duration: 0.12)) {
                 activityOpacity = 1.0
             }
         }
         fadeOutTask?.cancel()
         fadeOutTask = Task {
-            try? await Task.sleep(nanoseconds: 460_000_000)
+            try? await Task.sleep(nanoseconds: 420_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.34)) {
+                withAnimation(.easeOut(duration: 0.38)) {
                     self.activityOpacity = 0.0
                 }
             }
-            try? await Task.sleep(nanoseconds: 360_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 if self.activityOpacity <= 0.001 {
                     self.isRotorMounted = false
+                    self.spinIntensity = 0.0
                 }
             }
         }
@@ -253,12 +280,16 @@ public final class IPodWheelMotionController: ObservableObject {
         }
 
         tickPulse = 1.0
+        rippleWave = 0.0
+        withAnimation(.easeOut(duration: 0.26)) {
+            rippleWave = 1.0
+        }
         pulseResetTask?.cancel()
         pulseResetTask = Task {
-            try? await Task.sleep(nanoseconds: 60_000_000)
+            try? await Task.sleep(nanoseconds: 70_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(.easeOut(duration: 0.18)) {
                     self.tickPulse = 0.0
                 }
             }
@@ -747,11 +778,11 @@ public struct IPodWheelAnnulusShape: Shape {
     }
 }
 
-/// Multi-layered tactile Click Wheel visual feedback (strictly 0 Hz / zero draws when idle):
-/// - Rotating 24-tick precision encoder marks (gives unmistakable rotational speed & direction!)
-/// - Directional glossy comet arc sweeping behind the leading spin angle
-/// - Orbiting fingertip luminous touch bead + inner/outer detent chamfer pulse
-/// - Crisp translucent depression mask on cardinal/center button clicks
+/// Fluid Capacitive Light-Ribbon & Breathing Ripple overlay for iPod Click Wheel (strictly 0 Hz at rest):
+/// - Zero stiff clock ticks, zero hard-edged radar wedges!
+/// - Velocity-responsive silk light ribbon gliding along the wheel's capacitive ring with soft round caps & glow
+/// - Organic luminous fingertip pearl + expanding concentric micro-ripple on every detent
+/// - Whisper-soft orbiting light droplets trailing behind the fingertip + local chamfer refraction glint
 public struct IPodClickWheelMotionOverlay: View {
     @ObservedObject public var motion: IPodWheelMotionController
     public let innerRatio: CGFloat
@@ -779,100 +810,171 @@ public struct IPodClickWheelMotionOverlay: View {
             let ink = isDarkWheel ? Color.white : Color.black
 
             ZStack {
-                // Active Rotary Motion Layers (GPU-rotated via `.rotationEffect`; unmounted & 0 Hz at rest!)
+                // Fluid Capacitive Light-Trail (GPU-rotated via `.rotationEffect`; completely unmounted & 0 Hz at rest!)
                 if motion.isRotorMounted {
                     let ringTrackR = minDim * (innerRatio + 1.0) * 0.25
-                    let ringThickness = max(4, minDim * (1.0 - innerRatio) * 0.5)
+                    let trackDiameter = ringTrackR * 2.0
+                    let ringThickness = max(6, minDim * (1.0 - innerRatio) * 0.5)
                     let isCW = motion.spinDirection >= 0
+                    let energy = max(0.0, min(1.0, motion.spinIntensity))
+
+                    // Ribbon gracefully stretches with rotational speed (0.14 = ~50° gentle -> 0.42 = ~150° rapid flick).
+                    // Place leading tip at 0.90 (CW) / 0.10 (CCW) and pre-rotate ±36° so the rounded stroke cap NEVER
+                    // touches AngularGradient's 0.0/1.0 wrap seam — guaranteeing 100% seamless silk edges!
+                    let ribbonSpan: CGFloat = 0.14 + CGFloat(energy) * 0.28
+                    let leadLoc: CGFloat = isCW ? 0.90 : 0.10
+                    let preRotateDeg: Double = isCW ? 36.0 : -36.0
+                    let trimStart: CGFloat = isCW ? (leadLoc - ribbonSpan) : leadLoc
+                    let trimEnd: CGFloat = isCW ? leadLoc : (leadLoc + ribbonSpan)
+
+                    let rimSpan: CGFloat = 0.10 + CGFloat(energy) * 0.16
+                    let rimStart: CGFloat = isCW ? (leadLoc - rimSpan) : leadLoc
+                    let rimEnd: CGFloat = isCW ? leadLoc : (leadLoc + rimSpan)
+
+                    let coreColor = isDarkWheel ? Color(hex: "#e0f2fe") : Color(hex: "#ffffff")
+                    let midGlowColor = isDarkWheel ? Color(hex: "#38bdf8") : Color(hex: "#38bdf8")
+                    let tailTintColor = isDarkWheel ? Color(hex: "#818cf8") : accentColor
+
+                    let ribbonGradient = AngularGradient(
+                        gradient: Gradient(stops: isCW
+                            ? [
+                                .init(color: .clear, location: max(0.0, leadLoc - ribbonSpan - 0.02)),
+                                .init(color: tailTintColor.opacity(isDarkWheel ? 0.20 : 0.14), location: max(0.0, leadLoc - ribbonSpan * 0.68)),
+                                .init(color: midGlowColor.opacity(isDarkWheel ? 0.60 : 0.44), location: max(0.0, leadLoc - ribbonSpan * 0.24)),
+                                .init(color: coreColor.opacity(isDarkWheel ? 0.94 : 0.88), location: leadLoc),
+                                .init(color: .clear, location: min(1.0, leadLoc + 0.045))
+                            ]
+                            : [
+                                .init(color: .clear, location: max(0.0, leadLoc - 0.045)),
+                                .init(color: coreColor.opacity(isDarkWheel ? 0.94 : 0.88), location: leadLoc),
+                                .init(color: midGlowColor.opacity(isDarkWheel ? 0.60 : 0.44), location: min(1.0, leadLoc + ribbonSpan * 0.24)),
+                                .init(color: tailTintColor.opacity(isDarkWheel ? 0.20 : 0.14), location: min(1.0, leadLoc + ribbonSpan * 0.68)),
+                                .init(color: .clear, location: min(1.0, leadLoc + ribbonSpan + 0.02))
+                            ]
+                        ),
+                        center: .center,
+                        angle: .zero
+                    )
 
                     ZStack {
-                        // Rotating Rotor Group (0° = 3 o'clock; GPU rotates smoothly at 60/120Hz!)
-                        ZStack {
-                            // Layer A: Directional specular comet arc trailing behind 0° leading edge
-                            Circle()
-                                .fill(
-                                    AngularGradient(
-                                        gradient: Gradient(stops: isCW
-                                            ? [
-                                                .init(color: .clear, location: 0.00),
-                                                .init(color: .clear, location: 0.62),
-                                                .init(color: accentColor.opacity(isDarkWheel ? 0.16 : 0.13), location: 0.78),
-                                                .init(color: accentColor.opacity(isDarkWheel ? 0.48 : 0.40), location: 0.96),
-                                                .init(color: (isDarkWheel ? Color(hex: "#bae6fd") : Color(hex: "#38bdf8")).opacity(0.70), location: 1.00)
-                                            ]
-                                            : [
-                                                .init(color: (isDarkWheel ? Color(hex: "#bae6fd") : Color(hex: "#38bdf8")).opacity(0.70), location: 0.00),
-                                                .init(color: accentColor.opacity(isDarkWheel ? 0.48 : 0.40), location: 0.04),
-                                                .init(color: accentColor.opacity(isDarkWheel ? 0.16 : 0.13), location: 0.22),
-                                                .init(color: .clear, location: 0.38),
-                                                .init(color: .clear, location: 1.00)
-                                            ]
-                                        ),
-                                        center: .center,
-                                        angle: .zero
-                                    )
+                        // Layer 1: Soft diffused capacitive aura gliding under matte acrylic
+                        Circle()
+                            .trim(from: trimStart, to: trimEnd)
+                            .stroke(
+                                ribbonGradient,
+                                style: StrokeStyle(
+                                    lineWidth: ringThickness * (0.42 + CGFloat(energy) * 0.16),
+                                    lineCap: .round
                                 )
+                            )
+                            .frame(width: trackDiameter, height: trackDiameter)
+                            .rotationEffect(.degrees(preRotateDeg))
+                            .blur(radius: ringThickness * 0.24)
+                            .opacity(isDarkWheel ? 0.86 : 0.72)
 
-                            // Layer B: Static 24-tick precision optical encoder ring rotated smoothly on GPU
-                            Canvas { ctx, size in
-                                let cx = size.width * 0.5
-                                let cy = size.height * 0.5
-                                let outerR = min(size.width, size.height) * 0.488
-                                let innerR = min(size.width, size.height) * (innerRatio * 0.5 + 0.015)
-                                let tickColor = isDarkWheel ? Color(hex: "#e2e8f0") : Color(hex: "#1e3a8a")
+                        // Layer 2: Crisp silk core filament along mid-track (liquid light stream)
+                        Circle()
+                            .trim(from: trimStart, to: trimEnd)
+                            .stroke(
+                                ribbonGradient,
+                                style: StrokeStyle(
+                                    lineWidth: max(2.2, ringThickness * (0.12 + CGFloat(energy) * 0.05)),
+                                    lineCap: .round
+                                )
+                            )
+                            .frame(width: trackDiameter, height: trackDiameter)
+                            .rotationEffect(.degrees(preRotateDeg))
+                            .blur(radius: 1.0)
+                            .opacity(isDarkWheel ? 0.95 : 0.88)
 
-                                for i in 0..<24 {
-                                    let rad = Double(i) * 15.0 * .pi / 180.0
-                                    let major = (i % 6 == 0)
-                                    let len = (outerR - innerR) * (major ? 0.30 : 0.17)
-                                    let r1 = outerR - 1.5
-                                    let r0 = r1 - len
-                                    var p = Path()
-                                    p.move(to: CGPoint(x: cx + CGFloat(cos(rad)) * r0, y: cy + CGFloat(sin(rad)) * r0))
-                                    p.addLine(to: CGPoint(x: cx + CGFloat(cos(rad)) * r1, y: cy + CGFloat(sin(rad)) * r1))
-                                    ctx.stroke(
-                                        p,
-                                        with: .color(tickColor.opacity(major ? (isDarkWheel ? 0.48 : 0.38) : (isDarkWheel ? 0.24 : 0.20))),
-                                        style: StrokeStyle(lineWidth: major ? 1.5 : 0.95, lineCap: .round)
-                                    )
-                                }
-                            }
+                        // Layer 3: Localized inner & outer chamfer refraction glints near the orbiting fingertip
+                        Circle()
+                            .trim(from: rimStart, to: rimEnd)
+                            .stroke(
+                                midGlowColor.opacity((isDarkWheel ? 0.55 : 0.40) + motion.tickPulse * 0.28),
+                                style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
+                            )
+                            .frame(width: centerD + 3, height: centerD + 3)
+                            .rotationEffect(.degrees(preRotateDeg))
+                            .blur(radius: 0.8)
 
-                            // Layer C: Orbiting fingertip luminous glow bead locked at leading 0° edge
+                        Circle()
+                            .trim(from: rimStart, to: rimEnd)
+                            .stroke(
+                                tailTintColor.opacity((isDarkWheel ? 0.42 : 0.30) + motion.tickPulse * 0.24),
+                                style: StrokeStyle(lineWidth: 1.3, lineCap: .round)
+                            )
+                            .frame(width: minDim - 3, height: minDim - 3)
+                            .rotationEffect(.degrees(preRotateDeg))
+                            .blur(radius: 0.8)
+
+                        // Layer 4: 3 delicate orbiting micro-sparkles drifting in the wake of the fingertip
+                        ForEach(0..<3, id: \.self) { idx in
+                            let lagDeg = (isCW ? -1.0 : 1.0) * (16.0 + Double(idx) * (13.0 + energy * 16.0))
+                            let radialShift: CGFloat = (idx == 0 ? 0.14 : (idx == 1 ? -0.17 : 0.05)) * ringThickness
+                            let dotD = max(2.2, ringThickness * (0.11 - CGFloat(idx) * 0.022))
+                            let rad = lagDeg * .pi / 180.0
+                            let r = ringTrackR + radialShift
+
                             Circle()
                                 .fill(
                                     RadialGradient(
                                         colors: [
-                                            (isDarkWheel ? Color.white : Color(hex: "#60a5fa")).opacity(0.78),
-                                            accentColor.opacity(isDarkWheel ? 0.45 : 0.32),
+                                            coreColor.opacity(0.92),
+                                            midGlowColor.opacity(0.45),
                                             .clear
                                         ],
                                         center: .center,
-                                        startRadius: 1,
-                                        endRadius: ringThickness * 0.62
+                                        startRadius: 0,
+                                        endRadius: dotD * 0.9
                                     )
                                 )
-                                .frame(width: ringThickness * 1.24, height: ringThickness * 1.24)
-                                .offset(x: ringTrackR, y: 0)
+                                .frame(width: dotD * 1.8, height: dotD * 1.8)
+                                .offset(x: r * CGFloat(cos(rad)), y: r * CGFloat(sin(rad)))
+                                .opacity((0.28 + energy * 0.62) * (1.0 - Double(idx) * 0.24))
                         }
-                        .rotationEffect(.degrees(motion.wheelAngleDeg))
 
-                        // Layer D: Tactile detent bevel shimmer pulsing on each discrete step
-                        Circle()
-                            .strokeBorder(
-                                accentColor.opacity((isDarkWheel ? 0.22 : 0.16) + motion.tickPulse * (isDarkWheel ? 0.48 : 0.36)),
-                                lineWidth: 1.5 + CGFloat(motion.tickPulse) * 0.8
-                            )
-                            .frame(width: minDim - 1, height: minDim - 1)
+                        // Layer 5: Organic fingertip pearlescent contact drop + expanding micro-ripple on every detent!
+                        ZStack {
+                            // Expanding concentric detent ripple
+                            Circle()
+                                .stroke(
+                                    midGlowColor.opacity((1.0 - motion.rippleWave) * (isDarkWheel ? 0.65 : 0.52)),
+                                    lineWidth: max(0.8, 1.8 * (1.0 - CGFloat(motion.rippleWave)))
+                                )
+                                .frame(
+                                    width: ringThickness * (0.34 + CGFloat(motion.rippleWave) * 0.58),
+                                    height: ringThickness * (0.34 + CGFloat(motion.rippleWave) * 0.58)
+                                )
+                                .blur(radius: 0.6)
 
-                        Circle()
-                            .stroke(
-                                (isDarkWheel ? Color(hex: "#bae6fd") : accentColor)
-                                    .opacity((isDarkWheel ? 0.22 : 0.18) + motion.tickPulse * 0.45),
-                                lineWidth: 1.2 + CGFloat(motion.tickPulse) * 0.8
-                            )
-                            .frame(width: centerD + 2, height: centerD + 2)
+                            // Soft backlit fingertip halo
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        colors: [
+                                            coreColor.opacity(isDarkWheel ? 0.95 : 0.92),
+                                            midGlowColor.opacity(isDarkWheel ? 0.55 : 0.42),
+                                            accentColor.opacity(isDarkWheel ? 0.18 : 0.12),
+                                            .clear
+                                        ],
+                                        center: .center,
+                                        startRadius: 0.5,
+                                        endRadius: ringThickness * 0.36
+                                    )
+                                )
+                                .frame(width: ringThickness * 0.72, height: ringThickness * 0.72)
+                                .scaleEffect(1.0 + CGFloat(motion.tickPulse) * 0.16)
+
+                            // Tiny specular pearl core
+                            Circle()
+                                .fill(coreColor.opacity(isDarkWheel ? 0.95 : 0.98))
+                                .frame(width: max(4.0, ringThickness * 0.16), height: max(4.0, ringThickness * 0.16))
+                                .shadow(color: midGlowColor.opacity(0.85), radius: 3.5)
+                        }
+                        .offset(x: ringTrackR, y: 0)
                     }
+                    .rotationEffect(.degrees(motion.wheelAngleDeg))
                     .frame(width: minDim, height: minDim)
                     .clipShape(IPodWheelAnnulusShape(innerRatio: innerRatio), style: FillStyle(eoFill: true))
                     .opacity(motion.activityOpacity)
