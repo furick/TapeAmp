@@ -468,32 +468,57 @@ public final class LibraryDatabase: @unchecked Sendable {
                     bindings: [like, like, like, like, like]
                 )
             }
+
+            let lowerQ = trimmed.lowercased()
+            if ChinesePinyinIndexer.isAsciiLettersQuery(lowerQ) && results.count < limit {
+                let indexer = ChinesePinyinIndexer.shared
+                var seenIDs = Set(results.map(\.id))
+                let allLight = queryTracksLocked("SELECT \(Self.lightweightTrackColumns) FROM tracks;")
+                for t in allLight where !seenIDs.contains(t.id) {
+                    if indexer.matchesSearch(t.title, normalizedLowerQuery: lowerQ)
+                        || indexer.matchesSearch(t.artist, normalizedLowerQuery: lowerQ)
+                        || indexer.matchesSearch(t.album, normalizedLowerQuery: lowerQ) {
+                        results.append(t)
+                        seenIDs.insert(t.id)
+                        if results.count >= limit { break }
+                    }
+                }
+            }
             return results
         }
     }
 
     // MARK: - Aggregations (Albums, Artists, Folder Tree, Stats)
 
-    /// Single-pass off-main-thread snapshot computing folders, playlists, stats, genres, albums, artists & folder trees with only ONE track scan!
-    public func fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter) -> LibraryRefreshSnapshot {
-        let watched = listWatchedFolders()
-        let pls = listPlaylists()
-        let smarts = listSmartPlaylists()
-        let stats = fetchStats()
+    public struct FilteredLibraryProjection: Sendable {
+        public let availableGenres: [String]
+        public let albums: [AlbumSummary]
+        public let artists: [ArtistSummary]
+        public let filteredTracks: [TrackRecord]
+    }
+
+    /// Fast single-pass projection used on interactive genre/spec/source filter changes
+    /// (skips redundant playlists, watchedFolders, folderTrees, stats & playHistory SQL queries).
+    public func fetchFilteredLibraryProjection(
+        filter: LibraryQueryFilter,
+        sortPreferences: PerViewLibrarySortPreferences? = nil
+    ) -> FilteredLibraryProjection {
         let allLight = fetchAllTracks()
 
         var genreFilter = filter
         genreFilter.genre = nil
         var genreCounts: [String: Int] = [:]
-        var filteredForAlbums: [TrackRecord] = []
-        filteredForAlbums.reserveCapacity(allLight.count)
+        var filtered: [TrackRecord] = []
+        filtered.reserveCapacity(allLight.count)
 
         for t in allLight {
             if genreFilter.matchesTrack(t) {
                 let g = LibraryGenreNormalizer.normalize(t.genre)
-                genreCounts[g, default: 0] += 1
+                if !g.isEmpty {
+                    genreCounts[g, default: 0] += 1
+                }
                 if filter.matchesTrack(t) {
-                    filteredForAlbums.append(t)
+                    filtered.append(t)
                 }
             }
         }
@@ -502,9 +527,32 @@ public final class LibraryDatabase: @unchecked Sendable {
             .prefix(8)
             .map(\.key)
 
-        let albums = buildAlbumSummaries(from: filteredForAlbums, sortOrder: filter.sortOrder)
-        let sortedTracks = sortTrackList(filteredForAlbums, by: filter.sortOrder)
-        let artists = fetchArtists()
+        let tracksSpec = sortPreferences?.tracks ?? filter.sortOrder.toSortSpec(for: .tracks)
+        let albumsSpec = sortPreferences?.albums ?? filter.sortOrder.toSortSpec(for: .albums)
+        let artistsSpec = sortPreferences?.artists ?? filter.sortOrder.toSortSpec(for: .artists)
+
+        let albums = buildAlbumSummaries(from: filtered, sortSpec: albumsSpec)
+        let sortedTracks = LibrarySorter.sortTracks(filtered, by: tracksSpec)
+        let artists = buildArtistSummaries(from: filtered, sortSpec: artistsSpec)
+
+        return FilteredLibraryProjection(
+            availableGenres: genres,
+            albums: albums,
+            artists: artists,
+            filteredTracks: sortedTracks
+        )
+    }
+
+    /// Single-pass off-main-thread snapshot computing folders, playlists, stats, genres, albums, artists & folder trees with only ONE track scan!
+    public func fetchLibraryRefreshSnapshot(
+        filter: LibraryQueryFilter,
+        sortPreferences: PerViewLibrarySortPreferences? = nil
+    ) -> LibraryRefreshSnapshot {
+        let watched = listWatchedFolders()
+        let pls = listPlaylists()
+        let smarts = listSmartPlaylists()
+        let stats = fetchStats()
+        let proj = fetchFilteredLibraryProjection(filter: filter, sortPreferences: sortPreferences)
         let trees = watched.map { buildFolderTree(rootPath: $0) }
         let history = fetchPlayHistory(limit: 200)
 
@@ -513,29 +561,13 @@ public final class LibraryDatabase: @unchecked Sendable {
             playlists: pls,
             smartPlaylists: smarts,
             stats: stats,
-            availableGenres: genres,
-            albums: albums,
-            artists: artists,
+            availableGenres: proj.availableGenres,
+            albums: proj.albums,
+            artists: proj.artists,
             folderTrees: trees,
-            filteredTracks: sortedTracks,
+            filteredTracks: proj.filteredTracks,
             playHistory: history
         )
-    }
-
-    private func sortTrackList(_ input: [TrackRecord], by order: LibrarySortOrder) -> [TrackRecord] {
-        switch order {
-        case .defaultOrder:
-            return input
-        case .yearDesc:
-            return input.sorted { $0.year == $1.year ? ($0.title < $1.title) : ($0.year > $1.year) }
-        case .titleAsc:
-            return input.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        case .artistAsc:
-            return input.sorted {
-                let c = $0.artist.localizedCaseInsensitiveCompare($1.artist)
-                return c == .orderedSame ? ($0.album < $1.album) : (c == .orderedAscending)
-            }
-        }
     }
 
     public func fetchAlbums() -> [AlbumSummary] {
@@ -547,7 +579,11 @@ public final class LibraryDatabase: @unchecked Sendable {
         return buildAlbumSummaries(from: tracks, sortOrder: filter?.sortOrder ?? .defaultOrder)
     }
 
-    private func buildAlbumSummaries(from tracks: [TrackRecord], sortOrder: LibrarySortOrder) -> [AlbumSummary] {
+    public func buildAlbumSummaries(from tracks: [TrackRecord], sortOrder: LibrarySortOrder) -> [AlbumSummary] {
+        buildAlbumSummaries(from: tracks, sortSpec: sortOrder.toSortSpec(for: .albums))
+    }
+
+    public func buildAlbumSummaries(from tracks: [TrackRecord], sortSpec: LibrarySortSpec) -> [AlbumSummary] {
         struct Bucket {
             var album: String
             var artist: String
@@ -566,9 +602,11 @@ public final class LibraryDatabase: @unchecked Sendable {
             var hasLocal: Bool = false
             var hasRemote: Bool = false
             var sourceIds: Set<String> = []
+            var latestAddedAt: Double = 0
         }
 
         var map: [String: Bucket] = [:]
+        map.reserveCapacity(max(16, tracks.count / 6))
         for t in tracks {
             let effArtist = t.effectiveAlbumArtist
             let key = "\(effArtist)||\(t.album)"
@@ -578,6 +616,7 @@ public final class LibraryDatabase: @unchecked Sendable {
             b.duration += t.duration
             b.maxBit = max(b.maxBit, t.bitDepth)
             b.maxSR = max(b.maxSR, t.sampleRate)
+            b.latestAddedAt = max(b.latestAddedAt, t.addedAt)
             if b.count == 1 || t.isHiRes { b.format = t.format }
             if b.artKey.isEmpty && !t.artworkKey.isEmpty {
                 b.artKey = t.artworkKey
@@ -590,14 +629,16 @@ public final class LibraryDatabase: @unchecked Sendable {
             }
             if t.isHiRes { b.isHiRes = true }
             let normG = LibraryGenreNormalizer.normalize(t.genre)
-            b.genreCounts[normG, default: 0] += 1
+            if !normG.isEmpty {
+                b.genreCounts[normG, default: 0] += 1
+            }
             if t.originType == .local { b.hasLocal = true } else { b.hasRemote = true }
             b.sourceIds.insert(t.sourceId)
             map[key] = b
         }
 
-        var summaries = map.values.map { b -> AlbumSummary in
-            let topGenre = b.genreCounts.max(by: { $0.value < $1.value })?.key ?? "流行"
+        let summaries = map.values.map { b -> AlbumSummary in
+            let topGenre = b.genreCounts.max(by: { $0.value < $1.value })?.key ?? ""
             return AlbumSummary(
                 album: b.album,
                 albumArtist: b.artist,
@@ -615,45 +656,68 @@ public final class LibraryDatabase: @unchecked Sendable {
                 genre: topGenre,
                 hasLocal: b.hasLocal,
                 hasRemote: b.hasRemote,
-                sourceIds: b.sourceIds
+                sourceIds: b.sourceIds,
+                latestAddedAt: b.latestAddedAt
             )
         }
 
-        switch sortOrder {
-        case .defaultOrder, .artistAsc:
-            summaries.sort {
-                let c = $0.albumArtist.localizedCaseInsensitiveCompare($1.albumArtist)
-                if c != .orderedSame { return c == .orderedAscending }
-                if $0.year != $1.year { return $0.year > $1.year }
-                return $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending
-            }
-        case .yearDesc:
-            summaries.sort {
-                if $0.year != $1.year { return $0.year > $1.year }
-                return $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending
-            }
-        case .titleAsc:
-            summaries.sort { $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending }
-        }
-        return summaries
+        return LibrarySorter.sortAlbums(summaries, by: sortSpec)
     }
 
-    public func fetchTracks(filter: LibraryQueryFilter) -> [TrackRecord] {
-        var list = fetchAllTracks().filter { filter.matchesTrack($0) }
-        switch filter.sortOrder {
-        case .defaultOrder:
-            break
-        case .yearDesc:
-            list.sort { $0.year == $1.year ? ($0.title < $1.title) : ($0.year > $1.year) }
-        case .titleAsc:
-            list.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        case .artistAsc:
-            list.sort {
-                let c = $0.artist.localizedCaseInsensitiveCompare($1.artist)
-                return c == .orderedSame ? ($0.album < $1.album) : (c == .orderedAscending)
+    public func buildArtistSummaries(from tracks: [TrackRecord], sortOrder: LibrarySortOrder = .defaultOrder) -> [ArtistSummary] {
+        buildArtistSummaries(from: tracks, sortSpec: sortOrder.toSortSpec(for: .artists))
+    }
+
+    public func buildArtistSummaries(from tracks: [TrackRecord], sortSpec: LibrarySortSpec) -> [ArtistSummary] {
+        struct Info {
+            var tracks: Int = 0
+            var albums: Set<String> = []
+            var artKey: String = ""
+            var localPath: String = ""
+            var remoteURL: String? = nil
+            var latestYear: Int = 0
+            var latestAddedAt: Double = 0
+        }
+
+        var counts: [String: Info] = [:]
+        counts.reserveCapacity(max(16, tracks.count / 5))
+        for t in tracks {
+            let names = t.splitArtists
+            for name in names {
+                var info = counts[name] ?? Info()
+                info.tracks += 1
+                if !t.album.isEmpty {
+                    info.albums.insert(t.album)
+                }
+                if t.year > info.latestYear { info.latestYear = t.year }
+                if t.addedAt > info.latestAddedAt { info.latestAddedAt = t.addedAt }
+                if info.artKey.isEmpty && !t.artworkKey.isEmpty {
+                    info.artKey = t.artworkKey
+                    if t.originType == .local { info.localPath = t.filePath }
+                    else { info.remoteURL = t.remoteDirectURL }
+                }
+                counts[name] = info
             }
         }
-        return list
+
+        let summaries = counts.map { name, info in
+            ArtistSummary(
+                name: name,
+                trackCount: info.tracks,
+                albumCount: info.albums.count,
+                sampleArtworkKey: info.artKey,
+                sampleFilePath: info.localPath,
+                sampleRemoteURL: info.remoteURL,
+                latestYear: info.latestYear,
+                latestAddedAt: info.latestAddedAt
+            )
+        }
+        return LibrarySorter.sortArtists(summaries, by: sortSpec)
+    }
+
+    public func fetchTracks(filter: LibraryQueryFilter, sortSpec: LibrarySortSpec? = nil) -> [TrackRecord] {
+        let list = fetchAllTracks().filter { filter.matchesTrack($0) }
+        return LibrarySorter.sortTracks(list, by: sortSpec ?? filter.sortOrder.toSortSpec(for: .tracks))
     }
 
     public func fetchTracks(forSourceId sourceId: String) -> [TrackRecord] {
@@ -677,7 +741,9 @@ public final class LibraryDatabase: @unchecked Sendable {
         var counts: [String: Int] = [:]
         for t in baseTracks {
             let g = LibraryGenreNormalizer.normalize(t.genre)
-            counts[g, default: 0] += 1
+            if !g.isEmpty {
+                counts[g, default: 0] += 1
+            }
         }
         return counts
             .sorted { $0.value == $1.value ? ($0.key < $1.key) : ($0.value > $1.value) }
@@ -686,73 +752,24 @@ public final class LibraryDatabase: @unchecked Sendable {
     }
 
     public func fetchArtists() -> [ArtistSummary] {
-        // Lightweight SQL projection skipping embedded_lyrics blobs (~10x faster, ~3ms for 4,000 tracks!)
-        queue.sync {
-            let sql = "SELECT artist, album, artwork_key, origin_type, file_path, remote_direct_url FROM tracks;"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-            defer { sqlite3_finalize(stmt) }
+        fetchArtists(filter: nil)
+    }
 
-            let separators = ["&", "＆", "/", "／", "、", ";", "；", " feat. ", " ft. ", " Feat. "]
-            struct Info {
-                var tracks: Int = 0
-                var albums: Set<String> = []
-                var artKey: String = ""
-                var localPath: String = ""
-                var remoteURL: String? = nil
-            }
-            var counts: [String: Info] = [:]
-
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let rawArtist = columnText(stmt, 0) ?? "未知艺术家"
-                let album = columnText(stmt, 1) ?? ""
-                let artKey = columnText(stmt, 2) ?? ""
-                let origin = columnText(stmt, 3) ?? "local"
-                let filePath = columnText(stmt, 4) ?? ""
-                let remoteURL = columnText(stmt, 5)
-
-                var parts = [rawArtist]
-                for sep in separators {
-                    parts = parts.flatMap { $0.components(separatedBy: sep) }
-                }
-                let cleaned = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                let names = cleaned.isEmpty ? [rawArtist] : cleaned
-
-                for name in names {
-                    var info = counts[name] ?? Info()
-                    info.tracks += 1
-                    info.albums.insert(album)
-                    if info.artKey.isEmpty && !artKey.isEmpty {
-                        info.artKey = artKey
-                        if origin == "local" { info.localPath = filePath }
-                        else { info.remoteURL = remoteURL }
-                    }
-                    counts[name] = info
-                }
-            }
-
-            return counts.map { name, info in
-                ArtistSummary(
-                    name: name,
-                    trackCount: info.tracks,
-                    albumCount: info.albums.count,
-                    sampleArtworkKey: info.artKey,
-                    sampleFilePath: info.localPath,
-                    sampleRemoteURL: info.remoteURL
-                )
-            }.sorted { $0.trackCount == $1.trackCount ? ($0.name < $1.name) : ($0.trackCount > $1.trackCount) }
-        }
+    public func fetchArtists(filter: LibraryQueryFilter?) -> [ArtistSummary] {
+        let tracks = filter != nil ? fetchTracks(filter: filter!) : fetchAllTracks()
+        return buildArtistSummaries(from: tracks, sortOrder: filter?.sortOrder ?? .defaultOrder)
     }
 
     public func fetchTracks(forArtist artistName: String) -> [TrackRecord] {
         let all = queue.sync {
             let like = "%\(artistName)%"
             return queryTracksLocked(
-                "SELECT \(Self.lightweightTrackColumns) FROM tracks WHERE artist LIKE ? OR album_artist LIKE ? ORDER BY album ASC, track_number ASC, title ASC;",
+                "SELECT \(Self.lightweightTrackColumns) FROM tracks WHERE artist LIKE ? OR album_artist LIKE ? ORDER BY year DESC, album ASC, disc_number ASC, track_number ASC, title ASC;",
                 bindings: [like, like]
             )
         }
-        return all.filter { $0.splitArtists.contains(artistName) || $0.albumArtist == artistName }
+        let matched = all.filter { $0.splitArtists.contains(artistName) || $0.albumArtist == artistName }
+        return LibrarySorter.sortTracks(matched, by: .yearDesc)
     }
 
     public func buildFolderTree(rootPath: String) -> FolderTreeNode {

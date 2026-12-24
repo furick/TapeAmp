@@ -30,79 +30,15 @@ public struct LibraryFilterPopoverView: View {
     }
 
     public var body: some View {
+        let hasRemoteSources = !store.remoteSources.isEmpty
+
         VStack(alignment: .leading, spacing: 14) {
-            // Section 1: Source Scope (Roon Focus)
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text("音源范围")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Button("+ 添加音源") {
-                        store.showFilterPopover = false
-                        store.showAddRemoteSourceSheet = true
-                    }
-                    .font(.system(size: 10.5))
-                    .buttonStyle(.plain)
-                    .foregroundColor(palette.accent)
-                }
-
-                FlowPillStack {
-                    scopePill("全部音源", active: store.libraryFilter.sourceScope == .all) {
-                        store.applyLibraryFilter { $0.sourceScope = .all }
-                    }
-                    scopePill("仅本地", active: store.libraryFilter.sourceScope == .localOnly) {
-                        store.applyLibraryFilter { $0.sourceScope = .localOnly }
-                    }
-                    ForEach(store.remoteSources.filter(\.includeInUnifiedLibrary)) { src in
-                        scopePill(src.name, active: store.libraryFilter.sourceScope == .source(id: src.id)) {
-                            store.applyLibraryFilter { $0.sourceScope = .source(id: src.id) }
-                        }
-                    }
-                }
-
-                Toggle("离线时自动隐藏不可达远端音源", isOn: Binding(
-                    get: { store.libraryFilter.hideOfflineRemote },
-                    set: { val in store.applyLibraryFilter { $0.hideOfflineRemote = val } }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11.5))
-                .padding(.top, 2)
-            }
-
-            Divider().opacity(0.3)
-
-            // Section 2: Sort Order
-            VStack(alignment: .leading, spacing: 7) {
-                Text("排序方式")
+            // Section 1: Audio Spec Filter (always relevant for Hi-Fi albums/artists/tracks)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("音质规格")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(LibrarySortOrder.allCases) { order in
-                        let active = store.libraryFilter.sortOrder == order
-                        Button(order.rawValue) {
-                            store.applyLibraryFilter { $0.sortOrder = order }
-                        }
-                        .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(active ? palette.accent : Color.secondary.opacity(0.12))
-                        .foregroundColor(active ? .white : .primary)
-                        .cornerRadius(7)
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            Divider().opacity(0.3)
-
-            // Section 3: Optional Audio Spec
-            VStack(alignment: .leading, spacing: 7) {
-                Text("按音质规格（可选）")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.secondary)
-                FlowPillStack {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     ForEach(LibrarySpecFilter.allCases) { spec in
                         scopePill(spec.rawValue, active: store.libraryFilter.specFilter == spec) {
                             store.applyLibraryFilter { $0.specFilter = spec }
@@ -111,14 +47,55 @@ public struct LibraryFilterPopoverView: View {
                 }
             }
 
+            // Section 2: Source Scope — ONLY displayed when the user actually has NAS / cloud sources configured!
+            if hasRemoteSources {
+                Divider().opacity(0.3)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("音源范围")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.secondary)
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                        scopePill("全部音源", active: store.libraryFilter.sourceScope == .all) {
+                            store.applyLibraryFilter { $0.sourceScope = .all }
+                        }
+                        scopePill("仅本地", active: store.libraryFilter.sourceScope == .localOnly) {
+                            store.applyLibraryFilter { $0.sourceScope = .localOnly }
+                        }
+                        ForEach(store.remoteSources.filter(\.includeInUnifiedLibrary)) { src in
+                            scopePill(src.name, active: store.libraryFilter.sourceScope == .source(id: src.id)) {
+                                store.applyLibraryFilter { $0.sourceScope = .source(id: src.id) }
+                            }
+                        }
+                    }
+
+                    Toggle("离线时自动隐藏不可达远端音源", isOn: Binding(
+                        get: { store.libraryFilter.hideOfflineRemote },
+                        set: { val in store.applyLibraryFilter { $0.hideOfflineRemote = val } }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .padding(.top, 2)
+                }
+            }
+
             Divider().opacity(0.3)
 
             HStack {
-                Button("全部重置") { store.resetLibraryFilter() }
-                    .font(.system(size: 11.5))
-                    .buttonStyle(.plain)
-                    .foregroundColor(.secondary)
+                Button(action: { store.resetLibraryFilter() }) {
+                    Text("清除筛选")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(store.libraryFilter.hasActiveFilters || store.libraryFilter.genre != nil ? palette.accent : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!store.libraryFilter.hasActiveFilters && store.libraryFilter.genre == nil)
+
                 Spacer()
+
                 Button("完成") { store.showFilterPopover = false }
                     .buttonStyle(.borderedProminent)
                     .tint(palette.accent)
@@ -126,28 +103,154 @@ public struct LibraryFilterPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 288)
+        .frame(width: 268)
     }
 
     private func scopePill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .font(.system(size: 11, weight: active ? .semibold : .regular))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(active ? palette.accent : Color.secondary.opacity(0.12))
-            .foregroundColor(active ? .white : .primary)
-            .cornerRadius(7)
-            .buttonStyle(.plain)
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(active ? palette.accent : Color.secondary.opacity(0.12))
+                .foregroundColor(active ? .white : .primary)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 
-/// Compact wrapping grid for filter pills.
-private struct FlowPillStack<Content: View>: View {
-    @ViewBuilder let content: Content
-    var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 6)], alignment: .leading, spacing: 6) {
-            content
+/// Salt-Player & Apple-Music-inspired bidirectional 2-column sort popover:
+/// - Top segmented Asc/Desc toggle showing contextual direction semantics (e.g. `旧 → 新` / `新 → 旧`, `A → Z` / `Z → A`)
+/// - Clean 2-column grid of tailored sort fields for the active library view (All Tracks / Albums / Artists)
+/// - Clicking an unselected field applies its natural default direction; clicking the active field flips Asc <-> Desc
+public struct LibrarySortPopoverView: View {
+    @ObservedObject var store: TapeAmpStore
+    public let context: LibrarySortContext
+    public let palette: SkinPalette
+    public let onDismiss: () -> Void
+
+    public init(
+        store: TapeAmpStore,
+        context: LibrarySortContext,
+        palette: SkinPalette,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.store = store
+        self.context = context
+        self.palette = palette
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        let active = store.activeSortSpec(for: context)
+        let defaultSpec = LibrarySortSpec.defaultSpec(for: context)
+        let fields = LibrarySortField.availableFields(for: context)
+        let isNonDefault = (active != defaultSpec)
+
+        VStack(alignment: .leading, spacing: 11) {
+            // Top Header + Direction Segmented Control (`↑ 升序` | `↓ 降序`)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("排序方式")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    if isNonDefault {
+                        Button(action: {
+                            store.resetSort(for: context)
+                            onDismiss()
+                        }) {
+                            Text("恢复默认")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(palette.accent)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    directionButton(
+                        direction: .ascending,
+                        label: active.field.directionLabel(.ascending),
+                        isActive: active.direction == .ascending
+                    )
+                    directionButton(
+                        direction: .descending,
+                        label: active.field.directionLabel(.descending),
+                        isActive: active.direction == .descending
+                    )
+                }
+                .padding(3)
+                .background(Color.secondary.opacity(0.11))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            Divider().opacity(0.28)
+
+            // 2-Column Field Grid (Salt Player scannability, zero scrolling)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                ForEach(fields) { field in
+                    let isSelected = (active.field == field)
+                    Button(action: {
+                        let wasSelected = (store.activeSortSpec(for: context).field == field)
+                        store.setSortField(field, for: context)
+                        if !wasSelected {
+                            onDismiss()
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            Text(field.label(for: context))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            if isSelected {
+                                Image(systemName: active.direction.iconName)
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                        }
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6.5)
+                        .background(isSelected ? palette.accent : Color.secondary.opacity(0.10))
+                        .foregroundColor(isSelected ? .white : .primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
+        .padding(12)
+        .frame(width: 268)
+    }
+
+    private func directionButton(direction: LibrarySortDirection, label: String, isActive: Bool) -> some View {
+        Button(action: {
+            store.setSortDirection(direction, for: context)
+        }) {
+            HStack(spacing: 4) {
+                Image(systemName: direction.iconName)
+                    .font(.system(size: 9.5, weight: .bold))
+                Text(direction == .ascending ? "升序 · \(label)" : "降序 · \(label)")
+                    .font(.system(size: 10.5, weight: isActive ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 6)
+            .background(isActive ? palette.accent : Color.clear)
+            .foregroundColor(isActive ? .white : .primary.opacity(0.8))
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 

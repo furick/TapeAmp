@@ -175,6 +175,7 @@ public struct AlbumSummary: Identifiable, Sendable, Equatable, Hashable {
     public let hasLocal: Bool
     public let hasRemote: Bool
     public let sourceIds: Set<String>
+    public let latestAddedAt: Double
 
     public init(
         album: String,
@@ -193,7 +194,8 @@ public struct AlbumSummary: Identifiable, Sendable, Equatable, Hashable {
         genre: String = "",
         hasLocal: Bool = true,
         hasRemote: Bool = false,
-        sourceIds: Set<String> = ["local"]
+        sourceIds: Set<String> = ["local"],
+        latestAddedAt: Double = 0
     ) {
         self.album = album
         self.albumArtist = albumArtist
@@ -212,6 +214,7 @@ public struct AlbumSummary: Identifiable, Sendable, Equatable, Hashable {
         self.hasLocal = hasLocal
         self.hasRemote = hasRemote
         self.sourceIds = sourceIds
+        self.latestAddedAt = latestAddedAt
     }
 
     public var hiResBadge: String? {
@@ -231,10 +234,231 @@ public enum LibrarySourceScope: Equatable, Hashable, Sendable {
 
 public enum LibrarySpecFilter: String, CaseIterable, Sendable, Identifiable {
     case all = "不限"
-    case hiRes = "仅高解析 24-bit"
+    case hiRes = "Hi-Res"
     case flac = "FLAC"
-    case wavApe = "WAV / APE"
+    case wavApe = "WAV·APE"
+    case dsd = "DSD"
     public var id: String { rawValue }
+}
+
+public enum LibrarySortContext: String, Sendable, Equatable, Codable, Hashable {
+    case tracks
+    case albums
+    case artists
+}
+
+public enum LibrarySortDirection: String, Codable, Sendable, CaseIterable, Hashable {
+    case ascending = "asc"
+    case descending = "desc"
+
+    public var toggled: LibrarySortDirection {
+        self == .ascending ? .descending : .ascending
+    }
+
+    public var iconName: String {
+        self == .ascending ? "arrow.up" : "arrow.down"
+    }
+
+    public var chevronName: String {
+        self == .ascending ? "chevron.up" : "chevron.down"
+    }
+}
+
+public enum LibrarySortField: String, Codable, Sendable, Identifiable, Hashable {
+    case addedAt
+    case modifiedAt
+    case title
+    case artist
+    case album
+    case year
+    case duration
+    case audioSpec
+    case fileSize
+    case playCount
+    case fileName
+    case trackCount
+    case albumCount
+
+    public var id: String { rawValue }
+
+    /// Tailored, high-signal sort dimensions per library surface (Apple Music × Salt Player × Hi-Fi).
+    public static func availableFields(for context: LibrarySortContext) -> [LibrarySortField] {
+        switch context {
+        case .tracks:
+            return [
+                .title, .artist,
+                .album, .fileName,
+                .addedAt, .modifiedAt,
+                .year, .duration,
+                .audioSpec, .fileSize,
+                .playCount
+            ]
+        case .albums:
+            return [
+                .title, .artist,
+                .year, .addedAt,
+                .audioSpec, .trackCount,
+                .duration
+            ]
+        case .artists:
+            return [
+                .title, .trackCount,
+                .albumCount, .addedAt,
+                .year
+            ]
+        }
+    }
+
+    public func label(for context: LibrarySortContext) -> String {
+        switch self {
+        case .addedAt: return "添加时间"
+        case .modifiedAt: return "修改时间"
+        case .title:
+            switch context {
+            case .tracks: return "歌曲名"
+            case .albums: return "专辑名"
+            case .artists: return "艺术家名"
+            }
+        case .artist: return "艺术家"
+        case .album: return "专辑（音轨）"
+        case .year: return context == .artists ? "最新作品年份" : "发行年份"
+        case .duration: return context == .albums ? "总时长" : "时长"
+        case .audioSpec: return "音质规格"
+        case .fileSize: return "文件大小"
+        case .playCount: return "播放次数"
+        case .fileName: return "文件名"
+        case .trackCount: return "曲目数"
+        case .albumCount: return "专辑数"
+        }
+    }
+
+    public func shortLabel(for context: LibrarySortContext) -> String {
+        switch self {
+        case .album: return "专辑"
+        case .year: return context == .artists ? "作品年份" : "发行年份"
+        default: return label(for: context)
+        }
+    }
+
+    public var defaultDirection: LibrarySortDirection {
+        switch self {
+        case .title, .artist, .album, .fileName:
+            return .ascending
+        case .addedAt, .modifiedAt, .year, .duration, .audioSpec, .fileSize, .playCount, .trackCount, .albumCount:
+            return .descending
+        }
+    }
+
+    public func directionLabel(_ direction: LibrarySortDirection) -> String {
+        switch self {
+        case .title, .artist, .album, .fileName:
+            return direction == .ascending ? "A → Z" : "Z → A"
+        case .addedAt, .modifiedAt, .year:
+            return direction == .ascending ? "旧 → 新" : "新 → 旧"
+        case .duration:
+            return direction == .ascending ? "短 → 长" : "长 → 短"
+        case .fileSize:
+            return direction == .ascending ? "小 → 大" : "大 → 小"
+        case .audioSpec:
+            return direction == .ascending ? "标准 → 高解析" : "高解析 → 标准"
+        case .playCount, .trackCount, .albumCount:
+            return direction == .ascending ? "少 → 多" : "多 → 少"
+        }
+    }
+
+    public func supportsAlphabetIndex(for context: LibrarySortContext) -> Bool {
+        switch context {
+        case .tracks:
+            return self == .title || self == .artist || self == .album || self == .fileName
+        case .albums:
+            return self == .title || self == .artist
+        case .artists:
+            return self == .title
+        }
+    }
+
+    public func alphabetIndexFieldBadge(for context: LibrarySortContext) -> String {
+        switch self {
+        case .artist: return "艺人"
+        case .album: return "专辑"
+        case .fileName: return "文件"
+        default:
+            switch context {
+            case .tracks: return "歌名"
+            case .albums: return "专辑"
+            case .artists: return "艺人"
+            }
+        }
+    }
+}
+
+/// Orthogonal sort specification combining field and explicit ascending/descending direction.
+public struct LibrarySortSpec: Codable, Sendable, Equatable, Hashable {
+    public var field: LibrarySortField
+    public var direction: LibrarySortDirection
+
+    public init(field: LibrarySortField, direction: LibrarySortDirection? = nil) {
+        self.field = field
+        self.direction = direction ?? field.defaultDirection
+    }
+
+    public static func defaultSpec(for context: LibrarySortContext) -> LibrarySortSpec {
+        switch context {
+        case .tracks: return LibrarySortSpec(field: .addedAt, direction: .descending)
+        case .albums: return LibrarySortSpec(field: .addedAt, direction: .descending)
+        case .artists: return LibrarySortSpec(field: .title, direction: .ascending)
+        }
+    }
+
+    public func toggledDirection() -> LibrarySortSpec {
+        LibrarySortSpec(field: field, direction: direction.toggled)
+    }
+
+    public func supportsAlphabetIndex(for context: LibrarySortContext) -> Bool {
+        field.supportsAlphabetIndex(for: context)
+    }
+
+    public func alphabetIndexFieldBadge(for context: LibrarySortContext) -> String {
+        field.alphabetIndexFieldBadge(for: context)
+    }
+
+    public var signature: String {
+        "\(field.rawValue):\(direction.rawValue)"
+    }
+}
+
+/// Independent per-view sort preferences persisted across app launches.
+public struct PerViewLibrarySortPreferences: Codable, Sendable, Equatable, Hashable {
+    public var tracks: LibrarySortSpec
+    public var albums: LibrarySortSpec
+    public var artists: LibrarySortSpec
+
+    public init(
+        tracks: LibrarySortSpec = .defaultSpec(for: .tracks),
+        albums: LibrarySortSpec = .defaultSpec(for: .albums),
+        artists: LibrarySortSpec = .defaultSpec(for: .artists)
+    ) {
+        self.tracks = tracks
+        self.albums = albums
+        self.artists = artists
+    }
+
+    public subscript(_ context: LibrarySortContext) -> LibrarySortSpec {
+        get {
+            switch context {
+            case .tracks: return tracks
+            case .albums: return albums
+            case .artists: return artists
+            }
+        }
+        set {
+            switch context {
+            case .tracks: tracks = newValue
+            case .albums: albums = newValue
+            case .artists: artists = newValue
+            }
+        }
+    }
 }
 
 public enum LibrarySortOrder: String, CaseIterable, Sendable, Identifiable {
@@ -243,6 +467,75 @@ public enum LibrarySortOrder: String, CaseIterable, Sendable, Identifiable {
     case titleAsc = "名称 A–Z"
     case artistAsc = "艺术家"
     public var id: String { rawValue }
+
+    /// Converts legacy 4-way sort order to its corresponding `LibrarySortSpec`.
+    public func toSortSpec(for context: LibrarySortContext) -> LibrarySortSpec {
+        switch context {
+        case .tracks, .albums:
+            switch self {
+            case .defaultOrder: return LibrarySortSpec(field: .addedAt, direction: .descending)
+            case .titleAsc: return LibrarySortSpec(field: .title, direction: .ascending)
+            case .artistAsc: return LibrarySortSpec(field: .artist, direction: .ascending)
+            case .yearDesc: return LibrarySortSpec(field: .year, direction: .descending)
+            }
+        case .artists:
+            switch self {
+            case .defaultOrder: return LibrarySortSpec(field: .trackCount, direction: .descending)
+            case .titleAsc: return LibrarySortSpec(field: .title, direction: .ascending)
+            case .artistAsc: return LibrarySortSpec(field: .albumCount, direction: .descending)
+            case .yearDesc: return LibrarySortSpec(field: .year, direction: .descending)
+            }
+        }
+    }
+
+    /// Context-aware display title so All Tracks, Albums, and Artists each offer 4 distinct, clear orders.
+    public func label(for context: LibrarySortContext) -> String {
+        switch context {
+        case .tracks:
+            switch self {
+            case .defaultOrder: return "最近添加"
+            case .titleAsc: return "歌曲名 A–Z"
+            case .artistAsc: return "艺术家 A–Z"
+            case .yearDesc: return "发行年份"
+            }
+        case .albums:
+            switch self {
+            case .defaultOrder: return "最近添加"
+            case .titleAsc: return "专辑名 A–Z"
+            case .artistAsc: return "艺术家 A–Z"
+            case .yearDesc: return "发行年份"
+            }
+        case .artists:
+            switch self {
+            case .defaultOrder: return "曲目最多"
+            case .titleAsc: return "名称 A–Z"
+            case .artistAsc: return "专辑最多"
+            case .yearDesc: return "最新作品"
+            }
+        }
+    }
+
+    /// Whether the horizontal A–Z jump bar & keyboard direct jump apply in this context and sort mode.
+    public func supportsAlphabetIndex(for context: LibrarySortContext) -> Bool {
+        switch context {
+        case .tracks, .albums:
+            return self == .titleAsc || self == .artistAsc
+        case .artists:
+            return self == .titleAsc
+        }
+    }
+
+    /// Short badge describing which field is currently indexed by the A–Z jump bar.
+    public func alphabetIndexFieldBadge(for context: LibrarySortContext) -> String {
+        switch context {
+        case .tracks:
+            return self == .artistAsc ? "艺人" : "歌名"
+        case .albums:
+            return self == .artistAsc ? "艺人" : "专辑"
+        case .artists:
+            return "艺人"
+        }
+    }
 }
 
 public struct LibraryQueryFilter: Equatable, Sendable {
@@ -272,8 +565,10 @@ public struct LibraryQueryFilter: Equatable, Sendable {
         self.includedRemoteSourceIds = includedRemoteSourceIds
     }
 
+    /// True ONLY when an actual narrowing filter (source scope or audio spec) is active;
+    /// sorting is strictly orthogonal and never illuminates the filter funnel indicator.
     public var hasActiveFilters: Bool {
-        sourceScope != .all || specFilter != .all || sortOrder != .defaultOrder
+        sourceScope != .all || specFilter != .all
     }
 
     public func matchesTrack(_ t: TrackRecord) -> Bool {
@@ -287,7 +582,7 @@ public struct LibraryQueryFilter: Equatable, Sendable {
             }
         }
 
-        // 2. Source Scope (Roon Focus: All / Local Only / Specific Source)
+        // 2. Source Scope (All / Local Only / Specific Source)
         switch sourceScope {
         case .all: break
         case .localOnly:
@@ -313,6 +608,9 @@ public struct LibraryQueryFilter: Equatable, Sendable {
         case .wavApe:
             let f = t.format.uppercased()
             if f != "WAV" && f != "APE" && f != "AIFF" { return false }
+        case .dsd:
+            let f = t.format.uppercased()
+            if f != "DSF" && f != "DFF" { return false }
         }
         return true
     }
@@ -321,18 +619,24 @@ public struct LibraryQueryFilter: Equatable, Sendable {
 public enum LibraryGenreNormalizer {
     public static func normalize(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return "流行" }
+        guard !s.isEmpty else { return "" }
         let lower = s.lowercased()
+        if lower == "unknown" || lower == "none" || lower == "n/a" || lower == "album" || lower == "未知" {
+            return ""
+        }
         if lower.contains("mandopop") || lower.contains("cantopop") || lower.contains("c-pop") || lower.contains("华语") || lower.contains("国语") || lower.contains("粤语") {
             return "华语流行"
         }
         if lower.contains("rock") || lower.contains("punk") || lower.contains("metal") || lower.contains("alternative") || lower.contains("britpop") || lower.contains("摇滚") || lower.contains("朋克") {
             return "摇滚"
         }
+        if lower.contains("country") || lower.contains("乡村") {
+            return "乡村"
+        }
         if lower.contains("jazz") || lower.contains("blues") || lower.contains("bossa") || lower.contains("爵士") || lower.contains("蓝调") {
             return "爵士"
         }
-        if lower.contains("folk") || lower.contains("acoustic") || lower.contains("singer") || lower.contains("民谣") || lower.contains("原声") {
+        if lower.contains("folk") || lower.contains("acoustic") || lower.contains("singer") || lower.contains("民谣") {
             return "民谣"
         }
         if lower.contains("classical") || lower.contains("symphony") || lower.contains("orchestra") || lower.contains("古典") || lower.contains("交响") {
@@ -362,6 +666,8 @@ public struct ArtistSummary: Identifiable, Sendable, Equatable, Hashable {
     public let sampleArtworkKey: String
     public let sampleFilePath: String
     public let sampleRemoteURL: String?
+    public let latestYear: Int
+    public let latestAddedAt: Double
 
     public init(
         name: String,
@@ -369,7 +675,9 @@ public struct ArtistSummary: Identifiable, Sendable, Equatable, Hashable {
         albumCount: Int,
         sampleArtworkKey: String,
         sampleFilePath: String = "",
-        sampleRemoteURL: String? = nil
+        sampleRemoteURL: String? = nil,
+        latestYear: Int = 0,
+        latestAddedAt: Double = 0
     ) {
         self.name = name
         self.trackCount = trackCount
@@ -377,6 +685,8 @@ public struct ArtistSummary: Identifiable, Sendable, Equatable, Hashable {
         self.sampleArtworkKey = sampleArtworkKey
         self.sampleFilePath = sampleFilePath
         self.sampleRemoteURL = sampleRemoteURL
+        self.latestYear = latestYear
+        self.latestAddedAt = latestAddedAt
     }
 }
 

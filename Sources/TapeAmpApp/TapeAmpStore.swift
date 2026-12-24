@@ -145,6 +145,11 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var artists: [ArtistSummary] = []
     @Published public var playHistory: [PlayHistoryEntry] = []
     @Published public var libraryDataRevision: UInt64 = 0
+    @Published public var librarySortRevision: UInt64 = 0
+    @Published public var sortPreferences: PerViewLibrarySortPreferences = PerViewLibrarySortPreferences()
+    @Published public private(set) var appliedSortPreferences: PerViewLibrarySortPreferences = PerViewLibrarySortPreferences()
+    @Published public private(set) var appliedSortOrder: LibrarySortOrder = .defaultOrder
+    public private(set) var libraryContentRevision: UInt64 = 0
     @Published public var playlists: [PlaylistRecord] = []
     @Published public var smartPlaylists: [SmartPlaylistRecord] = []
     @Published public var watchedFolders: [String] = []
@@ -362,6 +367,7 @@ public final class TapeAmpStore: ObservableObject {
     private var libraryDataVersion: UInt64 = 0
     private var trackReloadGeneration: UInt64 = 0
     private var lastLoadedTracksKey: String = ""
+    private var latestPlaybackGeneration: UInt64 = 0
 
     /// True ONLY when UI animation loops (Walkman 3D CADisplayLink / VU / Spectrum) are allowed to tick.
     /// Strictly enforces Energy Hard Rule #1: 0 Hz when occluded, minimized, hidden, or paused!
@@ -509,6 +515,11 @@ public final class TapeAmpStore: ObservableObject {
         if UserDefaults.standard.object(forKey: "com.tapeamp.autoSwitchEQByDevice") != nil {
             self.autoSwitchEQByDevice = UserDefaults.standard.bool(forKey: "com.tapeamp.autoSwitchEQByDevice")
         }
+        if let rawSortPrefs = UserDefaults.standard.data(forKey: "com.tapeamp.perViewSortPreferences"),
+           let restoredSort = try? JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: rawSortPrefs) {
+            self.sortPreferences = restoredSort
+            self.appliedSortPreferences = restoredSort
+        }
         if let rawDSP = UserDefaults.standard.data(forKey: "com.tapeamp.dspConfig"),
            let restoredDSP = try? JSONDecoder().decode(DSPConfiguration.self, from: rawDSP) {
             self.dspConfig = restoredDSP
@@ -605,6 +616,12 @@ public final class TapeAmpStore: ObservableObject {
         audioEngine.onStatusUpdate = { [weak self] update in
             Task { @MainActor in
                 guard let self else { return }
+                if update.generation > 0 {
+                    if update.generation < self.latestPlaybackGeneration {
+                        return
+                    }
+                    self.latestPlaybackGeneration = update.generation
+                }
                 let stateChanged = (self.playbackState != update.state)
                 if stateChanged {
                     self.playbackState = update.state
@@ -825,7 +842,7 @@ public final class TapeAmpStore: ObservableObject {
         )
     }
 
-    public func refreshLibraryState() {
+    public func refreshLibraryState(isFilterOrSortChange: Bool = false) {
         syncFilterOnlineSources()
         libraryRefreshGeneration &+= 1
         libraryDataVersion &+= 1
@@ -833,9 +850,10 @@ public final class TapeAmpStore: ObservableObject {
         let gen = libraryRefreshGeneration
         let db = self.database
         let filter = self.libraryFilter
+        let sortPrefs = self.sortPreferences
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let snap = db.fetchLibraryRefreshSnapshot(filter: filter)
+            let snap = db.fetchLibraryRefreshSnapshot(filter: filter, sortPreferences: sortPrefs)
             await MainActor.run { [weak self] in
                 guard let self, self.libraryRefreshGeneration == gen else { return }
                 self.watchedFolders = snap.watchedFolders
@@ -848,7 +866,13 @@ public final class TapeAmpStore: ObservableObject {
                 self.playHistory = snap.playHistory
                 self.folderTrees = snap.folderTrees
                 self.allFilteredTracks = snap.filteredTracks
+                self.appliedSortOrder = filter.sortOrder
+                self.appliedSortPreferences = sortPrefs
                 self.libraryDataRevision &+= 1
+                self.libraryContentRevision &+= 1
+                if isFilterOrSortChange {
+                    self.librarySortRevision &+= 1
+                }
                 self.reloadTracksForCurrentDestination(force: true)
             }
         }
@@ -888,37 +912,218 @@ public final class TapeAmpStore: ObservableObject {
         }
     }
 
+    // MARK: - Per-View Bidirectional Sorting (0-SQLite Instant Re-Sort + Persistence)
+
+    public func activeSortSpec(for context: LibrarySortContext) -> LibrarySortSpec {
+        sortPreferences[context]
+    }
+
+    public func appliedSortSpec(for context: LibrarySortContext) -> LibrarySortSpec {
+        appliedSortPreferences[context]
+    }
+
+    /// Selects a sort field for the given view; clicking the already-active field flips ascending <-> descending.
+    public func setSortField(_ field: LibrarySortField, for context: LibrarySortContext) {
+        let current = sortPreferences[context]
+        let next: LibrarySortSpec = (current.field == field)
+            ? current.toggledDirection()
+            : LibrarySortSpec(field: field, direction: field.defaultDirection)
+        applySortSpec(next, for: context)
+    }
+
+    /// Explicitly sets ascending or descending direction for the active sort field in `context`.
+    public func setSortDirection(_ direction: LibrarySortDirection, for context: LibrarySortContext) {
+        let current = sortPreferences[context]
+        guard current.direction != direction else { return }
+        applySortSpec(LibrarySortSpec(field: current.field, direction: direction), for: context)
+    }
+
+    /// One-click direction flip (`↑` <-> `↓`) for the current view's active sort field.
+    public func toggleSortDirection(for context: LibrarySortContext) {
+        applySortSpec(sortPreferences[context].toggledDirection(), for: context)
+    }
+
+    /// One-click A–Z alphabetical index toggle pill.
+    public func toggleAlphabetSort(for context: LibrarySortContext) {
+        let current = sortPreferences[context]
+        if current.supportsAlphabetIndex(for: context) {
+            let fallback: LibrarySortSpec = (context == .artists)
+                ? LibrarySortSpec(field: .trackCount, direction: .descending)
+                : LibrarySortSpec(field: .addedAt, direction: .descending)
+            applySortSpec(fallback, for: context)
+        } else {
+            applySortSpec(LibrarySortSpec(field: .title, direction: .ascending), for: context)
+        }
+    }
+
+    public func resetSort(for context: LibrarySortContext) {
+        applySortSpec(.defaultSpec(for: context), for: context)
+    }
+
+    private func persistSortPreferences() {
+        if let encoded = try? JSONEncoder().encode(sortPreferences) {
+            UserDefaults.standard.set(encoded, forKey: "com.tapeamp.perViewSortPreferences")
+        }
+    }
+
+    private func applySortSpec(_ spec: LibrarySortSpec, for context: LibrarySortContext) {
+        guard sortPreferences[context] != spec else { return }
+        sortPreferences[context] = spec
+        persistSortPreferences()
+
+        libraryRefreshGeneration &+= 1
+        trackReloadGeneration &+= 1
+        let gen = libraryRefreshGeneration
+        let dest = destination
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch context {
+        case .artists:
+            if artists.count <= 2000 {
+                self.artists = LibrarySorter.sortArtists(artists, by: spec)
+                self.appliedSortPreferences.artists = spec
+                self.libraryDataVersion &+= 1
+                self.libraryDataRevision &+= 1
+                self.librarySortRevision &+= 1
+                return
+            }
+            let curArtists = artists
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sorted = LibrarySorter.sortArtists(curArtists, by: spec)
+                await MainActor.run { [weak self] in
+                    guard let self, self.libraryRefreshGeneration == gen else { return }
+                    self.artists = sorted
+                    self.appliedSortPreferences.artists = spec
+                    self.libraryDataVersion &+= 1
+                    self.libraryDataRevision &+= 1
+                    self.librarySortRevision &+= 1
+                }
+            }
+
+        case .albums:
+            let curAlbums = albums
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sorted = LibrarySorter.sortAlbums(curAlbums, by: spec)
+                await MainActor.run { [weak self] in
+                    guard let self, self.libraryRefreshGeneration == gen else { return }
+                    self.albums = sorted
+                    self.appliedSortPreferences.albums = spec
+                    self.libraryDataVersion &+= 1
+                    self.libraryDataRevision &+= 1
+                    self.librarySortRevision &+= 1
+                }
+            }
+
+        case .tracks:
+            let curAllTracks = allFilteredTracks
+            let curTracks = tracks
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sortedAll = LibrarySorter.sortTracks(curAllTracks, by: spec)
+                let sortedActive: [TrackRecord]?
+                if !q.isEmpty || dest == .favorites {
+                    sortedActive = LibrarySorter.sortTracks(curTracks, by: spec)
+                } else if dest == .allTracks {
+                    sortedActive = sortedAll
+                } else {
+                    sortedActive = nil
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.libraryRefreshGeneration == gen else { return }
+                    self.libraryDataVersion &+= 1
+                    self.allFilteredTracks = sortedAll
+                    if let sortedActive {
+                        self.tracks = sortedActive
+                        if q.isEmpty && dest == .allTracks {
+                            self.lastLoadedTracksKey = "\(self.libraryDataVersion)|allTracks|\(spec.signature)"
+                        } else {
+                            self.lastLoadedTracksKey = "\(self.libraryDataVersion)|\(dest)|\(q)|\(self.libraryFilter.genre ?? "")|\(self.libraryFilter.sourceScope)|\(self.libraryFilter.specFilter.rawValue)|\(spec.signature)|\(self.libraryFilter.hideOfflineRemote)"
+                        }
+                    }
+                    self.appliedSortPreferences.tracks = spec
+                    self.libraryDataRevision &+= 1
+                    self.librarySortRevision &+= 1
+                }
+            }
+        }
+    }
+
     public func applyLibraryFilter(_ mutate: (inout LibraryQueryFilter) -> Void) {
+        let previous = libraryFilter
         mutate(&libraryFilter)
-        refreshLibraryState()
+        guard libraryFilter != previous else { return }
+
+        var prevNormalized = previous
+        prevNormalized.sortOrder = libraryFilter.sortOrder
+        let isSortOnlyChange = (prevNormalized == libraryFilter) && (previous.sortOrder != libraryFilter.sortOrder)
+
+        // Legacy compatibility path when caller mutates `libraryFilter.sortOrder` directly (e.g. Winamp ML)
+        if isSortOnlyChange {
+            let ctx: LibrarySortContext
+            switch destination {
+            case .albums: ctx = .albums
+            case .artists: ctx = .artists
+            default: ctx = .tracks
+            }
+            appliedSortOrder = libraryFilter.sortOrder
+            applySortSpec(libraryFilter.sortOrder.toSortSpec(for: ctx), for: ctx)
+            return
+        }
+
+        // Fast filtered projection path (skips playlists/stats/folderTrees/playHistory SQL queries!)
+        syncFilterOnlineSources()
+        libraryRefreshGeneration &+= 1
+        libraryDataVersion &+= 1
+        lastLoadedTracksKey = ""
+        let gen = libraryRefreshGeneration
+        let db = self.database
+        let filter = self.libraryFilter
+        let sortPrefs = self.sortPreferences
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let proj = db.fetchFilteredLibraryProjection(filter: filter, sortPreferences: sortPrefs)
+            await MainActor.run { [weak self] in
+                guard let self, self.libraryRefreshGeneration == gen else { return }
+                self.availableGenres = proj.availableGenres
+                self.albums = proj.albums
+                self.artists = proj.artists
+                self.allFilteredTracks = proj.filteredTracks
+                self.appliedSortOrder = filter.sortOrder
+                self.appliedSortPreferences = sortPrefs
+                self.libraryDataRevision &+= 1
+                self.libraryContentRevision &+= 1
+                self.librarySortRevision &+= 1
+                self.reloadTracksForCurrentDestination(force: true)
+            }
+        }
     }
 
     public func resetLibraryFilter() {
-        libraryFilter.genre = nil
-        libraryFilter.sourceScope = .all
-        libraryFilter.specFilter = .all
-        libraryFilter.sortOrder = .defaultOrder
-        refreshLibraryState()
+        applyLibraryFilter { filter in
+            filter.genre = nil
+            filter.sourceScope = .all
+            filter.specFilter = .all
+        }
     }
 
     public func reloadTracksForCurrentDestination(force: Bool = false) {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = destination
+        let trackSort = sortPreferences.tracks
         // Clicking 专辑 / 艺术家 / 历史播放 does NOT need to query track rows in SQLite!
         if q.isEmpty && (dest == .albums || dest == .artists || dest == .playHistory) {
             return
         }
         // Clicking 全部歌曲 with empty search instantly uses pre-computed single-pass `allFilteredTracks` (0ms SQLite!)
         if q.isEmpty && dest == .allTracks && !allFilteredTracks.isEmpty {
-            let cacheKey = "\(libraryDataVersion)|allTracks"
-            if lastLoadedTracksKey != cacheKey {
+            let cacheKey = "\(libraryDataVersion)|allTracks|\(trackSort.signature)"
+            if force || lastLoadedTracksKey != cacheKey {
                 lastLoadedTracksKey = cacheKey
                 tracks = allFilteredTracks
             }
             return
         }
 
-        let cacheKey = "\(libraryDataVersion)|\(dest)|\(q)|\(libraryFilter.genre ?? "")|\(libraryFilter.sourceScope)|\(libraryFilter.specFilter.rawValue)|\(libraryFilter.sortOrder.rawValue)|\(libraryFilter.hideOfflineRemote)"
+        let cacheKey = "\(libraryDataVersion)|\(dest)|\(q)|\(libraryFilter.genre ?? "")|\(libraryFilter.sourceScope)|\(libraryFilter.specFilter.rawValue)|\(trackSort.signature)|\(libraryFilter.hideOfflineRemote)"
         if !force && cacheKey == lastLoadedTracksKey && !tracks.isEmpty {
             return
         }
@@ -932,13 +1137,15 @@ public final class TapeAmpStore: ObservableObject {
         Task.detached(priority: .userInitiated) { [weak self] in
             let loaded: [TrackRecord]
             if !q.isEmpty {
-                loaded = db.searchTracks(query: q).filter { filter.matchesTrack($0) }
+                let matched = db.searchTracks(query: q).filter { filter.matchesTrack($0) }
+                loaded = LibrarySorter.sortTracks(matched, by: trackSort)
             } else {
                 switch dest {
                 case .albums, .artists, .allTracks:
-                    loaded = db.fetchTracks(filter: filter)
+                    loaded = db.fetchTracks(filter: filter, sortSpec: trackSort)
                 case .favorites:
-                    loaded = db.fetchFavorites().filter { filter.matchesTrack($0) }
+                    let favs = db.fetchFavorites().filter { filter.matchesTrack($0) }
+                    loaded = LibrarySorter.sortTracks(favs, by: trackSort)
                 case .playHistory:
                     loaded = []
                 case .localFolder(let rootPath):
@@ -959,6 +1166,7 @@ public final class TapeAmpStore: ObservableObject {
                 guard let self, self.trackReloadGeneration == gen else { return }
                 self.lastLoadedTracksKey = cacheKey
                 self.tracks = loaded
+                self.librarySortRevision &+= 1
             }
         }
     }
@@ -1152,12 +1360,27 @@ public final class TapeAmpStore: ObservableObject {
         startPlayingCurrentTrack(track)
     }
 
+    private var playAlbumRequestGeneration: UInt64 = 0
+
     /// Plays an entire album (used by Walkman / CD / Game Boy Rack & Album Wall); triggers hardware swap when active!
-    public func playAlbum(_ album: AlbumSummary, triggerTapeSwap: Bool = true) {
-        let albumTracks = database.fetchTracks(album: album.album, albumArtist: album.albumArtist)
-        guard let first = albumTracks.first else { return }
+    /// Fetches album tracks off the main thread so rapid clicks never block UI responsiveness.
+    public func playAlbum(_ album: AlbumSummary, shuffled: Bool = false, triggerTapeSwap: Bool = true) {
+        playAlbumRequestGeneration &+= 1
+        let gen = playAlbumRequestGeneration
+        let db = self.database
+        let albumName = album.album
+        let albumArtist = album.albumArtist
         let isSwapSkin = isHardwareSwapSkin(activeSkin)
-        playTrack(first, inQueue: albumTracks, triggerTapeSwap: triggerTapeSwap && isSwapSkin)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let fetched = db.fetchTracks(album: albumName, albumArtist: albumArtist)
+            let queue = shuffled ? fetched.shuffled() : fetched
+            guard let first = queue.first else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.playAlbumRequestGeneration == gen else { return }
+                self.playTrack(first, inQueue: queue, triggerTapeSwap: triggerTapeSwap && isSwapSkin)
+            }
+        }
     }
 
     public func playRemoteEntry(_ entry: RemoteEntry, source: RemoteSourceConfig, siblings: [RemoteEntry]) {
@@ -1572,6 +1795,7 @@ public final class TapeAmpStore: ObservableObject {
             )
         }
         libraryDataRevision &+= 1
+        libraryContentRevision &+= 1
         refreshLibraryState()
     }
 

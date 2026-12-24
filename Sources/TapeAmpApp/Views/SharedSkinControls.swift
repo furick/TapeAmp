@@ -1164,58 +1164,6 @@ public struct SkinSwitcherPopoverView: View {
 
             Divider().opacity(0.3)
 
-            // Switchable Dock Icon Picker
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Dock 应用图标")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 6)
-
-                HStack(spacing: 8) {
-                    ForEach(AppIconStyle.allCases) { iconStyle in
-                        let selected = store.appIconStyle == iconStyle
-                        Button(action: {
-                            store.appIconStyle = iconStyle
-                        }) {
-                            VStack(spacing: 4) {
-                                Group {
-                                    if let img = iconStyle.loadNSImage() {
-                                        Image(nsImage: img)
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fit)
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .fill(iconStyle == .industrialSilver ? Color.gray.opacity(0.35) : Color.orange.opacity(0.4))
-                                            .overlay(Image(systemName: "recordingtape").foregroundColor(.white))
-                                    }
-                                }
-                                .frame(width: 38, height: 38)
-                                .shadow(color: .black.opacity(0.28), radius: 3, y: 1.5)
-
-                                Text(iconStyle.rawValue)
-                                    .font(.system(size: 10, weight: selected ? .bold : .medium))
-                                    .foregroundColor(selected ? palette.accent : .primary)
-                                Text(iconStyle.subtitle)
-                                    .font(.system(size: 8.5))
-                                    .foregroundColor(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(selected ? palette.accent.opacity(0.14) : Color.primary.opacity(0.04))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(selected ? palette.accent.opacity(0.65) : Color.clear, lineWidth: 1.2)
-                            )
-                            .cornerRadius(9)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.horizontal, 4)
-
-            Divider().opacity(0.3)
-
             HStack {
                 Button("极简迷你模式") {
                     store.showSkinPopover = false

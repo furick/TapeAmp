@@ -91,15 +91,7 @@ public struct DeckCommandBus {
     }
 
     public func playAlbum(_ album: AlbumSummary, shuffled: Bool = false, triggerSwap: Bool = true) {
-        if !shuffled {
-            store.playAlbum(album, triggerTapeSwap: triggerSwap)
-            return
-        }
-        let albumTracks = store.database.fetchTracks(album: album.album, albumArtist: album.albumArtist)
-        let queue = albumTracks.shuffled()
-        guard let first = queue.first else { return }
-        let isSwapSkin = SkinRegistry.shared.descriptor(for: store.activeSkin).supportsPhysicalMediaSwap
-        store.playTrack(first, inQueue: queue, triggerTapeSwap: triggerSwap && isSwapSkin)
+        store.playAlbum(album, shuffled: shuffled, triggerTapeSwap: triggerSwap)
     }
 
     // MARK: - Modes & Toggles

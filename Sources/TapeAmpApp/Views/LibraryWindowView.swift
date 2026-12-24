@@ -27,6 +27,7 @@ public struct LibraryWindowView: View {
 
     @StateObject private var session = LibrarySessionController()
     @State private var showSkinPopover: Bool = false
+    @State private var showSortPopover: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     public init(store: TapeAmpStore, presentation: LibraryPresentationMode = .modernMainWindow) {
@@ -38,11 +39,14 @@ public struct LibraryWindowView: View {
         let destination: SidebarDestination
         let searchQuery: String
         let libraryDataRevision: UInt64
+        let librarySortRevision: UInt64
+        let sortPreferences: PerViewLibrarySortPreferences
         let tracksCount: Int
         let firstTrackID: String?
         let lastTrackID: String?
         let allFilteredCount: Int
         let firstAllFilteredID: String?
+        let lastAllFilteredID: String?
         let albumsCount: Int
         let firstAlbumID: String?
         let lastAlbumID: String?
@@ -60,11 +64,14 @@ public struct LibraryWindowView: View {
             destination: store.destination,
             searchQuery: store.searchQuery,
             libraryDataRevision: store.libraryDataRevision,
+            librarySortRevision: store.librarySortRevision,
+            sortPreferences: store.appliedSortPreferences,
             tracksCount: store.tracks.count,
             firstTrackID: store.tracks.first?.id,
             lastTrackID: store.tracks.last?.id,
             allFilteredCount: store.allFilteredTracks.count,
             firstAllFilteredID: store.allFilteredTracks.first?.id,
+            lastAllFilteredID: store.allFilteredTracks.last?.id,
             albumsCount: store.albums.count,
             firstAlbumID: store.albums.first?.id,
             lastAlbumID: store.albums.last?.id,
@@ -76,6 +83,29 @@ public struct LibraryWindowView: View {
             lastHistoryID: store.playHistory.last?.id,
             totalDurationSeconds: store.stats.totalDurationSeconds
         )
+    }
+
+    private var currentSortContext: LibrarySortContext {
+        switch store.destination {
+        case .albums: return .albums
+        case .artists: return .artists
+        default: return .tracks
+        }
+    }
+
+    private var showsFilterAndSortControls: Bool {
+        switch store.destination {
+        case .allTracks:
+            return true
+        case .albums:
+            return session.selectedAlbum == nil
+        case .artists:
+            // In desktop Master-Detail (`!attachedHardwareWing`), keep strip visible while browsing artists;
+            // in compact hardware wing, show strip on the artist index grid.
+            return presentation != .attachedHardwareWing || session.selectedArtist == nil
+        default:
+            return false
+        }
     }
 
     private var effectiveColorScheme: ColorScheme {
@@ -167,7 +197,7 @@ public struct LibraryWindowView: View {
                             topHeaderView
                         }
 
-                        if (store.destination == .albums || store.destination == .allTracks) && session.selectedAlbum == nil {
+                        if showsFilterAndSortControls {
                             genreAndFocusStrip
                         }
 
@@ -215,6 +245,12 @@ public struct LibraryWindowView: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .background(keyboardShortcutsLayer)
+        .background(
+            MouseBackForwardNavigationMonitor(
+                onBack: { session.goBack() },
+                onForward: { session.goForward() }
+            )
+        )
         .onAppear {
             session.syncWithStore(store)
         }
@@ -229,6 +265,9 @@ public struct LibraryWindowView: View {
                 isSearchFocused = true
             }
         }
+        .onChange(of: store.destination) { _, _ in
+            showSortPopover = false
+        }
         .onChange(of: store.librarySkinPopoverToggleToken) { _, _ in
             guard presentation == .modernMainWindow else { return }
             if store.showImmersiveView {
@@ -237,6 +276,7 @@ public struct LibraryWindowView: View {
                 showSkinPopover.toggle()
             }
             store.showFilterPopover = false
+            showSortPopover = false
         }
         .alert("重命名歌单", isPresented: $session.isRenamePlaylistPresented) {
             TextField("歌单名称", text: $session.renamePlaylistDraft)
@@ -268,8 +308,9 @@ public struct LibraryWindowView: View {
     private var keyboardShortcutsLayer: some View {
         Group {
             Button("") {
-                if showSkinPopover || store.showFilterPopover || store.showSkinPopover {
+                if showSkinPopover || showSortPopover || store.showFilterPopover || store.showSkinPopover {
                     showSkinPopover = false
+                    showSortPopover = false
                     store.showSkinPopover = false
                     store.showFilterPopover = false
                 } else if presentation == .modernMainWindow && store.activeRightPanel != nil {
@@ -282,13 +323,31 @@ public struct LibraryWindowView: View {
                     }
                 } else if !store.selectedTrackIDs.isEmpty {
                     store.clearTrackSelection()
-                } else if session.isDrilledDown {
-                    session.clearDrillDown()
+                } else if session.selectedArtistAlbum != nil {
+                    session.closeArtistAlbum()
+                } else if session.selectedAlbum != nil {
+                    session.selectAlbum(nil)
+                } else if presentation == .attachedHardwareWing && session.selectedArtist != nil {
+                    session.selectArtist(nil)
                 } else if presentation == .attachedHardwareWing && store.isHardwareLibraryExpanded {
                     store.commandBus.closeLibrary()
                 }
             }
             .keyboardShortcut(.escape, modifiers: [])
+
+            Button("") {
+                if !(presentation == .modernMainWindow && store.showImmersiveView) {
+                    session.goBack()
+                }
+            }
+            .keyboardShortcut("[", modifiers: .command)
+
+            Button("") {
+                if !(presentation == .modernMainWindow && store.showImmersiveView) {
+                    session.goForward()
+                }
+            }
+            .keyboardShortcut("]", modifiers: .command)
 
             Button("") {
                 if !isSearchFocused && !(presentation == .modernMainWindow && store.showImmersiveView) {
@@ -566,7 +625,7 @@ public struct LibraryWindowView: View {
         switch store.destination {
         case .allTracks: return "全部歌曲"
         case .albums: return session.selectedAlbum?.album ?? "专辑"
-        case .artists: return session.selectedArtist?.name ?? "艺术家"
+        case .artists: return presentation == .attachedHardwareWing ? (session.selectedArtist?.name ?? "艺术家") : "艺术家"
         case .favorites: return "红心收藏"
         case .playHistory: return "历史播放"
         case .localFolder(let path):
@@ -587,39 +646,91 @@ public struct LibraryWindowView: View {
         }
     }
 
+    private var activeFilteredCountBadge: String? {
+        let isFiltered = store.libraryFilter.genre != nil
+            || store.libraryFilter.sourceScope != .all
+            || store.libraryFilter.specFilter != .all
+            || !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard isFiltered else { return nil }
+        switch store.destination {
+        case .allTracks:
+            return "\(session.visibleTracks.count) 首"
+        case .albums where session.selectedAlbum == nil:
+            return "\(session.filteredAlbums.count) 张"
+        case .artists:
+            return "\(session.filteredArtists.count) 位"
+        default:
+            return nil
+        }
+    }
+
     private var topHeaderView: some View {
         HStack(spacing: 10) {
+            // Global Back / Forward Navigation History (`< >` + `⌘[` / `⌘]` + Mouse Side Buttons)
+            HStack(spacing: 2) {
+                LibraryHeaderNavButton(
+                    systemName: "chevron.left",
+                    isEnabled: session.canGoBack,
+                    palette: palette,
+                    helpText: "后退 (⌘[)"
+                ) {
+                    session.goBack()
+                }
+
+                LibraryHeaderNavButton(
+                    systemName: "chevron.right",
+                    isEnabled: session.canGoForward,
+                    palette: palette,
+                    helpText: "前进 (⌘])"
+                ) {
+                    session.goForward()
+                }
+            }
+
             Text(currentHeaderTitle)
                 .font(.system(size: 16, weight: .bold))
                 .foregroundColor(palette.primaryText)
                 .lineLimit(1)
 
+            if let filteredBadge = activeFilteredCountBadge {
+                Text(filteredBadge)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(palette.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(palette.accent.opacity(0.14))
+                    .clipShape(Capsule())
+                    .fixedSize()
+            }
+
             Spacer()
 
-            // Roon Focus Style Filter & Sort Popover Button
-            if (store.destination == .albums || store.destination == .allTracks) && session.selectedAlbum == nil {
+            // Minimalist Filter Icon (Apple Music / Audirvana style — pure audio spec & optional NAS scope, zero clutter!)
+            if showsFilterAndSortControls {
+                let filterActive = store.libraryFilter.hasActiveFilters
                 Button(action: {
                     store.showFilterPopover.toggle()
                     showSkinPopover = false
+                    showSortPopover = false
                 }) {
-                    HStack(spacing: 5) {
-                        if store.libraryFilter.hasActiveFilters {
-                            Circle().fill(palette.accent).frame(width: 6, height: 6)
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: filterActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundColor(filterActive ? palette.accent : palette.secondaryText)
+                            .frame(width: 28, height: 28)
+                            .background(filterActive ? palette.accent.opacity(0.16) : palette.cardSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        if filterActive {
+                            Circle()
+                                .fill(palette.accent)
+                                .frame(width: 6, height: 6)
+                                .offset(x: -3, y: 3)
                         }
-                        Text(activeSourceScopeShortLabel)
-                            .font(.system(size: 11.5, weight: store.libraryFilter.hasActiveFilters ? .semibold : .medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
-                    .background(store.libraryFilter.hasActiveFilters ? palette.accent.opacity(0.16) : palette.cardSurface)
-                    .foregroundColor(store.libraryFilter.hasActiveFilters ? palette.accent : palette.primaryText)
-                    .cornerRadius(8)
-                    .fixedSize()
                 }
                 .buttonStyle(.plain)
+                .help(store.remoteSources.isEmpty ? "按音质规格筛选" : "按音质规格与音源筛选")
                 .popover(isPresented: $store.showFilterPopover, arrowEdge: .bottom) {
                     LibraryFilterPopoverView(store: store, palette: palette)
                 }
@@ -630,7 +741,7 @@ public struct LibraryWindowView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundColor(palette.secondaryText)
-                TextField("搜索歌曲、歌手…", text: $store.searchQuery)
+                TextField("搜索歌曲、歌手或拼音…", text: $store.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(palette.primaryText)
@@ -732,7 +843,8 @@ public struct LibraryWindowView: View {
             }
         }
         .padding(.horizontal, presentation == .attachedHardwareWing ? 16 : 24)
-        .frame(height: presentation == .attachedHardwareWing ? 48 : 54)
+        .padding(.top, presentation == .modernMainWindow ? 8 : 0)
+        .frame(height: presentation == .attachedHardwareWing ? 48 : 58)
         .overlay(Rectangle().fill(palette.border).frame(height: 1), alignment: .bottom)
     }
 
@@ -740,13 +852,35 @@ public struct LibraryWindowView: View {
 
     private var genreAndFocusStrip: some View {
         HStack(spacing: 8) {
+            if presentation == .attachedHardwareWing && (session.canGoBack || session.canGoForward) {
+                HStack(spacing: 2) {
+                    LibraryHeaderNavButton(
+                        systemName: "chevron.left",
+                        isEnabled: session.canGoBack,
+                        palette: palette,
+                        compact: true,
+                        helpText: "后退 (⌘[)"
+                    ) {
+                        session.goBack()
+                    }
+                    LibraryHeaderNavButton(
+                        systemName: "chevron.right",
+                        isEnabled: session.canGoForward,
+                        palette: palette,
+                        compact: true,
+                        helpText: "前进 (⌘])"
+                    ) {
+                        session.goForward()
+                    }
+                }
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     genrePill(title: "全部", isActive: store.libraryFilter.genre == nil) {
                         store.applyLibraryFilter { $0.genre = nil }
                     }
-                    let genres = store.availableGenres.isEmpty ? ["华语流行", "摇滚", "爵士", "民谣"] : store.availableGenres
-                    ForEach(genres, id: \.self) { g in
+                    ForEach(store.availableGenres, id: \.self) { g in
                         genrePill(title: g, isActive: store.libraryFilter.genre == g) {
                             store.applyLibraryFilter { $0.genre = ($0.genre == g ? nil : g) }
                         }
@@ -757,6 +891,88 @@ public struct LibraryWindowView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
+                let activeSort = store.activeSortSpec(for: currentSortContext)
+                let defaultSort = LibrarySortSpec.defaultSpec(for: currentSortContext)
+                let isAZActive = activeSort.supportsAlphabetIndex(for: currentSortContext)
+                let isNonDefaultSort = (activeSort != defaultSort)
+                let azActiveBG = palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent
+                let azActiveFG = palette.isLCDMonochrome ? palette.invertedHighlightText : Color.white
+
+                // Quick 1-click A–Z toggle pill
+                Button(action: {
+                    showSortPopover = false
+                    store.toggleAlphabetSort(for: currentSortContext)
+                }) {
+                    Text(isAZActive && activeSort.direction == .descending ? "Z–A" : "A–Z")
+                        .font(.system(size: presentation == .attachedHardwareWing ? 10 : 11, weight: .bold, design: .rounded))
+                        .padding(.horizontal, presentation == .attachedHardwareWing ? 7.5 : 9)
+                        .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
+                        .background(isAZActive ? azActiveBG : palette.cardSurface)
+                        .foregroundColor(isAZActive ? azActiveFG : palette.secondaryText)
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help(isAZActive ? "关闭字母定位条" : "切换为 A–Z 拼音排序并展开顶部定位条")
+
+                // Two-part Bidirectional Sort Capsule: [ Field Picker ▾ | ↑/↓ 1-Click Flip ]
+                HStack(spacing: 0) {
+                    Button(action: {
+                        showSortPopover.toggle()
+                        store.showFilterPopover = false
+                        showSkinPopover = false
+                    }) {
+                        HStack(spacing: 4) {
+                            Text(activeSort.field.shortLabel(for: currentSortContext))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .opacity(0.75)
+                        }
+                        .font(.system(size: presentation == .attachedHardwareWing ? 10.5 : 11, weight: isNonDefaultSort ? .semibold : .medium))
+                        .padding(.leading, presentation == .attachedHardwareWing ? 8 : 10)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
+                        .foregroundColor(isNonDefaultSort ? palette.accent : palette.secondaryText)
+                        .contentShape(Rectangle())
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .help("选择排序依据（当前：\(activeSort.field.label(for: currentSortContext)) · \(activeSort.field.directionLabel(activeSort.direction))）")
+                    .popover(isPresented: $showSortPopover, arrowEdge: .bottom) {
+                        LibrarySortPopoverView(
+                            store: store,
+                            context: currentSortContext,
+                            palette: palette
+                        ) {
+                            showSortPopover = false
+                        }
+                    }
+
+                    Rectangle()
+                        .fill(isNonDefaultSort ? palette.accent.opacity(0.28) : palette.border)
+                        .frame(width: 1, height: 12)
+
+                    Button(action: {
+                        showSortPopover = false
+                        store.toggleSortDirection(for: currentSortContext)
+                    }) {
+                        Image(systemName: activeSort.direction.iconName)
+                            .font(.system(size: presentation == .attachedHardwareWing ? 9.5 : 10, weight: .bold))
+                            .foregroundColor(isNonDefaultSort ? palette.accent : palette.secondaryText)
+                            .padding(.leading, 6)
+                            .padding(.trailing, presentation == .attachedHardwareWing ? 7.5 : 9)
+                            .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("翻转升降序（当前：\(activeSort.field.directionLabel(activeSort.direction))）")
+                }
+                .background(isNonDefaultSort ? palette.accent.opacity(0.15) : palette.cardSurface)
+                .clipShape(Capsule())
+                .fixedSize()
+
                 if store.libraryFilter.sourceScope != .all {
                     Button(action: { store.applyLibraryFilter { $0.sourceScope = .all } }) {
                         HStack(spacing: 4) {
@@ -768,18 +984,8 @@ public struct LibraryWindowView: View {
                         .padding(.vertical, 4)
                         .background(palette.accent.opacity(0.16))
                         .foregroundColor(palette.accent)
-                        .cornerRadius(12)
-                    }
-                    .buttonStyle(.plain)
-                } else if !store.remoteSources.isEmpty {
-                    Button(action: { store.applyLibraryFilter { $0.sourceScope = .localOnly } }) {
-                        Text("仅看本地")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(palette.cardSurface)
-                            .foregroundColor(palette.secondaryText)
-                            .cornerRadius(12)
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -795,7 +1001,8 @@ public struct LibraryWindowView: View {
                         .padding(.vertical, 4)
                         .background(Color(hex: "#f59e0b").opacity(0.16))
                         .foregroundColor(Color(hex: "#fbbf24"))
-                        .cornerRadius(12)
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -820,7 +1027,8 @@ public struct LibraryWindowView: View {
                 .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
                 .background(isActive ? activeBG : palette.cardSurface)
                 .foregroundColor(isActive ? activeFG : palette.secondaryText)
-                .cornerRadius(12)
+                .clipShape(Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -836,7 +1044,23 @@ public struct LibraryWindowView: View {
             if list.isEmpty && store.watchedFolders.isEmpty && store.remoteSources.isEmpty {
                 emptyOnboardingLibraryView
             } else {
-                TrackListTableView(store: store, tracks: list, palette: palette, compact: compactTables)
+                let tracksSort = store.appliedSortSpec(for: .tracks)
+                let showAlpha = tracksSort.supportsAlphabetIndex(for: .tracks)
+                    && !session.trackAlphabetIndex.sections.isEmpty
+                TrackListTableView(
+                    store: store,
+                    tracks: list,
+                    palette: palette,
+                    compact: compactTables,
+                    alphabetIndex: showAlpha ? session.trackAlphabetIndex : nil,
+                    alphabetFieldBadge: tracksSort.alphabetIndexFieldBadge(for: .tracks),
+                    alphabetDescending: tracksSort.direction == .descending,
+                    activeSortSpec: store.activeSortSpec(for: .tracks),
+                    onSortColumn: { field in
+                        store.setSortField(field, for: .tracks)
+                    },
+                    renderGeneration: session.trackListRenderGeneration
+                )
             }
         case .albums:
             AlbumWallView(store: store, session: session, palette: palette, compact: compactTables)
@@ -875,7 +1099,17 @@ public struct LibraryWindowView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 8)
 
-                TrackListTableView(store: store, tracks: favTracks, palette: palette, compact: compactTables)
+                TrackListTableView(
+                    store: store,
+                    tracks: favTracks,
+                    palette: palette,
+                    compact: compactTables,
+                    activeSortSpec: store.activeSortSpec(for: .tracks),
+                    onSortColumn: { field in
+                        store.setSortField(field, for: .tracks)
+                    },
+                    renderGeneration: session.trackListRenderGeneration
+                )
             }
         case .playHistory:
             PlayHistoryView(store: store, session: session, palette: palette, compact: compactTables)
@@ -1318,5 +1552,35 @@ private struct LibrarySidebarRowButton: View {
         .buttonStyle(.plain)
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct LibraryHeaderNavButton: View {
+    let systemName: String
+    let isEnabled: Bool
+    let palette: SkinPalette
+    var compact: Bool = false
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let side: CGFloat = compact ? 22 : 26
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: compact ? 10 : 11.5, weight: .semibold))
+                .foregroundColor(isEnabled ? (isHovered ? palette.accent : palette.primaryText) : palette.secondaryText.opacity(0.28))
+                .frame(width: side, height: side)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isEnabled && isHovered ? palette.cardSurface : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .onHover { isHovered = $0 }
+        .help(helpText)
     }
 }

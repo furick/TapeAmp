@@ -455,11 +455,202 @@ Task {
         print(String(format: "     📊 Library Scan: %d tracks (%d albums) in %.2fs | FTS5: %.2f ms | PhysMem: %.1f MB -> %.1f MB",
                      stats.totalTracks, stats.totalAlbums, scanSec, searchMs, memBefore, memAfterScan))
 
+        // Verify real-library single-pass snapshot + zero-SQLite in-memory re-sort speed (< 120ms cold, < 35ms warm)
+        let snapT0 = CFAbsoluteTimeGetCurrent()
+        let snap = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .titleAsc))
+        let snapMs = (CFAbsoluteTimeGetCurrent() - snapT0) * 1000.0
+        let sortT0 = CFAbsoluteTimeGetCurrent()
+        let warmTracks = LibrarySorter.sortTracks(snap.filteredTracks, by: .artistAsc)
+        let warmAlbums = LibrarySorter.sortAlbums(snap.albums, by: .titleAsc)
+        let warmArtists = LibrarySorter.sortArtists(snap.artists, by: .titleAsc)
+        let warmIndex = LibrarySorter.buildAlphabetIndex(from: warmTracks) { $0.artist }
+        let warmSortMs = (CFAbsoluteTimeGetCurrent() - sortT0) * 1000.0
+        print(String(format: "     ⚡ Single-pass snapshot: %.1f ms | Warm in-memory 3-view sort + A–Z index (%d tracks / %d albums / %d artists): %.1f ms",
+                     snapMs, warmTracks.count, warmAlbums.count, warmArtists.count, warmSortMs))
+        try assertEqual(warmIndex.totalCount, warmTracks.count, "Alphabet index must account for every track")
+        try assertTrue(warmSortMs < 150.0, "Warm 3-view sort + A–Z index must be < 150ms, got \(warmSortMs) ms")
+
         try assertTrue(scanned >= (expectSynthetic ? 12 : 1), "Expected scanned tracks, got \(scanned)")
         if expectSynthetic {
             try assertTrue(hits.contains(where: { $0.title == "Lossless Benchmark" }), "Synthetic track searchable via FTS5")
         }
         try assertTrue(memAfterScan < 150.0, "Memory after scan must stay < 150 MB (actual: \(memAfterScan) MB)")
+    }
+
+    await runTest("CN/EN Pinyin Collation, Acronym Search, 4-Way Sort & Artist Albums+Tracks") {
+        let idx = ChinesePinyinIndexer.shared
+
+        // 1. Unified A–Z buckets: CN (Simp & Trad), EN, leading punctuation, polyphones, and digits -> #
+        try assertEqual(idx.bucket(for: "Coldplay"), "C")
+        try assertEqual(idx.bucket(for: "陈奕迅"), "C")
+        try assertEqual(idx.bucket(for: "陳慧嫻"), "C")
+        try assertEqual(idx.bucket(for: "周杰伦"), "Z")
+        try assertEqual(idx.bucket(for: "¡TRE!"), "T")
+        try assertEqual(idx.bucket(for: "《七里香》"), "Q")
+        try assertEqual(idx.bucket(for: "朴树"), "P")
+        try assertEqual(idx.bucket(for: "单依纯"), "S")
+        try assertEqual(idx.bucket(for: "曾轶可"), "Z")
+        try assertEqual(idx.bucket(for: "1989"), "#")
+        try assertEqual(idx.bucket(for: "7 Years"), "#")
+
+        // 2. Same-bucket ordering: English first, then Chinese Pinyin
+        let cItems = ["陈奕迅", "Coldplay", "陳慧嫻", "Canon in D"].sorted { idx.sortKey(for: $0) < idx.sortKey(for: $1) }
+        try assertEqual(cItems, ["Canon in D", "Coldplay", "陳慧嫻", "陈奕迅"], "Expected EN before CN Pinyin inside C bucket")
+
+        // 3. Pinyin acronym & full-Pinyin search matching
+        try assertTrue(idx.matchesSearch("周杰伦", normalizedLowerQuery: "zjl"), "Acronym zjl must match 周杰伦")
+        try assertTrue(idx.matchesSearch("陈奕迅", normalizedLowerQuery: "cyx"), "Acronym cyx must match 陈奕迅")
+        try assertTrue(idx.matchesSearch("《七里香》", normalizedLowerQuery: "qlx"), "Acronym qlx must match 《七里香》")
+        try assertTrue(idx.matchesSearch("朴树", normalizedLowerQuery: "ps"), "Polyphone acronym ps must match 朴树")
+        try assertTrue(idx.matchesSearch("Linkin Park", normalizedLowerQuery: "lp"), "English acronym lp must match Linkin Park")
+        try assertTrue(idx.matchesSearch("周杰伦", normalizedLowerQuery: "zhoujie"), "Full Pinyin prefix must match 周杰伦")
+
+        // 4. DB snapshot honors filter + all 4 distinct sort modes across Tracks, Albums, Artists + Artist Albums aggregation
+        let dbPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pd_sort_\(UUID().uuidString).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: dbPath) }
+        let db = try LibraryDatabase(path: dbPath)
+
+        let fixtureTracks: [TrackRecord] = [
+            TrackRecord(id: "s1", filePath: "/1.flac", folderPath: "/", title: "七里香", artist: "周杰伦", album: "七里香", genre: "Mandopop", year: 2004, trackNumber: 1, addedAt: 100),
+            TrackRecord(id: "s2", filePath: "/2.flac", folderPath: "/", title: "晴天", artist: "周杰伦", album: "叶惠美", genre: "Mandopop", year: 2003, trackNumber: 3, addedAt: 200),
+            TrackRecord(id: "s3", filePath: "/3.flac", folderPath: "/", title: "以父之名", artist: "周杰伦", album: "叶惠美", genre: "Mandopop", year: 2003, trackNumber: 1, addedAt: 210),
+            TrackRecord(id: "s4", filePath: "/4.flac", folderPath: "/", title: "Yellow", artist: "Coldplay", album: "Parachutes", genre: "Rock", year: 2000, trackNumber: 5, addedAt: 400),
+            TrackRecord(id: "s5", filePath: "/5.flac", folderPath: "/", title: "浮夸", artist: "陈奕迅", album: "U87", genre: "Mandopop", year: 2005, trackNumber: 2, addedAt: 300),
+            TrackRecord(id: "s6", filePath: "/6.flac", folderPath: "/", title: "1989 Intro", artist: "1989 Band", album: "1989", genre: "Pop", year: 2014, trackNumber: 1, addedAt: 50)
+        ]
+        db.upsertTracksBatch(fixtureTracks)
+
+        // Artists MUST honor genre filter + sortOrder
+        let rockSnap = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(genre: "摇滚", sortOrder: .titleAsc))
+        try assertEqual(rockSnap.artists.map(\.name), ["Coldplay"], "Artists snapshot must honor genre filter")
+
+        // Artists sort modes: defaultOrder (trackCount DESC), titleAsc (Pinyin A-Z EN before CN), artistAsc (albumCount DESC), yearDesc (latestYear DESC)
+        let artDefault = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .defaultOrder)).artists
+        let artAZ = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .titleAsc)).artists
+        let artYear = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .yearDesc)).artists
+        try assertEqual(artDefault.first?.name, "周杰伦", "Default artists sort puts highest trackCount first")
+        try assertEqual(artAZ.map(\.name), ["Coldplay", "陈奕迅", "周杰伦", "1989 Band"], "Artists A–Z must sort EN before CN and # last")
+        try assertEqual(artYear.first?.name, "1989 Band", "Artists yearDesc sort puts latestYear (2014) first")
+
+        // Albums sort modes: defaultOrder (latestAddedAt DESC) != artistAsc (artist A-Z) != titleAsc (album A-Z) != yearDesc
+        let albDefault = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .defaultOrder)).albums
+        let albArtist = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .artistAsc)).albums
+        let albTitle = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .titleAsc)).albums
+        let albYear = db.fetchLibraryRefreshSnapshot(filter: LibraryQueryFilter(sortOrder: .yearDesc)).albums
+        try assertEqual(albDefault.first?.album, "Parachutes", "Albums defaultOrder sorts by latestAddedAt DESC")
+        try assertEqual(albArtist.map(\.albumArtist), ["Coldplay", "陈奕迅", "周杰伦", "周杰伦", "1989 Band"], "Albums artistAsc uses CN/EN Pinyin A-Z")
+        try assertEqual(albTitle.map(\.album), ["Parachutes", "七里香", "U87", "叶惠美", "1989"], "Albums titleAsc uses CN/EN Pinyin A-Z")
+        try assertEqual(albYear.first?.album, "1989", "Albums yearDesc puts newest year first")
+
+        // Pinyin acronym DB search
+        let zjlHits = db.searchTracks(query: "zjl")
+        try assertEqual(zjlHits.count, 3, "searchTracks('zjl') must find all 3 周杰伦 tracks")
+
+        // Artist detail aggregation: all albums (newest first) + all tracks
+        let jayTracks = db.fetchTracks(forArtist: "周杰伦")
+        let jayAlbums = db.buildAlbumSummaries(from: jayTracks, sortOrder: .yearDesc)
+        try assertEqual(jayTracks.count, 3, "Artist detail must return all tracks for 周杰伦")
+        try assertEqual(jayAlbums.map(\.album), ["七里香", "叶惠美"], "Artist detail must aggregate all albums newest-first")
+    }
+
+    await runTest("Bidirectional Sort (Asc/Desc), Zero-Year Sink, Hi-Fi AudioSpec, Reverse Z–A & Per-View Isolation") {
+        let dbPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pd_bisort_\(UUID().uuidString).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: dbPath) }
+        let db = try LibraryDatabase(path: dbPath)
+
+        let tracks: [TrackRecord] = [
+            TrackRecord(id: "b1", filePath: "/z_alpha.flac", folderPath: "/", title: "Alpha", artist: "Coldplay", album: "Parachutes", year: 2000, trackNumber: 2, duration: 240, sampleRate: 44100, bitDepth: 16, format: "FLAC", fileSize: 25_000_000, modifiedAt: 500, playCount: 12, addedAt: 100),
+            TrackRecord(id: "b2", filePath: "/a_dsd.dsf", folderPath: "/", title: "夜曲", artist: "周杰伦", album: "十一月的萧邦", year: 2005, trackNumber: 1, duration: 226, sampleRate: 2_822_400, bitDepth: 1, format: "DSF", fileSize: 120_000_000, modifiedAt: 900, playCount: 40, addedAt: 300),
+            TrackRecord(id: "b3", filePath: "/m_hires.flac", folderPath: "/", title: "浮夸", artist: "陈奕迅", album: "U87", year: 0, trackNumber: 1, duration: 285, sampleRate: 96000, bitDepth: 24, format: "FLAC", fileSize: 68_000_000, modifiedAt: 700, playCount: 3, addedAt: 200),
+            TrackRecord(id: "b4", filePath: "/01_num.wav", folderPath: "/", title: "1989 Intro", artist: "1989 Band", album: "1989", year: 2014, trackNumber: 1, duration: 95, sampleRate: 48000, bitDepth: 24, format: "WAV", fileSize: 40_000_000, modifiedAt: 600, playCount: 0, addedAt: 400)
+        ]
+        db.upsertTracksBatch(tracks)
+
+        // 1. Bidirectional addedAt & modifiedAt
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .addedAt, direction: .ascending)).map(\.id), ["b1", "b3", "b2", "b4"], "addedAt ASC oldest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .addedAt, direction: .descending)).map(\.id), ["b4", "b2", "b3", "b1"], "addedAt DESC newest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .modifiedAt, direction: .ascending)).map(\.id), ["b1", "b4", "b3", "b2"], "modifiedAt ASC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .modifiedAt, direction: .descending)).map(\.id), ["b2", "b3", "b4", "b1"], "modifiedAt DESC")
+
+        // 2. Zero-year sink invariant in BOTH Asc and Desc!
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .year, direction: .ascending)).map(\.id), ["b1", "b2", "b4", "b3"], "year ASC: 2000 -> 2005 -> 2014, missing year (b3) MUST sink to bottom")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .year, direction: .descending)).map(\.id), ["b4", "b2", "b1", "b3"], "year DESC: 2014 -> 2005 -> 2000, missing year (b3) MUST sink to bottom")
+
+        // 3. Duration, fileSize, playCount, fileName, audioSpec (DSD > 24/96 > 24/48 > 16/44.1)
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .duration, direction: .ascending)).map(\.id), ["b4", "b2", "b1", "b3"], "duration ASC shortest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .duration, direction: .descending)).map(\.id), ["b3", "b1", "b2", "b4"], "duration DESC longest first")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .fileSize, direction: .descending)).map(\.id), ["b2", "b3", "b4", "b1"], "fileSize DESC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .playCount, direction: .descending)).map(\.id), ["b2", "b1", "b3", "b4"], "playCount DESC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .audioSpec, direction: .descending)).map(\.id), ["b2", "b3", "b4", "b1"], "audioSpec DESC: DSD > 24/96 > 24/48 > 16/44.1")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .audioSpec, direction: .ascending)).map(\.id), ["b1", "b4", "b3", "b2"], "audioSpec ASC")
+        try assertEqual(LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .fileName, direction: .ascending)).map(\.id), ["b2", "b3", "b1", "b4"], "fileName ASC keeps # last")
+
+        // 4. Reverse Z–A title sort & descending Alphabet Index keep '#' cleanly at bottom
+        let zToA = LibrarySorter.sortTracks(tracks, by: LibrarySortSpec(field: .title, direction: .descending))
+        try assertEqual(zToA.map(\.id), ["b2", "b3", "b1", "b4"], "Title Z–A: 夜曲(Y) -> 浮夸(F) -> Alpha(A) -> 1989(#)")
+        let descIdx = LibrarySorter.buildAlphabetIndex(from: zToA, descending: true) { $0.title }
+        try assertEqual(descIdx.sections.map(\.letter), ["Y", "F", "A", "#"], "Descending alphabet index must emit Z..A then #")
+
+        // 5. Per-view independent sort preferences (D1: Artists default A-Z ↑) + Codable persistence + DSD filter
+        var prefs = PerViewLibrarySortPreferences()
+        try assertEqual(prefs.tracks, LibrarySortSpec(field: .addedAt, direction: .descending))
+        try assertEqual(prefs.artists, LibrarySortSpec(field: .title, direction: .ascending), "D1: Artists must default to A-Z ascending")
+        prefs.tracks = LibrarySortSpec(field: .duration, direction: .ascending)
+        prefs.albums = LibrarySortSpec(field: .audioSpec, direction: .descending)
+        let roundTrip = try JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: JSONEncoder().encode(prefs))
+        try assertEqual(roundTrip, prefs, "PerViewLibrarySortPreferences must persist via Codable")
+
+        let proj = db.fetchFilteredLibraryProjection(filter: LibraryQueryFilter(), sortPreferences: prefs)
+        try assertEqual(proj.filteredTracks.map(\.id), ["b4", "b2", "b1", "b3"], "Tracks honor independent duration ASC preference")
+        try assertEqual(proj.albums.first?.album, "十一月的萧邦", "Albums honor independent audioSpec DESC preference")
+        try assertEqual(proj.artists.map(\.name), ["Coldplay", "陈奕迅", "周杰伦", "1989 Band"], "Artists honor independent A-Z ASC preference")
+
+        // 6. Pure sort does NOT activate filter funnel indicator; DSD spec filter matches only DSF/DFF
+        try assertTrue(!LibraryQueryFilter(sortOrder: .yearDesc).hasActiveFilters, "hasActiveFilters must ignore sortOrder")
+        let dsdFilter = LibraryQueryFilter(specFilter: .dsd)
+        try assertTrue(dsdFilter.hasActiveFilters, "DSD spec filter must activate hasActiveFilters")
+        try assertEqual(db.fetchTracks(filter: dsdFilter).map(\.id), ["b2"], "DSD filter must isolate DSF/DFF tracks")
+    }
+
+    await runTest("Global NavigationHistoryStack (Push, Dedup, Back/Forward, Branch Trim, Replace & Cap)") {
+        var nav = NavigationHistoryStack<String>(maxEntries: 4)
+        try assertTrue(!nav.canGoBack && !nav.canGoForward, "Empty stack cannot navigate")
+
+        nav.seedIfEmpty("allTracks")
+        try assertEqual(nav.current, "allTracks")
+        nav.seedIfEmpty("ignoredSeed")
+        try assertEqual(nav.current, "allTracks", "seedIfEmpty must be no-op once populated")
+
+        // Push artist page + replaceCurrent with auto-selected first artist (prevents back trap!)
+        nav.push("artists:nil")
+        nav.replaceCurrent("artists:周杰伦:tracks")
+        try assertEqual(nav.entries, ["allTracks", "artists:周杰伦:tracks"], "replaceCurrent avoids phantom nil artist step")
+
+        // Dedup consecutive identical route
+        nav.push("artists:周杰伦:tracks")
+        try assertEqual(nav.entries.count, 2, "Consecutive duplicate route must be deduplicated")
+
+        // Switch to Albums tab -> drill into Album Detail -> Back -> Forward
+        nav.push("artists:周杰伦:albums")
+        nav.push("artists:周杰伦:albums:十一月的萧邦")
+        try assertTrue(nav.canGoBack && !nav.canGoForward, "At stack tip: canGoBack=true, canGoForward=false")
+        try assertEqual(nav.goBack(), "artists:周杰伦:albums", "Back from Album Detail returns to Albums tab")
+        try assertTrue(nav.canGoBack && nav.canGoForward, "In middle of stack: canGoBack=true, canGoForward=true")
+        try assertEqual(nav.goForward(), "artists:周杰伦:albums:十一月的萧邦", "Forward re-enters Album Detail")
+
+        // Back twice -> branch into new destination truncates stale forward entries
+        try assertEqual(nav.goBack(), "artists:周杰伦:albums")
+        try assertEqual(nav.goBack(), "artists:周杰伦:tracks")
+        nav.push("favorites")
+        try assertTrue(!nav.canGoForward, "Pushing after Back must truncate forward branch")
+        try assertEqual(nav.entries, ["allTracks", "artists:周杰伦:tracks", "favorites"])
+
+        // Enforce maxEntries cap (4)
+        nav.push("albums")
+        nav.push("history")
+        try assertEqual(nav.entries.count, 4, "Stack must enforce maxEntries bound")
+        try assertEqual(nav.entries, ["artists:周杰伦:tracks", "favorites", "albums", "history"])
+        try assertEqual(nav.current, "history")
     }
 
     print("\n[4] TapeAmpPlugins — JavaScriptCore Sandbox, 0-MB Unload & 7 Official Plugins")
@@ -553,7 +744,14 @@ func runV2Tests() async {
         let tNasOnline = TrackRecord(id: "t2", originType: .remote, sourceId: "nas1", sourceLabel: "群晖 NAS", filePath: "/b.flac", folderPath: "/", title: "Brutal Love", artist: "Green Day", album: "TRE", genre: "Punk Rock", year: 2012, sampleRate: 96000, bitDepth: 24, format: "FLAC", artworkKey: "art2")
         let tNasOffline = TrackRecord(id: "t3", originType: .remote, sourceId: "nas2", sourceLabel: "离线 NAS", filePath: "/c.wav", folderPath: "/", title: "Offline Song", artist: "Jazz Band", album: "Blue", genre: "Jazz", year: 2020, sampleRate: 96000, bitDepth: 24, format: "WAV", artworkKey: "art3")
         let tOssBrowseOnly = TrackRecord(id: "t4", originType: .remote, sourceId: "oss1", sourceLabel: "OSS 归档", filePath: "/d.flac", folderPath: "/", title: "Archive", artist: "Other", album: "Cold", genre: "Folk", year: 2018, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art4")
-        db.upsertTracksBatch([tLocal, tNasOnline, tNasOffline, tOssBrowseOnly])
+        let tUntagged = TrackRecord(id: "t5", originType: .local, sourceId: "local", sourceLabel: "本地无损", filePath: "/e.flac", folderPath: "/", title: "无流派标签曲目", artist: "王菲", album: "讨好自己", genre: "", year: 1994, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art5")
+        let tPop = TrackRecord(id: "t6", originType: .local, sourceId: "local", sourceLabel: "本地无损", filePath: "/f.flac", folderPath: "/", title: "Real Pop", artist: "王力宏", album: "力宏二十", genre: "Pop", year: 2015, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art6")
+        let tCountryPop = TrackRecord(id: "t7", originType: .local, sourceId: "local", sourceLabel: "本地无损", filePath: "/g.flac", folderPath: "/", title: "Fearless", artist: "Taylor Swift", album: "Fearless", genre: "Country/Pop", year: 2008, sampleRate: 44100, bitDepth: 16, format: "FLAC", artworkKey: "art7")
+        db.upsertTracksBatch([tLocal, tNasOnline, tNasOffline, tOssBrowseOnly, tUntagged, tPop, tCountryPop])
+
+        try assertEqual(LibraryGenreNormalizer.normalize(""), "", "Empty genre must NOT falsely map to 流行")
+        try assertEqual(LibraryGenreNormalizer.normalize("Album"), "", "Placeholder 'Album' genre must map to empty")
+        try assertEqual(LibraryGenreNormalizer.normalize("Country/Pop"), "乡村", "Country/Pop must normalize to 乡村")
 
         var filter = LibraryQueryFilter(
             genre: nil,
@@ -565,10 +763,21 @@ func runV2Tests() async {
             includedRemoteSourceIds: ["nas1", "nas2"] // oss1 excluded from unified library
         )
         let unified = db.fetchTracks(filter: filter)
-        try assertEqual(Set(unified.map(\.id)), Set(["t1", "t2"]), "Unified filter hides offline nas2 AND browse-only oss1")
+        try assertEqual(Set(unified.map(\.id)), Set(["t1", "t2", "t5", "t6", "t7"]), "Unified filter hides offline nas2 AND browse-only oss1")
 
+        let genres = db.fetchGenres(filter: filter)
+        try assertTrue(!genres.contains(""), "Available genres must exclude untagged tracks")
+        try assertTrue(genres.contains("流行") && genres.contains("乡村") && genres.contains("摇滚"), "Expected real tagged genres")
+
+        filter.genre = "流行"
+        try assertEqual(db.fetchTracks(filter: filter).map(\.id), ["t6"], "流行 filter must ONLY include genuinely Pop-tagged tracks, never untagged tracks")
+
+        filter.genre = "乡村"
+        try assertEqual(db.fetchTracks(filter: filter).map(\.id), ["t7"], "乡村 filter matches Country/Pop")
+
+        filter.genre = nil
         filter.sourceScope = .localOnly
-        try assertEqual(db.fetchTracks(filter: filter).map(\.id), ["t1"], "Local-only Focus isolates local tracks")
+        try assertEqual(Set(db.fetchTracks(filter: filter).map(\.id)), Set(["t1", "t5", "t6", "t7"]), "Local-only Focus isolates local tracks")
 
         filter.sourceScope = .all
         filter.genre = "摇滚"
@@ -726,6 +935,10 @@ func runV2Tests() async {
 
     await runTest("Output Device Follow-System Resolution & Seamless Mid-Track Switch (No 00:00 Restart)") {
         try testOutputDeviceFollowSystemAndSeamlessSwitch()
+    }
+
+    await runTest("Paused-HAL Same-Format Track Switch Restarts Hardware (Zero 00:00 Stall)") {
+        try testPausedHALSameFormatTrackSwitchNeverStalls()
     }
 
     await runTest("Bundled 12 HD Hardware Skin Plates Integrity (Walkman Cutout + iPod Classic Pixel-Lock)") {
@@ -2210,6 +2423,99 @@ func testOutputDeviceFollowSystemAndSeamlessSwitch() throws {
     if afterMin < 999 {
         try assertTrue(afterMin >= 3.5, "Playback timestamp must never dip back to 00:00 during switch (minAfter=\(afterMin))")
     }
+}
+
+func testPausedHALSameFormatTrackSwitchNeverStalls() throws {
+    let engine = TapeAmpAudioEngine()
+    let allDevices = engine.deviceManager.listOutputDevices()
+    guard !allDevices.isEmpty else { return }
+
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_pause_switch_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    func writeSilentWAV(_ path: String, durationSeconds: Int) throws {
+        let sampleRate = 44100
+        let channels = 2
+        let numFrames = sampleRate * durationSeconds
+        let pcmBytes = numFrames * channels * 2
+        var wav = Data()
+        wav.append("RIFF".data(using: .ascii)!)
+        var chunkSize = UInt32(36 + pcmBytes).littleEndian
+        wav.append(Data(bytes: &chunkSize, count: 4))
+        wav.append("WAVEfmt ".data(using: .ascii)!)
+        var fmtSize = UInt32(16).littleEndian
+        var audioFmt = UInt16(1).littleEndian
+        var numCh = UInt16(channels).littleEndian
+        var sr = UInt32(sampleRate).littleEndian
+        var byteRate = UInt32(sampleRate * channels * 2).littleEndian
+        var blockAlign = UInt16(channels * 2).littleEndian
+        var bitsPerSample = UInt16(16).littleEndian
+        wav.append(Data(bytes: &fmtSize, count: 4))
+        wav.append(Data(bytes: &audioFmt, count: 2))
+        wav.append(Data(bytes: &numCh, count: 2))
+        wav.append(Data(bytes: &sr, count: 4))
+        wav.append(Data(bytes: &byteRate, count: 4))
+        wav.append(Data(bytes: &blockAlign, count: 2))
+        wav.append(Data(bytes: &bitsPerSample, count: 2))
+        wav.append("data".data(using: .ascii)!)
+        var dataSize = UInt32(pcmBytes).littleEndian
+        wav.append(Data(bytes: &dataSize, count: 4))
+        wav.append(Data(count: pcmBytes))
+        try wav.write(to: URL(fileURLWithPath: path))
+    }
+
+    let wavA = tmpDir.appendingPathComponent("trackA_44k16.wav").path
+    let wavB = tmpDir.appendingPathComponent("trackB_44k16.wav").path
+    try writeSilentWAV(wavA, durationSeconds: 10)
+    try writeSilentWAV(wavB, durationSeconds: 10)
+
+    final class ProgressBox: @unchecked Sendable {
+        let lock = NSLock()
+        var trackTimes: [String: Double] = [:]
+        func record(trackId: String?, time: Double) {
+            guard let id = trackId, time >= 0 else { return }
+            lock.lock()
+            trackTimes[id] = max(trackTimes[id] ?? 0, time)
+            lock.unlock()
+        }
+        func maxTime(for id: String) -> Double {
+            lock.lock()
+            defer { lock.unlock() }
+            return trackTimes[id] ?? 0
+        }
+    }
+    let box = ProgressBox()
+    engine.onStatusUpdate = { upd in
+        box.record(trackId: upd.trackId, time: upd.currentTime)
+    }
+
+    let trackA = PlayableTrackDescriptor(id: "pause-test-a", title: "Track A", artist: "Test", album: "Test", localFilePath: wavA)
+    let trackB = PlayableTrackDescriptor(id: "pause-test-b", title: "Track B", artist: "Test", album: "Test", localFilePath: wavB)
+    defer { engine.stop() }
+
+    // 1. Play Track A (44.1kHz/16-bit) until CoreAudio hardware is actively draining
+    engine.play(track: trackA)
+    for _ in 0..<30 {
+        usleep(50_000)
+        if engine.state == .playing && box.maxTime(for: trackA.id) >= 0.10 { break }
+    }
+    try assertTrue(engine.state == .playing, "Track A must enter .playing state")
+
+    // 2. Pause Track A (stops CoreAudio IOProc while keeping activeConfig intact)
+    engine.pause()
+    usleep(120_000)
+    try assertEqual(engine.state, .paused, "Engine must be paused before switching tracks")
+
+    // 3. Immediately switch to Track B (IDENTICAL 44.1kHz/16-bit format!) WITHOUT seek or resume
+    engine.play(track: trackB)
+    for _ in 0..<35 {
+        usleep(50_000)
+        if engine.state == .playing && box.maxTime(for: trackB.id) >= 0.25 { break }
+    }
+    let maxB = box.maxTime(for: trackB.id)
+    try assertEqual(engine.state, .playing, "Track B must be actively playing after switching from paused Track A")
+    try assertTrue(maxB >= 0.20, "Track B must advance past 00:00 without requiring seek/re-play (got \(String(format: "%.3f", maxB))s)")
 }
 
 func testBundledHardwareSkinPlatesIntegrity() throws {

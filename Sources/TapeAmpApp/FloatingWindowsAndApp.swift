@@ -503,7 +503,7 @@ private final class BorderlessKeyableWindow: NSWindow {
 }
 
 @MainActor
-public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private enum PlayerWindowFamily: Hashable {
         case modern
         case hifi
@@ -537,6 +537,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var desktopLyricsController: DesktopLyricsPanelController!
     private var menuBarController: MenuBarStatusController!
     private var winampDockController: WinampDesktopDockController!
+    private weak var appearanceMenuRef: NSMenu?
+    private weak var appearanceDockIconSeparator: NSMenuItem?
+    private weak var appearanceDockIconItem: NSMenuItem?
 
     private var isAnyPrimaryWindowOpen: Bool {
         mainWindow != nil || winampDockController.isClusterVisible || winampDockController.isMediaLibraryOpen
@@ -1360,6 +1363,22 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         store.appIconStyle = style
     }
 
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === appearanceMenuRef else { return }
+        // Easter Egg: reveal Dock App Icon submenu ONLY when holding Option (⌥) while opening the 外观 menu.
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
+        appearanceDockIconSeparator?.isHidden = !optionHeld
+        appearanceDockIconItem?.isHidden = !optionHeld
+        if optionHeld, let sub = appearanceDockIconItem?.submenu {
+            for item in sub.items {
+                if let raw = item.representedObject as? String,
+                   let style = AppIconStyle(rawValue: raw) {
+                    item.state = (style == store?.appIconStyle) ? .on : .off
+                }
+            }
+        }
+    }
+
     private func applyAppIcon(_ style: AppIconStyle) {
         if let img = style.loadNSImage() {
             NSApp.applicationIconImage = img
@@ -1410,6 +1429,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         let appearanceMenuItem = NSMenuItem()
         mainMenu.addItem(appearanceMenuItem)
         let appearanceMenu = NSMenu(title: "外观")
+        appearanceMenu.delegate = self
+        appearanceMenuRef = appearanceMenu
         let togglePop = NSMenuItem(title: "切换皮肤外观面板", action: #selector(menuToggleSkinPopover), keyEquivalent: "T")
         togglePop.keyEquivalentModifierMask = [.command, .shift]
         togglePop.target = self
@@ -1421,8 +1442,13 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             item.target = self
             appearanceMenu.addItem(item)
         }
-        appearanceMenu.addItem(.separator())
+        let iconSep = NSMenuItem.separator()
+        iconSep.isHidden = true
+        appearanceDockIconSeparator = iconSep
+        appearanceMenu.addItem(iconSep)
+
         let iconSubmenuItem = NSMenuItem(title: "Dock 应用图标", action: nil, keyEquivalent: "")
+        iconSubmenuItem.isHidden = true
         let iconSubmenu = NSMenu(title: "Dock 应用图标")
         for iconStyle in AppIconStyle.allCases {
             let item = NSMenuItem(title: "\(iconStyle.rawValue)（\(iconStyle.subtitle)）", action: #selector(menuSelectAppIcon(_:)), keyEquivalent: "")
@@ -1431,6 +1457,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             iconSubmenu.addItem(item)
         }
         iconSubmenuItem.submenu = iconSubmenu
+        appearanceDockIconItem = iconSubmenuItem
         appearanceMenu.addItem(iconSubmenuItem)
 
         appearanceMenu.addItem(.separator())

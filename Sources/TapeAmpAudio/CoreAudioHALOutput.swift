@@ -242,6 +242,26 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         return cfg
     }
 
+    public var isHardwareRunning: Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        return isRunning && ioProcID != nil && activeDeviceID != kAudioObjectUnknown
+    }
+
+    private func isCoreAudioDeviceActuallyRunning(_ devID: AudioDeviceID) -> Bool {
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunning,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &running) == noErr else {
+            return isRunning
+        }
+        return running != 0
+    }
+
     public func pauseHardware() {
         controlLock.lock()
         defer { controlLock.unlock() }
@@ -251,13 +271,27 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         }
     }
 
-    public func resumeHardware() -> Bool {
+    /// Ensures the active CoreAudio IOProc is genuinely running on hardware.
+    /// Restarts a paused or OS-halted IOProc via `AudioDeviceStart`; returns `false` if no valid
+    /// IOProc exists or restart failed (signaling the caller to run full `configureAndStart`).
+    @discardableResult
+    public func ensureHardwareRunning() -> Bool {
         controlLock.lock()
         defer { controlLock.unlock() }
-        guard !isRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown else { return isRunning }
+        guard let proc = ioProcID, activeDeviceID != kAudioObjectUnknown else {
+            isRunning = false
+            return false
+        }
+        if isRunning && isCoreAudioDeviceActuallyRunning(activeDeviceID) {
+            return true
+        }
         let st = AudioDeviceStart(activeDeviceID, proc)
         isRunning = (st == noErr)
         return isRunning
+    }
+
+    public func resumeHardware() -> Bool {
+        ensureHardwareRunning()
     }
 
     public func stopAndRelease() {
