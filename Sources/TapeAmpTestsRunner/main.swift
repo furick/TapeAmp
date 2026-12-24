@@ -591,14 +591,36 @@ Task {
         let descIdx = LibrarySorter.buildAlphabetIndex(from: zToA, descending: true) { $0.title }
         try assertEqual(descIdx.sections.map(\.letter), ["Y", "F", "A", "#"], "Descending alphabet index must emit Z..A then #")
 
-        // 5. Per-view independent sort preferences (D1: Artists default A-Z ↑) + Codable persistence + DSD filter
+        // 5. Per-view independent sort preferences (D1: Artists default A-Z ↑) + Artist-detail scoped sort + legacy JSON migration
         var prefs = PerViewLibrarySortPreferences()
         try assertEqual(prefs.tracks, LibrarySortSpec(field: .addedAt, direction: .descending))
         try assertEqual(prefs.artists, LibrarySortSpec(field: .title, direction: .ascending), "D1: Artists must default to A-Z ascending")
+        try assertEqual(prefs.artistAlbums, LibrarySortSpec(field: .year, direction: .descending), "Artist Albums must default to release year newest-first")
+        try assertEqual(prefs.artistTracks, LibrarySortSpec(field: .year, direction: .descending), "Artist Tracks must default to release year newest-first")
         prefs.tracks = LibrarySortSpec(field: .duration, direction: .ascending)
         prefs.albums = LibrarySortSpec(field: .audioSpec, direction: .descending)
+        prefs.artistAlbums = LibrarySortSpec(field: .year, direction: .ascending)
+        prefs.artistTracks = LibrarySortSpec(field: .title, direction: .ascending)
         let roundTrip = try JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: JSONEncoder().encode(prefs))
         try assertEqual(roundTrip, prefs, "PerViewLibrarySortPreferences must persist via Codable")
+        try assertEqual(roundTrip[.artistAlbums], LibrarySortSpec(field: .year, direction: .ascending), "artistAlbums sort must stay isolated from global albums sort")
+        try assertEqual(roundTrip[.albums], LibrarySortSpec(field: .audioSpec, direction: .descending), "global albums sort must stay isolated from artistAlbums sort")
+
+        // Legacy 3-key JSON migration (missing artistAlbums/artistTracks must cleanly fall back to defaults)
+        let legacyJSON = #"{"tracks":{"field":"title","direction":"asc"},"albums":{"field":"year","direction":"asc"},"artists":{"field":"trackCount","direction":"desc"}}"#.data(using: .utf8)!
+        let migrated = try JSONDecoder().decode(PerViewLibrarySortPreferences.self, from: legacyJSON)
+        try assertEqual(migrated.tracks, LibrarySortSpec(field: .title, direction: .ascending))
+        try assertEqual(migrated.albums, LibrarySortSpec(field: .year, direction: .ascending))
+        try assertEqual(migrated.artists, LibrarySortSpec(field: .trackCount, direction: .descending))
+        try assertEqual(migrated.artistAlbums, LibrarySortSpec(field: .year, direction: .descending), "Legacy migration defaults artistAlbums to year DESC")
+        try assertEqual(migrated.artistTracks, LibrarySortSpec(field: .year, direction: .descending), "Legacy migration defaults artistTracks to year DESC")
+
+        // Scoped artist detail contexts exclude redundant `.artist` field & keep A–Z index off
+        try assertTrue(!LibrarySortField.availableFields(for: .artistAlbums).contains(.artist), "artistAlbums must omit redundant artist sort field")
+        try assertTrue(!LibrarySortField.availableFields(for: .artistTracks).contains(.artist), "artistTracks must omit redundant artist sort field")
+        try assertTrue(!LibrarySortSpec(field: .title, direction: .ascending).supportsAlphabetIndex(for: .artistAlbums), "artistAlbums must not show global A–Z bar")
+        try assertTrue(!LibrarySortSpec(field: .title, direction: .ascending).supportsAlphabetIndex(for: .artistTracks), "artistTracks must not show global A–Z bar")
+        try assertEqual(ArtistIndexLayoutMode.allCases, [.grid, .list], "ArtistIndexLayoutMode must support grid and list")
 
         let proj = db.fetchFilteredLibraryProjection(filter: LibraryQueryFilter(), sortPreferences: prefs)
         try assertEqual(proj.filteredTracks.map(\.id), ["b4", "b2", "b1", "b3"], "Tracks honor independent duration ASC preference")

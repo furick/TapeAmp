@@ -100,9 +100,9 @@ public struct LibraryWindowView: View {
         case .albums:
             return session.selectedAlbum == nil
         case .artists:
-            // In desktop Master-Detail (`!attachedHardwareWing`), keep strip visible while browsing artists;
-            // in compact hardware wing, show strip on the artist index grid.
-            return presentation != .attachedHardwareWing || session.selectedArtist == nil
+            // Strictly show the global Artist sort/genre strip ONLY on the full-width Artist Index page.
+            // Once drilled into an Artist Profile or Album Detail, local Tab-scoped sorting owns the stage!
+            return session.selectedArtist == nil
         default:
             return false
         }
@@ -242,6 +242,8 @@ public struct LibraryWindowView: View {
                     .frame(height: 64)
                 }
             }
+            .opacity(presentation == .modernMainWindow && store.showImmersiveView ? 0 : 1)
+            .allowsHitTesting(!(presentation == .modernMainWindow && store.showImmersiveView))
 
             // In-Window Immersive Playback Stage for Modern Skins (click bottom-left cover to enter!)
             if presentation == .modernMainWindow && store.showImmersiveView {
@@ -334,7 +336,7 @@ public struct LibraryWindowView: View {
                     session.closeArtistAlbum()
                 } else if session.selectedAlbum != nil {
                     session.selectAlbum(nil)
-                } else if presentation == .attachedHardwareWing && session.selectedArtist != nil {
+                } else if session.selectedArtist != nil {
                     session.selectArtist(nil)
                 } else if presentation == .attachedHardwareWing && store.isHardwareLibraryExpanded {
                     store.commandBus.closeLibrary()
@@ -632,7 +634,7 @@ public struct LibraryWindowView: View {
         switch store.destination {
         case .allTracks: return "全部歌曲"
         case .albums: return session.selectedAlbum?.album ?? "专辑"
-        case .artists: return presentation == .attachedHardwareWing ? (session.selectedArtist?.name ?? "艺术家") : "艺术家"
+        case .artists: return session.selectedArtistAlbum?.album ?? session.selectedArtist?.name ?? "艺术家"
         case .favorites: return "红心收藏"
         case .playHistory: return "历史播放"
         case .localFolder(let path):
@@ -664,7 +666,7 @@ public struct LibraryWindowView: View {
             return "\(session.visibleTracks.count) 首"
         case .albums where session.selectedAlbum == nil:
             return "\(session.filteredAlbums.count) 张"
-        case .artists:
+        case .artists where session.selectedArtist == nil:
             return "\(session.filteredArtists.count) 位"
         default:
             return nil
@@ -901,9 +903,7 @@ public struct LibraryWindowView: View {
 
             HStack(spacing: 6) {
                 let activeSort = store.activeSortSpec(for: currentSortContext)
-                let defaultSort = LibrarySortSpec.defaultSpec(for: currentSortContext)
                 let isAZActive = activeSort.supportsAlphabetIndex(for: currentSortContext)
-                let isNonDefaultSort = (activeSort != defaultSort)
                 let azActiveBG = palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent
                 let azActiveFG = palette.isLCDMonochrome ? palette.invertedHighlightText : Color.white
 
@@ -926,61 +926,46 @@ public struct LibraryWindowView: View {
                 .help(isAZActive ? "关闭字母定位条" : "切换为 A–Z 拼音排序并展开顶部定位条")
 
                 // Two-part Bidirectional Sort Capsule: [ Field Picker ▾ | ↑/↓ 1-Click Flip ]
-                HStack(spacing: 0) {
-                    Button(action: {
-                        showSortPopover.toggle()
+                LibrarySortCapsuleButton(
+                    store: store,
+                    context: currentSortContext,
+                    palette: palette,
+                    compact: presentation == .attachedHardwareWing,
+                    externalShowPopover: $showSortPopover,
+                    onWillPresentPopover: {
                         store.showFilterPopover = false
                         showSkinPopover = false
-                    }) {
-                        HStack(spacing: 4) {
-                            Text(activeSort.field.shortLabel(for: currentSortContext))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .semibold))
-                                .opacity(0.75)
-                        }
-                        .font(.system(size: presentation == .attachedHardwareWing ? 10.5 : 11, weight: isNonDefaultSort ? .semibold : .medium))
-                        .padding(.leading, presentation == .attachedHardwareWing ? 8 : 10)
-                        .padding(.trailing, 6)
-                        .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
-                        .foregroundColor(isNonDefaultSort ? palette.accent : palette.secondaryText)
-                        .contentShape(Rectangle())
-                        .fixedSize()
                     }
-                    .buttonStyle(.plain)
-                    .help("选择排序依据（当前：\(activeSort.field.label(for: currentSortContext)) · \(activeSort.field.directionLabel(activeSort.direction))）")
-                    .popover(isPresented: $showSortPopover, arrowEdge: .bottom) {
-                        LibrarySortPopoverView(
-                            store: store,
-                            context: currentSortContext,
-                            palette: palette
-                        ) {
-                            showSortPopover = false
+                )
+
+                // Grid / Compact List view toggle for Full-Width Artist Index (`selectedArtist == nil`)
+                if store.destination == .artists && session.selectedArtist == nil {
+                    HStack(spacing: 2) {
+                        ForEach(ArtistIndexLayoutMode.allCases) { mode in
+                            let active = session.artistIndexLayoutMode == mode
+                            Button(action: {
+                                session.artistIndexLayoutMode = mode
+                            }) {
+                                Image(systemName: mode.iconName)
+                                    .font(.system(size: presentation == .attachedHardwareWing ? 10 : 11, weight: active ? .semibold : .regular))
+                                    .foregroundColor(active ? (palette.isLCDMonochrome ? palette.invertedHighlightText : .white) : palette.secondaryText)
+                                    .frame(width: presentation == .attachedHardwareWing ? 23 : 26, height: presentation == .attachedHardwareWing ? 20 : 22)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(active ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent) : Color.clear)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help(mode == .grid ? "圆形头像网格视图" : "紧凑列表视图")
                         }
                     }
-
-                    Rectangle()
-                        .fill(isNonDefaultSort ? palette.accent.opacity(0.28) : palette.border)
-                        .frame(width: 1, height: 12)
-
-                    Button(action: {
-                        showSortPopover = false
-                        store.toggleSortDirection(for: currentSortContext)
-                    }) {
-                        Image(systemName: activeSort.direction.iconName)
-                            .font(.system(size: presentation == .attachedHardwareWing ? 9.5 : 10, weight: .bold))
-                            .foregroundColor(isNonDefaultSort ? palette.accent : palette.secondaryText)
-                            .padding(.leading, 6)
-                            .padding(.trailing, presentation == .attachedHardwareWing ? 7.5 : 9)
-                            .padding(.vertical, presentation == .attachedHardwareWing ? 3.5 : 4.5)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("翻转升降序（当前：\(activeSort.field.directionLabel(activeSort.direction))）")
+                    .padding(2)
+                    .background(palette.cardSurface)
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(palette.border, lineWidth: 0.7))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .fixedSize()
                 }
-                .background(isNonDefaultSort ? palette.accent.opacity(0.15) : palette.cardSurface)
-                .clipShape(Capsule())
-                .fixedSize()
 
                 if store.libraryFilter.sourceScope != .all {
                     Button(action: { store.applyLibraryFilter { $0.sourceScope = .all } }) {

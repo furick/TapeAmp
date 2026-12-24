@@ -254,6 +254,110 @@ public struct LibrarySortPopoverView: View {
     }
 }
 
+/// Reusable two-part bidirectional sort capsule: `[ Field Picker ▾ | ↑/↓ 1-Click Flip ]`.
+/// Used identically by both the top library bar (All Tracks / Albums / Artists) and Artist Profile sub-tabs
+/// (`.artistAlbums` / `.artistTracks`) so every sort control sits strictly adjacent to the content it sorts.
+public struct LibrarySortCapsuleButton: View {
+    @ObservedObject var store: TapeAmpStore
+    public let context: LibrarySortContext
+    public let palette: SkinPalette
+    public var compact: Bool = false
+    public var externalShowPopover: Binding<Bool>? = nil
+    public var onWillPresentPopover: (() -> Void)? = nil
+
+    @State private var localShowPopover: Bool = false
+
+    public init(
+        store: TapeAmpStore,
+        context: LibrarySortContext,
+        palette: SkinPalette,
+        compact: Bool = false,
+        externalShowPopover: Binding<Bool>? = nil,
+        onWillPresentPopover: (() -> Void)? = nil
+    ) {
+        self.store = store
+        self.context = context
+        self.palette = palette
+        self.compact = compact
+        self.externalShowPopover = externalShowPopover
+        self.onWillPresentPopover = onWillPresentPopover
+    }
+
+    private var popoverBinding: Binding<Bool> {
+        externalShowPopover ?? $localShowPopover
+    }
+
+    public var body: some View {
+        let activeSort = store.activeSortSpec(for: context)
+        let defaultSort = LibrarySortSpec.defaultSpec(for: context)
+        let isNonDefaultSort = (activeSort != defaultSort)
+
+        HStack(spacing: 0) {
+            Button(action: {
+                let willShow = !popoverBinding.wrappedValue
+                if willShow {
+                    onWillPresentPopover?()
+                }
+                popoverBinding.wrappedValue = willShow
+            }) {
+                HStack(spacing: 4) {
+                    Text(activeSort.field.shortLabel(for: context))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .opacity(0.75)
+                }
+                .font(.system(size: compact ? 10.5 : 11, weight: isNonDefaultSort ? .semibold : .medium))
+                .padding(.leading, compact ? 8 : 10)
+                .padding(.trailing, 6)
+                .padding(.vertical, compact ? 3.5 : 4.5)
+                .foregroundColor(isNonDefaultSort ? palette.accent : palette.secondaryText)
+                .contentShape(Rectangle())
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help("选择排序依据（当前：\(activeSort.field.label(for: context)) · \(activeSort.field.directionLabel(activeSort.direction))）")
+            .popover(isPresented: popoverBinding, arrowEdge: .bottom) {
+                LibrarySortPopoverView(
+                    store: store,
+                    context: context,
+                    palette: palette
+                ) {
+                    popoverBinding.wrappedValue = false
+                }
+            }
+
+            Rectangle()
+                .fill(isNonDefaultSort ? palette.accent.opacity(0.28) : palette.border)
+                .frame(width: 1, height: 12)
+
+            Button(action: {
+                popoverBinding.wrappedValue = false
+                store.toggleSortDirection(for: context)
+            }) {
+                Image(systemName: activeSort.direction.iconName)
+                    .font(.system(size: compact ? 9.5 : 10, weight: .bold))
+                    .foregroundColor(isNonDefaultSort ? palette.accent : palette.secondaryText)
+                    .padding(.leading, 6)
+                    .padding(.trailing, compact ? 7.5 : 9)
+                    .padding(.vertical, compact ? 3.5 : 4.5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("翻转升降序（当前：\(activeSort.field.directionLabel(activeSort.direction))）")
+        }
+        .background(isNonDefaultSort ? palette.accent.opacity(0.15) : palette.cardSurface)
+        .clipShape(Capsule())
+        .fixedSize()
+        .onChange(of: store.destination) { _, _ in
+            if localShowPopover { localShowPopover = false }
+        }
+        .onChange(of: store.showFilterPopover) { _, isOpen in
+            if isOpen && localShowPopover { localShowPopover = false }
+        }
+    }
+}
+
 public struct CreatePlaylistSheet: View {
     @ObservedObject var store: TapeAmpStore
     @Environment(\.dismiss) private var dismiss

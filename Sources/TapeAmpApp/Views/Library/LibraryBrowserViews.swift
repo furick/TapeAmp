@@ -657,7 +657,7 @@ public struct AlbumWallView: View {
             .padding(.horizontal, compact ? 16 : 24)
             .padding(.vertical, compact ? 14 : 18)
 
-            TrackListTableView(store: store, tracks: albumTracks, palette: palette, compact: compact)
+            TrackListTableView(store: store, tracks: albumTracks, palette: palette, compact: compact, showAlbumColumn: false)
         }
     }
 }
@@ -1119,8 +1119,10 @@ private struct CDDiscAlbumCardView: View {
 // GBDMG01CartridgeCard.swift, GBPocketCartridgeCard.swift, and GBCAtomicCartridgeCard.swift.
 
 // ============================================================================
-// 2. Artist Browser: Desktop Master-Detail Split View (Apple Music / Swinsian)
-//    + Compact Drill-Down — Showing BOTH All Albums & All Tracks!
+// 2. Unified Full-Width Artist Browser (Roon / Plexamp / Spotify / QQ Music)
+//    Level 1: Full-Width Artist Index (Circular Portrait Grid <-> Compact List)
+//    Level 2: Full-Width Artist Profile (`歌曲 | 专辑` Tabs + Local Context Sort)
+//    Level 3: Independent Album Detail Page (Clickable 3-Level Breadcrumb)
 // ============================================================================
 
 public struct ArtistBrowserView: View {
@@ -1132,6 +1134,8 @@ public struct ArtistBrowserView: View {
     @State private var activeJumpLetter: String? = nil
     @State private var hudLetter: String? = nil
     @State private var hudDismissTask: Task<Void, Never>? = nil
+    @State private var artistListScrollWidth: CGFloat = 0
+    @State private var artistListOuterWidth: CGFloat = 0
 
     public init(
         store: TapeAmpStore,
@@ -1177,290 +1181,272 @@ public struct ArtistBrowserView: View {
     }
 
     public var body: some View {
-        if compact {
-            compactArtistBody
+        if let artist = session.selectedArtist {
+            artistDetailStage(artist)
         } else {
-            desktopMasterDetailBody
+            artistIndexStage
         }
     }
 
-    // MARK: - Desktop Master-Detail Split View (`!compact`)
+    // MARK: - Level 1: Unified Full-Width Artist Index (Circular Grid <-> Compact List)
 
-    private var desktopMasterDetailBody: some View {
+    private var artistIndexStage: some View {
         let alphaIndex = session.artistAlphabetIndex
         let useAlpha = showAlphabetBar
+        let artistsSort = store.appliedSortSpec(for: .artists)
+        let showYearMeta = (artistsSort.field == .year)
 
-        return ZStack {
-            VStack(spacing: 0) {
-                if session.filteredArtists.isEmpty {
-                    emptyArtistsView
-                } else {
-                    // Wrap ONLY the horizontal A–Z bar + Left Artist list inside ScrollViewReader so the Right Detail ScrollView stays completely isolated!
-                    ScrollViewReader { scrollProxy in
-                        VStack(spacing: 0) {
-                            if useAlpha {
-                                let artistsSort = store.appliedSortSpec(for: .artists)
-                                HorizontalAlphabetJumpBar(
-                                    availableLetters: alphaIndex.availableLetters,
-                                    countsByLetter: alphaIndex.countsByLetter,
-                                    activeLetter: activeJumpLetter,
-                                    fieldBadge: artistsSort.alphabetIndexFieldBadge(for: .artists),
-                                    palette: palette,
-                                    compact: false,
-                                    descending: artistsSort.direction == .descending
-                                ) { letter in
-                                    _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
-                                }
-                            }
+        return ScrollViewReader { scrollProxy in
+            ZStack {
+                VStack(spacing: 0) {
+                    if useAlpha {
+                        HorizontalAlphabetJumpBar(
+                            availableLetters: alphaIndex.availableLetters,
+                            countsByLetter: alphaIndex.countsByLetter,
+                            activeLetter: activeJumpLetter,
+                            fieldBadge: artistsSort.alphabetIndexFieldBadge(for: .artists),
+                            palette: palette,
+                            compact: compact,
+                            descending: artistsSort.direction == .descending
+                        ) { letter in
+                            _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
+                        }
+                    }
 
-                            HStack(spacing: 0) {
-                                // Left Master Pane: Artist List (~228pt)
-                                VStack(spacing: 0) {
-                                    HStack(spacing: 6) {
-                                        Text("\(session.filteredArtists.count) 位艺术家")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundColor(palette.secondaryText)
-                                        if let g = store.libraryFilter.genre {
-                                            Text("· \(g)")
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .foregroundColor(palette.accent)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        let artistsSort = store.appliedSortSpec(for: .artists)
-                                        Button(action: { store.toggleSortDirection(for: .artists) }) {
-                                            HStack(spacing: 2.5) {
-                                                Text(artistsSort.field.shortLabel(for: .artists))
-                                                    .lineLimit(1)
-                                                Image(systemName: artistsSort.direction.iconName)
-                                                    .font(.system(size: 8.5, weight: .bold))
+                    if session.filteredArtists.isEmpty {
+                        emptyArtistsView
+                    } else if session.artistIndexLayoutMode == .grid {
+                        LayoutIsolationBarrier {
+                            ScrollView {
+                                let cardMin: CGFloat = compact ? 106 : 126
+                                let cardMax: CGFloat = compact ? 132 : 160
+                                let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: compact ? 14 : 20)]
+                                LazyVGrid(columns: cols, spacing: compact ? 16 : 22) {
+                                    if useAlpha {
+                                        ForEach(alphaIndex.sections) { section in
+                                            Section {
+                                                ForEach(section.items) { artist in
+                                                    ArtistIndexGridCardView(
+                                                        artist: artist,
+                                                        avatarSize: compact ? 86 : 112,
+                                                        showYearMeta: showYearMeta,
+                                                        palette: palette,
+                                                        onSelect: { session.selectArtist(artist) },
+                                                        onPlay: { session.playArtist(artist) },
+                                                        onShuffle: { session.playArtist(artist, shuffled: true) }
+                                                    )
+                                                    .id(artist.id)
+                                                }
+                                            } header: {
+                                                AlphabetSectionHeaderView(
+                                                    letter: section.letter,
+                                                    count: section.items.count,
+                                                    palette: palette,
+                                                    compact: compact
+                                                )
+                                                .id(AlphabetScrollAnchor.sectionID(section.letter))
                                             }
-                                            .font(.system(size: 10))
-                                            .foregroundColor(palette.secondaryText.opacity(0.8))
-                                            .contentShape(Rectangle())
                                         }
-                                        .buttonStyle(.plain)
-                                        .help("点击翻转艺术家排序方向（\(artistsSort.field.directionLabel(artistsSort.direction))）")
+                                    } else {
+                                        ForEach(session.filteredArtists) { artist in
+                                            ArtistIndexGridCardView(
+                                                artist: artist,
+                                                avatarSize: compact ? 86 : 112,
+                                                showYearMeta: showYearMeta,
+                                                palette: palette,
+                                                onSelect: { session.selectArtist(artist) },
+                                                onPlay: { session.playArtist(artist) },
+                                                onShuffle: { session.playArtist(artist, shuffled: true) }
+                                            )
+                                            .id(artist.id)
+                                        }
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .overlay(Rectangle().fill(palette.border.opacity(0.6)).frame(height: 1), alignment: .bottom)
+                                }
+                                .id(session.artistListRenderGeneration)
+                                .padding(.horizontal, compact ? 14 : 24)
+                                .padding(.top, compact ? 12 : 16)
+                                .padding(.bottom, 28)
+                            }
+                        }
+                    } else {
+                        // Compact Full-Width Artist List (with clickable sortable column headers & exact scrollbar alignment!)
+                        let listOuterPad: CGFloat = compact ? 10 : 18
+                        let rowInnerPad: CGFloat = compact ? 8 : 10
+                        let effWidth: CGFloat = artistListScrollWidth > 1 ? artistListScrollWidth : artistListOuterWidth
 
-                                    LayoutIsolationBarrier {
-                                        ScrollView {
-                                            LazyVStack(spacing: 2) {
-                                                if useAlpha {
-                                                    ForEach(alphaIndex.sections) { section in
-                                                        AlphabetSectionHeaderView(
-                                                            letter: section.letter,
-                                                            count: section.items.count,
-                                                            palette: palette,
-                                                            compact: true
-                                                        )
-                                                        .id(AlphabetScrollAnchor.sectionID(section.letter))
-
-                                                        ForEach(section.items) { artist in
-                                                            ArtistMasterRowView(
-                                                                artist: artist,
-                                                                isSelected: session.selectedArtist?.id == artist.id,
-                                                                palette: palette
-                                                            ) {
-                                                                session.selectArtist(artist)
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    ForEach(session.filteredArtists) { artist in
-                                                        ArtistMasterRowView(
-                                                            artist: artist,
-                                                            isSelected: session.selectedArtist?.id == artist.id,
-                                                            palette: palette
-                                                        ) {
-                                                            session.selectArtist(artist)
-                                                        }
-                                                    }
+                        VStack(spacing: 0) {
+                            artistListHeaderRow(activeSort: store.activeSortSpec(for: .artists))
+                                .padding(.horizontal, listOuterPad + rowInnerPad)
+                                .frame(width: effWidth > 1 ? effWidth : nil, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear
+                                            .onAppear {
+                                                if geo.size.width > 1 && abs(geo.size.width - artistListOuterWidth) > 0.5 {
+                                                    artistListOuterWidth = geo.size.width
                                                 }
                                             }
-                                            .id(session.artistListRenderGeneration)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 6)
-                                            .padding(.bottom, 20)
-                                        }
-                                    }
-                                }
-                                .frame(width: 228)
-                                .background(
-                                    KeyboardAlphabetJumpMonitor(isEnabled: useAlpha) { letter in
-                                        triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
+                                            .onChange(of: geo.size.width) { _, w in
+                                                if w > 1 && abs(w - artistListOuterWidth) > 0.5 {
+                                                    artistListOuterWidth = w
+                                                }
+                                            }
                                     }
                                 )
 
-                                Rectangle()
-                                    .fill(palette.border)
-                                    .frame(width: 1)
+                            Divider()
+                                .opacity(0.18)
+                                .padding(.horizontal, listOuterPad + rowInnerPad)
+                                .frame(width: effWidth > 1 ? effWidth : nil, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                                // Right Detail Stage: Hero + All Albums + All Tracks
-                                if let artist = session.selectedArtist {
-                                    artistDetailStage(artist, showBackButton: false)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                } else {
-                                    VStack(spacing: 8) {
-                                        Image(systemName: "person.2")
-                                            .font(.system(size: 30))
-                                            .foregroundColor(palette.secondaryText.opacity(0.4))
-                                        Text("从左侧选择一位艺术家")
-                                            .font(.system(size: 13))
-                                            .foregroundColor(palette.secondaryText)
-                                    }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let hud = hudLetter {
-                AlphabetJumpHUDView(
-                    letter: hud,
-                    count: alphaIndex.countsByLetter[hud] ?? 0,
-                    palette: palette
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            }
-        }
-        .onAppear {
-            session.ensureDefaultArtistSelectedIfNeeded(autoSelectFirst: true)
-        }
-        .onChange(of: session.filteredArtists.first?.id) { _, _ in
-            session.ensureDefaultArtistSelectedIfNeeded(autoSelectFirst: true)
-        }
-        .onChange(of: session.filteredArtists.count) { _, _ in
-            session.ensureDefaultArtistSelectedIfNeeded(autoSelectFirst: true)
-        }
-        .onChange(of: session.artistListRenderGeneration) { _, _ in
-            activeJumpLetter = nil
-        }
-        .onDisappear {
-            hudDismissTask?.cancel()
-        }
-    }
-
-    // MARK: - Compact Hardware Wing Body (`compact == true`)
-
-    private var compactArtistBody: some View {
-        Group {
-            if let artist = session.selectedArtist {
-                artistDetailStage(artist, showBackButton: true)
-            } else {
-                let alphaIndex = session.artistAlphabetIndex
-                let useAlpha = showAlphabetBar
-
-                ScrollViewReader { scrollProxy in
-                    ZStack {
-                        VStack(spacing: 0) {
-                            if useAlpha {
-                                let artistsSort = store.appliedSortSpec(for: .artists)
-                                HorizontalAlphabetJumpBar(
-                                    availableLetters: alphaIndex.availableLetters,
-                                    countsByLetter: alphaIndex.countsByLetter,
-                                    activeLetter: activeJumpLetter,
-                                    fieldBadge: artistsSort.alphabetIndexFieldBadge(for: .artists),
-                                    palette: palette,
-                                    compact: true,
-                                    descending: artistsSort.direction == .descending
-                                ) { letter in
-                                    _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
-                                }
-                            }
-
-                            if session.filteredArtists.isEmpty {
-                                emptyArtistsView
-                            } else {
+                            LayoutIsolationBarrier {
                                 ScrollView {
-                                    let cols = [GridItem(.adaptive(minimum: 112, maximum: 138), spacing: 14)]
-                                    LazyVGrid(columns: cols, spacing: 18) {
+                                    LazyVStack(spacing: 3) {
                                         if useAlpha {
                                             ForEach(alphaIndex.sections) { section in
-                                                Section {
-                                                    ForEach(section.items) { artist in
-                                                        compactArtistGridCard(artist)
-                                                    }
-                                                } header: {
-                                                    AlphabetSectionHeaderView(
-                                                        letter: section.letter,
-                                                        count: section.items.count,
+                                                AlphabetSectionHeaderView(
+                                                    letter: section.letter,
+                                                    count: section.items.count,
+                                                    palette: palette,
+                                                    compact: compact
+                                                )
+                                                .id(AlphabetScrollAnchor.sectionID(section.letter))
+
+                                                ForEach(section.items) { artist in
+                                                    ArtistIndexListRowView(
+                                                        artist: artist,
                                                         palette: palette,
-                                                        compact: true
+                                                        compact: compact,
+                                                        onSelect: { session.selectArtist(artist) },
+                                                        onPlay: { session.playArtist(artist) },
+                                                        onShuffle: { session.playArtist(artist, shuffled: true) }
                                                     )
-                                                    .id(AlphabetScrollAnchor.sectionID(section.letter))
+                                                    .id(artist.id)
                                                 }
                                             }
                                         } else {
                                             ForEach(session.filteredArtists) { artist in
-                                                compactArtistGridCard(artist)
+                                                ArtistIndexListRowView(
+                                                    artist: artist,
+                                                    palette: palette,
+                                                    compact: compact,
+                                                    onSelect: { session.selectArtist(artist) },
+                                                    onPlay: { session.playArtist(artist) },
+                                                    onShuffle: { session.playArtist(artist, shuffled: true) }
+                                                )
+                                                .id(artist.id)
                                             }
                                         }
                                     }
                                     .id(session.artistListRenderGeneration)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 14)
+                                    .padding(.horizontal, listOuterPad)
+                                    .padding(.vertical, 8)
+                                    .padding(.bottom, 24)
+                                    .background(
+                                        GeometryReader { geo in
+                                            Color.clear
+                                                .onAppear {
+                                                    if geo.size.width > 1 && abs(geo.size.width - artistListScrollWidth) > 0.5 {
+                                                        artistListScrollWidth = geo.size.width
+                                                    }
+                                                }
+                                                .onChange(of: geo.size.width) { _, w in
+                                                    if w > 1 && abs(w - artistListScrollWidth) > 0.5 {
+                                                        artistListScrollWidth = w
+                                                    }
+                                                }
+                                        }
+                                    )
                                 }
                             }
                         }
-
-                        if let hud = hudLetter {
-                            AlphabetJumpHUDView(
-                                letter: hud,
-                                count: alphaIndex.countsByLetter[hud] ?? 0,
-                                palette: palette
-                            )
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                        }
-                    }
-                    .background(
-                        KeyboardAlphabetJumpMonitor(isEnabled: useAlpha) { letter in
-                            triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
-                        }
-                    )
-                    .onChange(of: session.artistListRenderGeneration) { _, _ in
-                        activeJumpLetter = nil
-                    }
-                    .onDisappear {
-                        hudDismissTask?.cancel()
                     }
                 }
+
+                if let hud = hudLetter {
+                    AlphabetJumpHUDView(
+                        letter: hud,
+                        count: alphaIndex.countsByLetter[hud] ?? 0,
+                        palette: palette
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
+            .background(
+                KeyboardAlphabetJumpMonitor(isEnabled: useAlpha) { letter in
+                    triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
+                }
+            )
+            .onAppear {
+                if let lastID = session.lastVisitedArtistID,
+                   session.filteredArtists.contains(where: { $0.id == lastID }) {
+                    DispatchQueue.main.async {
+                        scrollProxy.scrollTo(lastID, anchor: .center)
+                    }
+                }
+            }
+            .onChange(of: session.artistListRenderGeneration) { _, _ in
+                activeJumpLetter = nil
+            }
+            .onDisappear {
+                hudDismissTask?.cancel()
             }
         }
     }
 
-    private func compactArtistGridCard(_ artist: ArtistSummary) -> some View {
-        VStack(spacing: 8) {
-            AsyncArtworkView(
-                artworkKey: artist.sampleArtworkKey,
-                localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
-                remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
-                size: 92,
-                cornerRadius: 46
-            )
-            .shadow(color: .black.opacity(0.24), radius: 6, y: 3)
+    private func artistListHeaderRow(activeSort: LibrarySortSpec) -> some View {
+        HStack(spacing: 12) {
+            artistListSortableHeader(title: "艺术家（\(session.filteredArtists.count)）", field: .title, activeSort: activeSort, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(spacing: 2) {
-                Text(artist.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(palette.primaryText)
-                    .lineLimit(1)
-                Text("\(artist.albumCount) 专辑 · \(artist.trackCount) 首")
-                    .font(.system(size: 10))
-                    .foregroundColor(palette.secondaryText)
-                    .lineLimit(1)
+            if !compact {
+                artistListSortableHeader(title: "专辑", field: .albumCount, activeSort: activeSort, alignment: .trailing)
+                    .frame(width: 68, alignment: .trailing)
+                artistListSortableHeader(title: "曲目", field: .trackCount, activeSort: activeSort, alignment: .trailing)
+                    .frame(width: 72, alignment: .trailing)
+                artistListSortableHeader(title: "作品年份", field: .year, activeSort: activeSort, alignment: .trailing)
+                    .frame(width: 76, alignment: .trailing)
+            } else {
+                artistListSortableHeader(title: "曲目", field: .trackCount, activeSort: activeSort, alignment: .trailing)
+                    .frame(width: 56, alignment: .trailing)
             }
+
+            Spacer().frame(width: 16)
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            session.selectArtist(artist)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundColor(palette.secondaryText)
+        .padding(.vertical, 7)
+    }
+
+    private func artistListSortableHeader(
+        title: String,
+        field: LibrarySortField,
+        activeSort: LibrarySortSpec,
+        alignment: Alignment
+    ) -> some View {
+        let isActive = (activeSort.field == field)
+        return Button(action: {
+            store.setSortField(field, for: .artists)
+        }) {
+            HStack(spacing: 3.5) {
+                if alignment == .trailing { Spacer(minLength: 0) }
+                Text(title).lineLimit(1)
+                if isActive {
+                    Image(systemName: activeSort.direction.chevronName)
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(palette.accent)
+                }
+                if alignment == .leading { Spacer(minLength: 0) }
+            }
+            .foregroundColor(isActive ? palette.primaryText : palette.secondaryText)
+            .font(.system(size: 11, weight: isActive ? .bold : .medium))
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help("按「\(field.label(for: .artists))」排序（再次点击翻转升序/降序）")
     }
 
     private var emptyArtistsView: some View {
@@ -1484,66 +1470,129 @@ public struct ArtistBrowserView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Artist Right Stage: (1) Artist Profile (`歌曲 | 专辑` Tabs) OR (2) Independent Album Detail Page
+    // MARK: - Level 2 & 3: Independent Full-Width Artist Profile (`歌曲 | 专辑`) OR Album Detail Page
 
     @ViewBuilder
-    private func artistDetailStage(_ artist: ArtistSummary, showBackButton: Bool) -> some View {
+    private func artistDetailStage(_ artist: ArtistSummary) -> some View {
         if let drilledAlbum = session.selectedArtistAlbum {
-            artistAlbumDetailPage(artist: artist, album: drilledAlbum, showArtistBack: showBackButton)
+            artistAlbumDetailPage(artist: artist, album: drilledAlbum)
         } else {
-            artistProfilePage(artist, showBackButton: showBackButton)
+            artistProfilePage(artist)
         }
     }
 
-    private func artistProfilePage(_ artist: ArtistSummary, showBackButton: Bool) -> some View {
+    private func artistProfilePage(_ artist: ArtistSummary) -> some View {
         let allArtistTracks = session.loadedArtistTracks
         let artistAlbums = session.loadedArtistAlbums
         let bus = store.commandBus
-        let hPad: CGFloat = compact ? 14 : 22
+        let hPad: CGFloat = compact ? 14 : 24
         let totalDuration = session.loadedArtistTotalDuration
         let hasHiRes = session.loadedArtistHasHiRes
         let albumCountDisplay = artistAlbums.isEmpty ? artist.albumCount : artistAlbums.count
         let trackCountDisplay = allArtistTracks.isEmpty ? artist.trackCount : allArtistTracks.count
 
         return VStack(alignment: .leading, spacing: 0) {
-            if showBackButton {
-                HStack(spacing: 10) {
-                    Button(action: { session.selectArtist(nil) }) {
+            // 0. Top Back Breadcrumb + Active Narrowing Filter Chips (if any inherited from Artist Index)
+            HStack(spacing: 8) {
+                Button(action: { session.selectArtist(nil) }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
+                        Text("艺术家")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(palette.primaryText)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(palette.cardSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("返回艺术家索引 (⌘[ 或 Esc)")
+
+                Spacer(minLength: 4)
+
+                // Show dismissible active filter chips so user always knows if only a filtered subset is displayed
+                if let activeGenre = store.libraryFilter.genre {
+                    Button(action: { store.applyLibraryFilter { $0.genre = nil } }) {
                         HStack(spacing: 4) {
-                            Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            Text("返回艺术家")
+                            Text("流派：\(activeGenre)")
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
                         }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(palette.primaryText)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(palette.cardSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(palette.accent.opacity(0.15))
+                        .foregroundColor(palette.accent)
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    Spacer()
+                    .help("清除流派筛选以查看该艺术家全部作品")
                 }
-                .padding(.horizontal, hPad)
-                .padding(.top, 10)
-            }
 
-            // 1. Compact Artist Hero Header
-            HStack(alignment: .center, spacing: compact ? 12 : 16) {
+                if store.libraryFilter.specFilter != .all {
+                    Button(action: { store.applyLibraryFilter { $0.specFilter = .all } }) {
+                        HStack(spacing: 4) {
+                            Text(store.libraryFilter.specFilter.rawValue)
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color(hex: "#f59e0b").opacity(0.16))
+                        .foregroundColor(Color(hex: "#fbbf24"))
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("清除音质规格筛选")
+                }
+
+                if store.libraryFilter.sourceScope != .all {
+                    let scopeName: String = {
+                        switch store.libraryFilter.sourceScope {
+                        case .all: return ""
+                        case .localOnly: return "仅本地"
+                        case .source(let sid): return store.remoteSources.first(where: { $0.id == sid })?.name ?? "指定音源"
+                        }
+                    }()
+                    Button(action: { store.applyLibraryFilter { $0.sourceScope = .all } }) {
+                        HStack(spacing: 4) {
+                            Text("音源：\(scopeName)")
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(palette.accent.opacity(0.15))
+                        .foregroundColor(palette.accent)
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("清除音源范围筛选")
+                }
+            }
+            .padding(.horizontal, hPad)
+            .padding(.top, compact ? 10 : 12)
+
+            // 1. Compact Full-Width Artist Hero Header
+            HStack(alignment: .center, spacing: compact ? 12 : 18) {
                 AsyncArtworkView(
                     artworkKey: artist.sampleArtworkKey,
                     localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
                     remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: compact ? 62 : 76,
-                    cornerRadius: compact ? 31 : 38,
+                    size: compact ? 62 : 82,
+                    cornerRadius: compact ? 31 : 41,
                     bucket: .player
                 )
-                .shadow(color: .black.opacity(0.26), radius: 8, y: 3)
+                .shadow(color: .black.opacity(0.26), radius: 9, y: 3)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(artist.name)
-                            .font(.system(size: compact ? 18 : 22, weight: .bold))
+                            .font(.system(size: compact ? 18 : 24, weight: .bold))
                             .foregroundColor(palette.primaryText)
                             .lineLimit(1)
 
@@ -1609,10 +1658,10 @@ public struct ArtistBrowserView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, hPad)
-            .padding(.top, compact ? 10 : 14)
+            .padding(.top, compact ? 10 : 12)
             .padding(.bottom, 10)
 
-            // 2. QQ-Music / NetEase-Style Dual Tab Bar (`歌曲` | `专辑`) + Grid/List View Toggle
+            // 2. Dual Tab Bar (`歌曲` | `专辑`) + Context-Scoped Local Sort Capsule & Layout Switcher
             HStack(spacing: 20) {
                 ForEach(ArtistDetailTab.allCases) { tab in
                     let active = session.selectedArtistTab == tab
@@ -1643,39 +1692,56 @@ public struct ArtistBrowserView: View {
 
                 Spacer()
 
-                // NetEase-style 2-mode view switcher (`网格` | `清单`) when browsing Albums tab
-                if session.selectedArtistTab == .albums {
-                    HStack(spacing: 2) {
-                        ForEach(ArtistAlbumLayoutMode.allCases) { mode in
-                            let active = session.artistAlbumLayoutMode == mode
-                            Button(action: {
-                                session.artistAlbumLayoutMode = mode
-                            }) {
-                                Image(systemName: mode.iconName)
-                                    .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                                    .foregroundColor(active ? (palette.isLCDMonochrome ? palette.invertedHighlightText : .white) : palette.secondaryText)
-                                    .frame(width: 28, height: 22)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(active ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent) : Color.clear)
-                                    )
-                                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                // Local Sort Controls strictly scoped to the active Artist Tab (zero ambiguity!)
+                HStack(spacing: 8) {
+                    if session.selectedArtistTab == .tracks {
+                        LibrarySortCapsuleButton(
+                            store: store,
+                            context: .artistTracks,
+                            palette: palette,
+                            compact: compact
+                        )
+                    } else {
+                        LibrarySortCapsuleButton(
+                            store: store,
+                            context: .artistAlbums,
+                            palette: palette,
+                            compact: compact
+                        )
+
+                        // NetEase-style 2-mode view switcher (`网格` | `清单`) when browsing Albums tab
+                        HStack(spacing: 2) {
+                            ForEach(ArtistAlbumLayoutMode.allCases) { mode in
+                                let active = session.artistAlbumLayoutMode == mode
+                                Button(action: {
+                                    session.artistAlbumLayoutMode = mode
+                                }) {
+                                    Image(systemName: mode.iconName)
+                                        .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                                        .foregroundColor(active ? (palette.isLCDMonochrome ? palette.invertedHighlightText : .white) : palette.secondaryText)
+                                        .frame(width: 28, height: 22)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .fill(active ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent) : Color.clear)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .help(mode == .grid ? "封面网格视图" : "紧凑清单视图")
                             }
-                            .buttonStyle(.plain)
-                            .help(mode == .grid ? "封面网格视图" : "紧凑清单视图")
                         }
+                        .padding(2.5)
+                        .background(palette.cardSurface)
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(palette.border, lineWidth: 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .padding(2.5)
-                    .background(palette.cardSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(palette.border, lineWidth: 0.7))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .padding(.bottom, 4)
                 }
+                .padding(.bottom, 4)
             }
             .padding(.horizontal, hPad)
             .overlay(Rectangle().fill(palette.border.opacity(0.65)).frame(height: 1), alignment: .bottom)
 
-            // 3. Full-Height Dedicated Tab Content (Zero albums blocking tracks, zero scrolling down!)
+            // 3. Full-Height Dedicated Tab Content
             switch session.selectedArtistTab {
             case .tracks:
                 if session.isLoadingArtistDetail && allArtistTracks.isEmpty {
@@ -1692,7 +1758,12 @@ public struct ArtistBrowserView: View {
                         tracks: allArtistTracks,
                         palette: palette,
                         compact: compact,
-                        renderGeneration: session.trackListRenderGeneration
+                        sortContext: .artistTracks,
+                        activeSortSpec: store.activeSortSpec(for: .artistTracks),
+                        onSortColumn: { field in
+                            store.setSortField(field, for: .artistTracks)
+                        },
+                        renderGeneration: session.artistTrackRenderGeneration
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -1735,7 +1806,7 @@ public struct ArtistBrowserView: View {
                                     )
                                 }
                             }
-                            .id("artist-albums-grid-\(artist.id)-\(artistAlbums.count)")
+                            .id("artist-albums-grid-\(artist.id)-\(session.artistAlbumRenderGeneration)")
                             .padding(.horizontal, hPad)
                             .padding(.top, 14)
                             .padding(.bottom, 28)
@@ -1758,7 +1829,7 @@ public struct ArtistBrowserView: View {
                                     )
                                 }
                             }
-                            .id("artist-albums-list-\(artist.id)-\(artistAlbums.count)")
+                            .id("artist-albums-list-\(artist.id)-\(session.artistAlbumRenderGeneration)")
                             .padding(.horizontal, compact ? 10 : 18)
                             .padding(.top, 10)
                             .padding(.bottom, 28)
@@ -1770,11 +1841,10 @@ public struct ArtistBrowserView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Independent Album Detail Page opened inside the Artist view (QQ Music Fig. 5 style; instant `<` return!).
+    /// Independent Album Detail Page opened inside the Artist view (Clickable 3-level breadcrumb: `艺术家 › 艺人 › 专辑`).
     private func artistAlbumDetailPage(
         artist: ArtistSummary,
-        album: AlbumSummary,
-        showArtistBack: Bool
+        album: AlbumSummary
     ) -> some View {
         let albumTracks = session.loadedArtistAlbumTracks
         let first = albumTracks.first
@@ -1782,26 +1852,33 @@ public struct ArtistBrowserView: View {
         let hPad: CGFloat = compact ? 14 : 24
 
         return VStack(spacing: 0) {
-            // Top Breadcrumb Bar (`周杰伦  >  十一月的萧邦`)
-            HStack(spacing: 8) {
-                if showArtistBack {
-                    Button(action: { session.selectArtist(nil) }) {
+            // Top 3-Level Clickable Breadcrumb Bar (`艺术家 › 周杰伦 › 十一月的萧邦`)
+            HStack(spacing: 7) {
+                Button(action: { session.selectArtist(nil) }) {
+                    HStack(spacing: 4) {
                         Image(systemName: "person.2")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(palette.secondaryText)
-                            .frame(width: 24, height: 24)
-                            .background(palette.cardSurface)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("艺术家")
                     }
-                    .buttonStyle(.plain)
-                    .help("返回艺术家列表")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(palette.cardSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .help("返回艺术家索引")
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(palette.secondaryText.opacity(0.55))
 
                 Button(action: { session.closeArtistAlbum() }) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                         Text(artist.name)
                             .lineLimit(1)
                     }
@@ -1817,8 +1894,8 @@ public struct ArtistBrowserView: View {
                 .help("返回「\(artist.name)」专辑列表 (⌘[)")
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(palette.secondaryText.opacity(0.6))
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(palette.secondaryText.opacity(0.55))
 
                 Text(album.album)
                     .font(.system(size: 12, weight: .semibold))
@@ -1933,6 +2010,7 @@ public struct ArtistBrowserView: View {
                     tracks: albumTracks,
                     palette: palette,
                     compact: compact,
+                    showAlbumColumn: false,
                     renderGeneration: session.trackListRenderGeneration
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1958,60 +2036,197 @@ public struct ArtistBrowserView: View {
     }
 }
 
-/// Isolated left-pane artist row owning its own hover state for O(1) hover tracking.
-private struct ArtistMasterRowView: View {
+/// Roon / Plexamp-style circular portrait artist card for the full-width Artist Index Grid.
+private struct ArtistIndexGridCardView: View {
     let artist: ArtistSummary
-    let isSelected: Bool
+    let avatarSize: CGFloat
+    let showYearMeta: Bool
     let palette: SkinPalette
     let onSelect: () -> Void
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
-        let useLCDInvert = isSelected && palette.isLCDMonochrome
-        let titleFG: Color = useLCDInvert ? palette.invertedHighlightText : (isSelected ? palette.primaryText : palette.primaryText.opacity(0.92))
-        let subFG: Color = useLCDInvert ? palette.invertedHighlightText.opacity(0.85) : palette.secondaryText
-
-        Button(action: onSelect) {
-            HStack(spacing: 10) {
+        VStack(spacing: 9) {
+            ZStack {
                 AsyncArtworkView(
                     artworkKey: artist.sampleArtworkKey,
                     localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
                     remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: 34,
-                    cornerRadius: 17
+                    size: avatarSize,
+                    cornerRadius: avatarSize * 0.5
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isHovered ? palette.accent.opacity(0.85) : palette.border.opacity(0.45),
+                            lineWidth: isHovered ? 2.0 : 0.8
+                        )
+                )
+                .shadow(
+                    color: .black.opacity(isHovered ? 0.34 : 0.22),
+                    radius: isHovered ? 11 : 6,
+                    y: isHovered ? 5 : 3
                 )
 
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(artist.name)
-                        .font(.system(size: 12.5, weight: isSelected ? .bold : .medium))
-                        .foregroundColor(titleFG)
+                if isHovered {
+                    Circle()
+                        .fill(Color.black.opacity(0.28))
+                        .frame(width: avatarSize, height: avatarSize)
+                        .allowsHitTesting(false)
+
+                    Button(action: onPlay) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: avatarSize > 100 ? 15 : 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: avatarSize > 100 ? 40 : 34, height: avatarSize > 100 ? 40 : 34)
+                            .background(palette.accent.opacity(0.94))
+                            .clipShape(Circle())
+                            .contentShape(Circle())
+                            .shadow(color: .black.opacity(0.40), radius: 7, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("立即播放该艺术家曲目")
+                    .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                }
+            }
+            .frame(width: avatarSize, height: avatarSize)
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isHovered)
+
+            VStack(spacing: 2.5) {
+                Text(artist.name)
+                    .font(.system(size: avatarSize > 100 ? 13 : 12, weight: .semibold))
+                    .foregroundColor(isHovered ? palette.accent : palette.primaryText)
+                    .lineLimit(1)
+
+                if showYearMeta && artist.latestYear > 0 {
+                    Text("\(String(artist.latestYear)) · \(artist.albumCount) 专辑 · \(artist.trackCount) 首")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(palette.secondaryText)
                         .lineLimit(1)
+                } else {
                     Text("\(artist.albumCount) 专辑 · \(artist.trackCount) 首")
-                        .font(.system(size: 10))
-                        .foregroundColor(subFG)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(palette.secondaryText)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 46)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        useLCDInvert
-                            ? palette.invertedHighlightBg
-                            : (isSelected ? palette.accent.opacity(0.18) : (isHovered ? palette.cardSurface : Color.clear))
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isSelected && !useLCDInvert ? palette.accent.opacity(0.45) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isHovered ? palette.cardSurface.opacity(0.75) : Color.clear)
+        )
+        .contentShape(Rectangle())
         .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("查看艺术家主页", action: onSelect)
+            Button("播放全部曲目", action: onPlay)
+            Button("随机播放", action: onShuffle)
+        }
+    }
+}
+
+/// Audirvāna / Finder-style full-width compact artist row for fast scanning of 800+ artists.
+private struct ArtistIndexListRowView: View {
+    let artist: ArtistSummary
+    let palette: SkinPalette
+    let compact: Bool
+    let onSelect: () -> Void
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                AsyncArtworkView(
+                    artworkKey: artist.sampleArtworkKey,
+                    localAudioPath: artist.sampleFilePath.isEmpty ? nil : artist.sampleFilePath,
+                    remoteCoverURL: artist.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: 38,
+                    cornerRadius: 19
+                )
+                if isHovered {
+                    Circle()
+                        .fill(Color.black.opacity(0.40))
+                    Button(action: onPlay) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 24, height: 24)
+                            .background(palette.accent)
+                            .clipShape(Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("播放该艺术家")
+                }
+            }
+            .frame(width: 38, height: 38)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(artist.name)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(isHovered ? palette.accent : palette.primaryText)
+                    .lineLimit(1)
+                if compact {
+                    Text("\(artist.albumCount) 专辑\(artist.latestYear > 0 ? " · \(String(artist.latestYear))" : "")")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(palette.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !compact {
+                Text("\(artist.albumCount) 张")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 68, alignment: .trailing)
+
+                Text("\(artist.trackCount) 首")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 72, alignment: .trailing)
+
+                Text(artist.latestYear > 0 ? String(artist.latestYear) : "—")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(palette.secondaryText.opacity(0.85))
+                    .frame(width: 76, alignment: .trailing)
+            } else {
+                Text("\(artist.trackCount) 首")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 56, alignment: .trailing)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(palette.secondaryText.opacity(isHovered ? 0.85 : 0.35))
+                .frame(width: 16, alignment: .trailing)
+        }
+        .padding(.horizontal, compact ? 8 : 10)
+        .frame(height: 52)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isHovered ? palette.cardSurface : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button("查看艺术家主页", action: onSelect)
+            Button("播放全部曲目", action: onPlay)
+            Button("随机播放", action: onShuffle)
+        }
     }
 }
 
@@ -2391,8 +2606,91 @@ public struct PlaylistDetailView: View {
 }
 
 // ============================================================================
-// 4. Native macOS Track Table (Finder / Apple Music Multi-Select + Compact Mode!)
+// 4. Native macOS Track Table (Finder / Apple Music Multi-Select + Separate
+//    Title / Album / Artist Columns + Exact Scrollbar-Compensated Alignment!)
 // ============================================================================
+
+/// Single source of truth for exact pixel-aligned table column widths, paddings, and responsive breakpoints.
+/// Shared verbatim by header rows and data rows so headers NEVER drift relative to cells under either
+/// macOS `.legacy` (15pt mouse scrollbar) or `.overlay` (0pt trackpad scrollbar) styles!
+private struct TrackTableColumnLayout: Equatable {
+    let listOuterPadding: CGFloat
+    let rowInnerPadding: CGFloat
+    let spacing: CGFloat
+    let indexWidth: CGFloat
+    let titleWidth: CGFloat
+    let albumWidth: CGFloat
+    let artistWidth: CGFloat
+    let specWidth: CGFloat
+    let timeWidth: CGFloat
+    let actionsWidth: CGFloat
+    let showsAlbumColumn: Bool
+    let showsArtistColumn: Bool
+
+    init(
+        contentWidth: CGFloat,
+        compact: Bool,
+        showAlbumColumn: Bool = true,
+        timeWidth: CGFloat = 48
+    ) {
+        let isNarrowCompact = compact && contentWidth < 540
+        let outerPad: CGFloat = isNarrowCompact ? 6 : 16
+        let innerPad: CGFloat = isNarrowCompact ? 8 : 10
+        let gap: CGFloat = isNarrowCompact ? 8 : 12
+        let idxW: CGFloat = isNarrowCompact ? 24 : 30
+        let spcW: CGFloat = isNarrowCompact ? 104 : 114
+        let tmW: CGFloat = isNarrowCompact ? min(timeWidth, 68) : timeWidth
+        let actW: CGFloat = isNarrowCompact ? 42 : 48
+
+        let canShowAlbum = showAlbumColumn && contentWidth >= 540
+        let canShowArtist = !compact && contentWidth >= (canShowAlbum ? 720 : 600)
+
+        let colCount = 5 + (canShowAlbum ? 1 : 0) + (canShowArtist ? 1 : 0)
+        let fixedTotal = (outerPad + innerPad) * 2
+            + idxW + spcW + tmW + actW
+            + CGFloat(colCount - 1) * gap
+        let flexPool = max(140, contentWidth - fixedTotal)
+
+        let tW: CGFloat
+        let albW: CGFloat
+        let artW: CGFloat
+        if canShowAlbum && canShowArtist {
+            let rawArt = min(156, max(108, floor(flexPool * 0.22)))
+            let rawAlb = min(280, max(136, floor(flexPool * 0.34)))
+            let rawTit = max(140, flexPool - rawAlb - rawArt)
+            tW = rawTit
+            albW = rawAlb
+            artW = max(92, flexPool - rawTit - rawAlb)
+        } else if canShowAlbum {
+            let rawAlb = min(240, max(124, floor(flexPool * 0.40)))
+            tW = max(120, flexPool - rawAlb)
+            albW = max(100, flexPool - tW)
+            artW = 0
+        } else if canShowArtist {
+            let rawArt = min(180, max(116, floor(flexPool * 0.28)))
+            tW = max(140, flexPool - rawArt)
+            albW = 0
+            artW = max(100, flexPool - tW)
+        } else {
+            tW = flexPool
+            albW = 0
+            artW = 0
+        }
+
+        self.listOuterPadding = outerPad
+        self.rowInnerPadding = innerPad
+        self.spacing = gap
+        self.indexWidth = idxW
+        self.titleWidth = tW
+        self.albumWidth = albW
+        self.artistWidth = artW
+        self.specWidth = spcW
+        self.timeWidth = tmW
+        self.actionsWidth = actW
+        self.showsAlbumColumn = canShowAlbum
+        self.showsArtistColumn = canShowArtist
+    }
+}
 
 public struct TrackListTableView: View {
     @ObservedObject var store: TapeAmpStore
@@ -2400,9 +2698,11 @@ public struct TrackListTableView: View {
     public let palette: SkinPalette
     public var activeCustomPlaylistID: String? = nil
     public var compact: Bool = false
+    public var showAlbumColumn: Bool = true
     public var alphabetIndex: LibraryAlphabetIndex<TrackRecord>? = nil
     public var alphabetFieldBadge: String = "歌名"
     public var alphabetDescending: Bool = false
+    public var sortContext: LibrarySortContext = .tracks
     public var activeSortSpec: LibrarySortSpec? = nil
     public var onSortColumn: ((LibrarySortField) -> Void)? = nil
     public var renderGeneration: UInt64 = 0
@@ -2410,6 +2710,8 @@ public struct TrackListTableView: View {
     @State private var activeJumpLetter: String? = nil
     @State private var hudLetter: String? = nil
     @State private var hudDismissTask: Task<Void, Never>? = nil
+    @State private var scrollContentWidth: CGFloat = 0
+    @State private var outerWidth: CGFloat = 0
 
     public init(
         store: TapeAmpStore,
@@ -2417,9 +2719,11 @@ public struct TrackListTableView: View {
         palette: SkinPalette,
         activeCustomPlaylistID: String? = nil,
         compact: Bool = false,
+        showAlbumColumn: Bool = true,
         alphabetIndex: LibraryAlphabetIndex<TrackRecord>? = nil,
         alphabetFieldBadge: String = "歌名",
         alphabetDescending: Bool = false,
+        sortContext: LibrarySortContext = .tracks,
         activeSortSpec: LibrarySortSpec? = nil,
         onSortColumn: ((LibrarySortField) -> Void)? = nil,
         renderGeneration: UInt64 = 0
@@ -2429,9 +2733,11 @@ public struct TrackListTableView: View {
         self.palette = palette
         self.activeCustomPlaylistID = activeCustomPlaylistID
         self.compact = compact
+        self.showAlbumColumn = showAlbumColumn
         self.alphabetIndex = alphabetIndex
         self.alphabetFieldBadge = alphabetFieldBadge
         self.alphabetDescending = alphabetDescending
+        self.sortContext = sortContext
         self.activeSortSpec = activeSortSpec
         self.onSortColumn = onSortColumn
         self.renderGeneration = renderGeneration
@@ -2465,6 +2771,19 @@ public struct TrackListTableView: View {
 
     public var body: some View {
         let activeAlpha = (alphabetIndex?.sections.isEmpty == false) ? alphabetIndex : nil
+        let effectiveWidth = scrollContentWidth > 1 ? scrollContentWidth : (outerWidth > 1 ? outerWidth : (compact ? 420 : 880))
+        let colLayout = TrackTableColumnLayout(
+            contentWidth: effectiveWidth,
+            compact: compact,
+            showAlbumColumn: showAlbumColumn,
+            timeWidth: 48
+        )
+        let titleColumnLabel: String = {
+            if colLayout.showsAlbumColumn {
+                return colLayout.showsArtistColumn ? "歌曲" : "歌曲 / 艺术家"
+            }
+            return colLayout.showsArtistColumn ? "歌曲" : "歌曲 / 专辑"
+        }()
 
         ScrollViewReader { scrollProxy in
             ZStack {
@@ -2483,32 +2802,80 @@ public struct TrackListTableView: View {
                         }
                     }
 
-                    HStack(spacing: 10) {
+                    // Pixel-locked Table Header: shares exact width, padding, spacing & column geometry with ScrollView rows!
+                    HStack(spacing: colLayout.spacing) {
                         Text("#")
-                            .frame(width: compact ? 24 : 30, alignment: .trailing)
+                            .frame(width: colLayout.indexWidth, alignment: .trailing)
+
                         sortableHeaderColumn(
-                            title: compact ? "歌曲 / 艺术家" : "歌曲 / 专辑",
+                            title: titleColumnLabel,
                             field: .title,
                             alignment: .leading
                         )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        if !compact {
-                            sortableHeaderColumn(title: "艺术家", field: .artist, alignment: .leading)
-                                .frame(width: 132, alignment: .leading)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                        if colLayout.showsAlbumColumn {
+                            sortableHeaderColumn(
+                                title: "专辑",
+                                field: .album,
+                                alignment: .leading
+                            )
+                            .frame(width: colLayout.albumWidth, alignment: .leading)
                         }
-                        sortableHeaderColumn(title: "规格", field: .audioSpec, alignment: .leading)
-                            .frame(width: compact ? 104 : 110, alignment: .leading)
-                        sortableHeaderColumn(title: "时长", field: .duration, alignment: .trailing)
-                            .frame(width: 48, alignment: .trailing)
+
+                        if colLayout.showsArtistColumn {
+                            sortableHeaderColumn(
+                                title: "艺术家",
+                                field: .artist,
+                                alignment: .leading
+                            )
+                            .frame(width: colLayout.artistWidth, alignment: .leading)
+                        }
+
+                        sortableHeaderColumn(
+                            title: "规格",
+                            field: .audioSpec,
+                            alignment: .leading
+                        )
+                        .frame(width: colLayout.specWidth, alignment: .leading)
+
+                        sortableHeaderColumn(
+                            title: "时长",
+                            field: .duration,
+                            alignment: .trailing
+                        )
+                        .frame(width: colLayout.timeWidth, alignment: .trailing)
+
                         Text("操作")
-                            .frame(width: compact ? 42 : 50, alignment: .trailing)
+                            .frame(width: colLayout.actionsWidth, alignment: .trailing)
                     }
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(palette.secondaryText)
-                    .padding(.horizontal, compact ? 16 : 24)
+                    .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
                     .padding(.vertical, 7)
+                    .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear {
+                                    if geo.size.width > 1 && abs(geo.size.width - outerWidth) > 0.5 {
+                                        outerWidth = geo.size.width
+                                    }
+                                }
+                                .onChange(of: geo.size.width) { _, w in
+                                    if w > 1 && abs(w - outerWidth) > 0.5 {
+                                        outerWidth = w
+                                    }
+                                }
+                        }
+                    )
 
-                    Divider().opacity(0.18).padding(.horizontal, compact ? 16 : 24)
+                    Divider()
+                        .opacity(0.18)
+                        .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
+                        .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     if tracks.isEmpty {
                         VStack(spacing: 10) {
@@ -2532,19 +2899,34 @@ public struct TrackListTableView: View {
                                             .id(AlphabetScrollAnchor.sectionID(section.letter))
 
                                             ForEach(Array(section.items.enumerated()), id: \.element.id) { offset, track in
-                                                trackRow(track, index: section.startIndex + offset + 1)
+                                                trackRow(track, index: section.startIndex + offset + 1, layout: colLayout)
                                             }
                                         }
                                     } else {
                                         ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
-                                            trackRow(track, index: idx + 1)
+                                            trackRow(track, index: idx + 1, layout: colLayout)
                                         }
                                     }
                                 }
                                 .id(renderGeneration)
-                                .padding(.horizontal, compact ? 6 : 18)
+                                .padding(.horizontal, colLayout.listOuterPadding)
                                 .padding(.vertical, 6)
                                 .padding(.bottom, 22)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear
+                                            .onAppear {
+                                                if geo.size.width > 1 && abs(geo.size.width - scrollContentWidth) > 0.5 {
+                                                    scrollContentWidth = geo.size.width
+                                                }
+                                            }
+                                            .onChange(of: geo.size.width) { _, w in
+                                                if w > 1 && abs(w - scrollContentWidth) > 0.5 {
+                                                    scrollContentWidth = w
+                                                }
+                                            }
+                                    }
+                                )
                             }
                         }
                     }
@@ -2579,7 +2961,7 @@ public struct TrackListTableView: View {
         field: LibrarySortField,
         alignment: Alignment
     ) -> some View {
-        if let onSortColumn {
+        if let onSortColumn, LibrarySortField.availableFields(for: sortContext).contains(field) {
             let isActive = (activeSortSpec?.field == field)
             Button(action: { onSortColumn(field) }) {
                 HStack(spacing: 3.5) {
@@ -2603,14 +2985,15 @@ public struct TrackListTableView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("按「\(field.label(for: .tracks))」排序（再次点击翻转升序/降序）")
+            .help("按「\(field.label(for: sortContext))」排序（再次点击翻转升序/降序）")
         } else {
             Text(title)
                 .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: alignment)
         }
     }
 
-    private func trackRow(_ track: TrackRecord, index: Int) -> some View {
+    private func trackRow(_ track: TrackRecord, index: Int, layout: TrackTableColumnLayout) -> some View {
         TrackRowItemView(
             track: track,
             index: index,
@@ -2622,7 +3005,7 @@ public struct TrackListTableView: View {
             isCached: track.originType == .remote && store.isTrackPrefixCached(track),
             palette: palette,
             activeCustomPlaylistID: activeCustomPlaylistID,
-            compact: compact,
+            layout: layout,
             onSingleClick: {
                 let ids = NSEvent.modifierFlags.contains(.shift) ? tracks.map(\.id) : []
                 store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
@@ -2663,7 +3046,7 @@ private struct TrackRowItemView: View {
     let isCached: Bool
     let palette: SkinPalette
     let activeCustomPlaylistID: String?
-    let compact: Bool
+    let layout: TrackTableColumnLayout
     let onSingleClick: () -> Void
     let onDoubleClick: () -> Void
     let onToggleFavorite: () -> Void
@@ -2676,8 +3059,17 @@ private struct TrackRowItemView: View {
 
     var body: some View {
         let isRemote = track.originType == .remote
+        let subtitleText: String? = {
+            if layout.showsAlbumColumn {
+                return layout.showsArtistColumn ? nil : track.artist
+            }
+            if layout.showsArtistColumn {
+                return nil
+            }
+            return "\(track.artist) · \(track.album)"
+        }()
 
-        HStack(spacing: 10) {
+        HStack(spacing: layout.spacing) {
             Group {
                 if isCurrent {
                     Image(systemName: isPlaying ? "waveform" : "pause.fill")
@@ -2688,7 +3080,7 @@ private struct TrackRowItemView: View {
                 }
             }
             .font(.system(size: 11, weight: isCurrent ? .bold : .regular, design: .monospaced))
-            .frame(width: compact ? 24 : 30, alignment: .trailing)
+            .frame(width: layout.indexWidth, alignment: .trailing)
 
             HStack(spacing: 10) {
                 AsyncArtworkView(
@@ -2725,20 +3117,30 @@ private struct TrackRowItemView: View {
                         }
                     }
 
-                    Text(compact ? "\(track.artist) · \(track.album)" : track.album)
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.secondaryText)
-                        .lineLimit(1)
+                    if let subtitleText, !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            if !compact {
+            if layout.showsAlbumColumn {
+                Text(track.album)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .frame(width: layout.albumWidth, alignment: .leading)
+            }
+
+            if layout.showsArtistColumn {
                 Text(track.artist)
                     .font(.system(size: 12))
                     .foregroundColor(palette.secondaryText)
                     .lineLimit(1)
-                    .frame(width: 132, alignment: .leading)
+                    .frame(width: layout.artistWidth, alignment: .leading)
             }
 
             Text(track.specBadge)
@@ -2750,12 +3152,12 @@ private struct TrackRowItemView: View {
                 .cornerRadius(5)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .frame(width: compact ? 104 : 110, alignment: .leading)
+                .frame(width: layout.specWidth, alignment: .leading)
 
             Text(formatClock(track.duration))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(palette.secondaryText)
-                .frame(width: 48, alignment: .trailing)
+                .frame(width: layout.timeWidth, alignment: .trailing)
 
             HStack(spacing: 6) {
                 if let pid = activeCustomPlaylistID {
@@ -2786,9 +3188,9 @@ private struct TrackRowItemView: View {
                 .buttonStyle(.plain)
                 .help("红心收藏")
             }
-            .frame(width: compact ? 42 : 50, alignment: .trailing)
+            .frame(width: layout.actionsWidth, alignment: .trailing)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, layout.rowInnerPadding)
         .frame(height: 50)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -2870,6 +3272,9 @@ public struct PlayHistoryView: View {
     public let palette: SkinPalette
     public var compact: Bool = false
 
+    @State private var scrollContentWidth: CGFloat = 0
+    @State private var outerWidth: CGFloat = 0
+
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,
@@ -2893,6 +3298,19 @@ public struct PlayHistoryView: View {
         let entries = visibleEntries
         let queueTracks = session.filteredHistoryTracks
         let bus = store.commandBus
+        let effectiveWidth = scrollContentWidth > 1 ? scrollContentWidth : (outerWidth > 1 ? outerWidth : (compact ? 420 : 880))
+        let colLayout = TrackTableColumnLayout(
+            contentWidth: effectiveWidth,
+            compact: compact,
+            showAlbumColumn: true,
+            timeWidth: 76
+        )
+        let titleColumnLabel: String = {
+            if colLayout.showsAlbumColumn {
+                return colLayout.showsArtistColumn ? "歌曲" : "歌曲 / 艺术家"
+            }
+            return colLayout.showsArtistColumn ? "歌曲" : "歌曲 / 专辑"
+        }()
 
         VStack(spacing: 0) {
             // Action header bar
@@ -2929,33 +3347,58 @@ public struct PlayHistoryView: View {
                     .controlSize(.small)
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
             .padding(.top, 10)
             .padding(.bottom, 8)
 
-            // Column headers
-            HStack(spacing: 10) {
+            // Pixel-locked Column headers (separate Title / Album / Artist + scrollbar-compensated!)
+            HStack(spacing: colLayout.spacing) {
                 Text("#")
-                    .frame(width: compact ? 24 : 30, alignment: .trailing)
-                Text(compact ? "歌曲 / 艺术家" : "歌曲 / 专辑")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if !compact {
+                    .frame(width: colLayout.indexWidth, alignment: .trailing)
+                Text(titleColumnLabel)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                if colLayout.showsAlbumColumn {
+                    Text("专辑")
+                        .frame(width: colLayout.albumWidth, alignment: .leading)
+                }
+                if colLayout.showsArtistColumn {
                     Text("艺术家")
-                        .frame(width: 132, alignment: .leading)
+                        .frame(width: colLayout.artistWidth, alignment: .leading)
                 }
                 Text("规格")
-                    .frame(width: compact ? 88 : 102, alignment: .leading)
+                    .frame(width: colLayout.specWidth, alignment: .leading)
                 Text("播放时间")
-                    .frame(width: 76, alignment: .trailing)
+                    .frame(width: colLayout.timeWidth, alignment: .trailing)
                 Text("操作")
-                    .frame(width: 50, alignment: .trailing)
+                    .frame(width: colLayout.actionsWidth, alignment: .trailing)
             }
             .font(.system(size: 11, weight: .medium))
             .foregroundColor(palette.secondaryText)
-            .padding(.horizontal, compact ? 14 : 24)
+            .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
             .padding(.vertical, 7)
+            .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            if geo.size.width > 1 && abs(geo.size.width - outerWidth) > 0.5 {
+                                outerWidth = geo.size.width
+                            }
+                        }
+                        .onChange(of: geo.size.width) { _, w in
+                            if w > 1 && abs(w - outerWidth) > 0.5 {
+                                outerWidth = w
+                            }
+                        }
+                }
+            )
 
-            Divider().opacity(0.18).padding(.horizontal, compact ? 14 : 24)
+            Divider()
+                .opacity(0.18)
+                .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
+                .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             if entries.isEmpty {
                 VStack(spacing: 10) {
@@ -2984,7 +3427,7 @@ public struct PlayHistoryView: View {
                                     isPlaying: store.playbackState == .playing,
                                     isSelected: store.selectedTrackIDs.contains(track.id),
                                     palette: palette,
-                                    compact: compact,
+                                    layout: colLayout,
                                     onSingleClick: {
                                         let ids = NSEvent.modifierFlags.contains(.shift) ? queueTracks.map(\.id) : []
                                         store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
@@ -3008,9 +3451,24 @@ public struct PlayHistoryView: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, colLayout.listOuterPadding)
                         .padding(.vertical, 6)
                         .padding(.bottom, 22)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear {
+                                        if geo.size.width > 1 && abs(geo.size.width - scrollContentWidth) > 0.5 {
+                                            scrollContentWidth = geo.size.width
+                                        }
+                                    }
+                                    .onChange(of: geo.size.width) { _, w in
+                                        if w > 1 && abs(w - scrollContentWidth) > 0.5 {
+                                            scrollContentWidth = w
+                                        }
+                                    }
+                            }
+                        )
                     }
                 }
             }
@@ -3026,7 +3484,7 @@ private struct PlayHistoryRowItemView: View {
     let isPlaying: Bool
     let isSelected: Bool
     let palette: SkinPalette
-    let compact: Bool
+    let layout: TrackTableColumnLayout
     let onSingleClick: () -> Void
     let onDoubleClick: () -> Void
     let onToggleFavorite: () -> Void
@@ -3038,7 +3496,17 @@ private struct PlayHistoryRowItemView: View {
 
     var body: some View {
         let track = entry.track
-        HStack(spacing: 10) {
+        let subtitleText: String? = {
+            if layout.showsAlbumColumn {
+                return layout.showsArtistColumn ? nil : track.artist
+            }
+            if layout.showsArtistColumn {
+                return nil
+            }
+            return "\(track.artist) · \(track.album)"
+        }()
+
+        HStack(spacing: layout.spacing) {
             Group {
                 if isCurrent {
                     Image(systemName: isPlaying ? "waveform" : "pause.fill")
@@ -3049,7 +3517,7 @@ private struct PlayHistoryRowItemView: View {
                 }
             }
             .font(.system(size: 11, weight: isCurrent ? .bold : .regular, design: .monospaced))
-            .frame(width: compact ? 24 : 30, alignment: .trailing)
+            .frame(width: layout.indexWidth, alignment: .trailing)
 
             HStack(spacing: 10) {
                 AsyncArtworkView(
@@ -3064,20 +3532,30 @@ private struct PlayHistoryRowItemView: View {
                         .font(.system(size: 13, weight: isCurrent ? .semibold : .medium))
                         .foregroundColor(isCurrent ? palette.accent : palette.primaryText)
                         .lineLimit(1)
-                    Text(compact ? "\(track.artist) · \(track.album)" : track.album)
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.secondaryText)
-                        .lineLimit(1)
+                    if let subtitleText, !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            if !compact {
+            if layout.showsAlbumColumn {
+                Text(track.album)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .frame(width: layout.albumWidth, alignment: .leading)
+            }
+
+            if layout.showsArtistColumn {
                 Text(track.artist)
                     .font(.system(size: 12))
                     .foregroundColor(palette.secondaryText)
                     .lineLimit(1)
-                    .frame(width: 132, alignment: .leading)
+                    .frame(width: layout.artistWidth, alignment: .leading)
             }
 
             Text(track.specBadge)
@@ -3088,15 +3566,16 @@ private struct PlayHistoryRowItemView: View {
                 .foregroundColor(track.isHiRes ? Color(hex: "#fbbf24") : palette.secondaryText)
                 .cornerRadius(5)
                 .lineLimit(1)
-                .frame(width: compact ? 88 : 102, alignment: .leading)
+                .minimumScaleFactor(0.85)
+                .frame(width: layout.specWidth, alignment: .leading)
 
             Text(formatRelativePlayTime(entry.playedAt))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(palette.secondaryText)
                 .lineLimit(1)
-                .frame(width: 76, alignment: .trailing)
+                .frame(width: layout.timeWidth, alignment: .trailing)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: onAddToPlaylist) {
                     Image(systemName: "plus")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -3114,9 +3593,9 @@ private struct PlayHistoryRowItemView: View {
                 .buttonStyle(.plain)
                 .help("红心收藏")
             }
-            .frame(width: 50, alignment: .trailing)
+            .frame(width: layout.actionsWidth, alignment: .trailing)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, layout.rowInnerPadding)
         .frame(height: 50)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)

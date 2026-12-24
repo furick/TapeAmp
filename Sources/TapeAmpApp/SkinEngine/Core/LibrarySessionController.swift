@@ -64,6 +64,8 @@ public final class LibrarySessionController: ObservableObject {
     @Published public private(set) var trackListRenderGeneration: UInt64 = 0
     @Published public private(set) var albumListRenderGeneration: UInt64 = 0
     @Published public private(set) var artistListRenderGeneration: UInt64 = 0
+    @Published public private(set) var artistAlbumRenderGeneration: UInt64 = 0
+    @Published public private(set) var artistTrackRenderGeneration: UInt64 = 0
 
     // Global Back/Forward (`< >`) navigation history state
     @Published public private(set) var canGoBack: Bool = false
@@ -71,11 +73,20 @@ public final class LibrarySessionController: ObservableObject {
     private var navHistory = NavigationHistoryStack<LibraryNavRoute>(maxEntries: 50)
     private var isApplyingHistoryRoute: Bool = false
 
-    // Drill-down, Artist Master-Detail (`歌曲 | 专辑` + independent Album Detail) & subfolder navigation state
+    // Drill-down, Full-Width Artist Index -> Artist Profile (`歌曲 | 专辑` + independent Album Detail) & subfolder navigation state
     @Published public var selectedAlbum: AlbumSummary? = nil
     @Published public var selectedArtist: ArtistSummary? = nil
     @Published public var selectedArtistTab: ArtistDetailTab = .tracks
     @Published public var selectedArtistAlbum: AlbumSummary? = nil
+    @Published public private(set) var lastVisitedArtistID: String? = nil
+    @Published public var artistIndexLayoutMode: ArtistIndexLayoutMode = {
+        let raw = UserDefaults.standard.string(forKey: "com.tapeamp.artistIndexLayoutMode")
+        return raw.flatMap(ArtistIndexLayoutMode.init(rawValue:)) ?? .grid
+    }() {
+        didSet {
+            UserDefaults.standard.set(artistIndexLayoutMode.rawValue, forKey: "com.tapeamp.artistIndexLayoutMode")
+        }
+    }
     @Published public var artistAlbumLayoutMode: ArtistAlbumLayoutMode = {
         let raw = UserDefaults.standard.string(forKey: "com.tapeamp.artistAlbumLayoutMode")
         return raw.flatMap(ArtistAlbumLayoutMode.init(rawValue:)) ?? .grid
@@ -92,6 +103,12 @@ public final class LibrarySessionController: ObservableObject {
     @Published public private(set) var isLoadingArtistDetail: Bool = false
     @Published public var selectedSubfolderPath: String? = nil
     @Published public private(set) var loadedFolderTracks: [TrackRecord] = []
+
+    // Raw (unsorted) artist caches enabling < 1 ms 0-SQLite local re-sorting inside the Artist Profile page
+    private var rawArtistTracks: [TrackRecord] = []
+    private var rawArtistAlbums: [AlbumSummary] = []
+    private var lastArtistAlbumsSortSig: String = ""
+    private var lastArtistTracksSortSig: String = ""
 
     // Playlist rename & clear history alert state
     @Published public var isRenamePlaylistPresented: Bool = false
@@ -236,36 +253,47 @@ public final class LibrarySessionController: ObservableObject {
             loadedAlbumRevision &+= 1
         }
 
-        // Restore artist master-detail, tab & independent artist-album detail (`.artists`)
+        // Restore artist profile, tab & independent artist-album detail (`.artists`)
         selectedArtist = route.selectedArtist
         selectedArtistTab = route.artistTab
         selectedArtistAlbum = route.selectedArtistAlbum
         if let artist = route.selectedArtist {
+            lastVisitedArtistID = artist.id
             var currentNonSortFilter = store.libraryFilter
             currentNonSortFilter.sortOrder = .defaultOrder
             let needsReload = prevArtistID != artist.id
                 || lastLoadedContentRevisionForArtist != store.libraryContentRevision
                 || lastLoadedNonSortFilterForArtist != currentNonSortFilter
-                || loadedArtistTracks.isEmpty
+                || rawArtistTracks.isEmpty
             if needsReload {
+                rawArtistTracks = []
+                rawArtistAlbums = []
                 loadedArtistTracks = []
                 loadedArtistAlbums = []
                 loadedArtistTotalDuration = 0
                 loadedArtistHasHiRes = false
+                lastArtistAlbumsSortSig = ""
+                lastArtistTracksSortSig = ""
                 isLoadingArtistDetail = true
                 lastLoadedContentRevisionForArtist = store.libraryContentRevision
                 lastLoadedNonSortFilterForArtist = currentNonSortFilter
                 loadedArtistRevision &+= 1
                 fetchArtistTracksAsync(artist, from: store)
+            } else {
+                applyArtistDetailSortingIfNeeded(for: store)
             }
         } else {
             artistFetchTask?.cancel()
             isLoadingArtistDetail = false
-            if !loadedArtistTracks.isEmpty || !loadedArtistAlbums.isEmpty {
+            if !loadedArtistTracks.isEmpty || !loadedArtistAlbums.isEmpty || !rawArtistTracks.isEmpty {
+                rawArtistTracks = []
+                rawArtistAlbums = []
                 loadedArtistTracks = []
                 loadedArtistAlbums = []
                 loadedArtistTotalDuration = 0
                 loadedArtistHasHiRes = false
+                lastArtistAlbumsSortSig = ""
+                lastArtistTracksSortSig = ""
                 loadedArtistRevision &+= 1
             }
         }
@@ -340,6 +368,8 @@ public final class LibrarySessionController: ObservableObject {
             lastLoadedContentRevisionForArtist = contentRev
             lastLoadedNonSortFilterForArtist = nonSortFilter
             fetchArtistTracksAsync(artist, from: store)
+        } else if selectedArtist != nil {
+            applyArtistDetailSortingIfNeeded(for: store)
         }
         if case .localFolder(let rootPath) = dest {
             let targetPath = selectedSubfolderPath ?? rootPath
@@ -445,6 +475,8 @@ public final class LibrarySessionController: ObservableObject {
         }
 
         // 5. Recompute visibleTracks + trackAlphabetIndex + totalVisibleDuration ONLY when active view signature changed
+        let artistAlbumsSort = store.appliedSortSpec(for: .artistAlbums)
+        let artistTracksSort = store.appliedSortSpec(for: .artistTracks)
         let visibleSig = [
             "\(dest)",
             normalizedQuery,
@@ -453,6 +485,8 @@ public final class LibrarySessionController: ObservableObject {
             tracksSort.signature,
             albumsSort.signature,
             artistsSort.signature,
+            artistAlbumsSort.signature,
+            artistTracksSort.signature,
             "\(store.tracks.count):\(store.tracks.first?.id ?? ""):\(store.tracks.last?.id ?? "")",
             "\(store.allFilteredTracks.count):\(store.allFilteredTracks.first?.id ?? ""):\(store.allFilteredTracks.last?.id ?? "")",
             selectedAlbum?.id ?? "",
@@ -516,9 +550,11 @@ public final class LibrarySessionController: ObservableObject {
             trackAlphabetIndex = .empty
         }
 
+        let artistTracksSortSig = store.appliedSortSpec(for: .artistTracks).signature
         let trackRenderSig = [
             "\(store.destination)",
             tracksSort.signature,
+            artistTracksSortSig,
             store.libraryFilter.genre ?? "",
             "\(store.libraryFilter.sourceScope)",
             store.libraryFilter.specFilter.rawValue,
@@ -575,6 +611,16 @@ public final class LibrarySessionController: ObservableObject {
     }
 
     public func selectArtist(_ artist: ArtistSummary?) {
+        if artist == nil,
+           selectedArtist != nil,
+           navHistory.canGoBack,
+           navHistory.cursor > 0,
+           let prev = navHistory.entries[safe: navHistory.cursor - 1],
+           prev.destination == .artists,
+           prev.selectedArtist == nil {
+            goBack()
+            return
+        }
         selectArtist(artist, defaultTab: .tracks, replaceHistory: false)
     }
 
@@ -591,11 +637,14 @@ public final class LibrarySessionController: ObservableObject {
            let store,
            lastLoadedContentRevisionForArtist == store.libraryContentRevision,
            lastLoadedNonSortFilterForArtist == currentNonSortFilter,
-           (!loadedArtistTracks.isEmpty || isLoadingArtistDetail) {
+           (!rawArtistTracks.isEmpty || isLoadingArtistDetail) {
             return
         }
 
         let sameArtist = (artist != nil && selectedArtist?.id == artist?.id)
+        if let artist {
+            lastVisitedArtistID = artist.id
+        }
         selectedArtist = artist
         selectedAlbum = nil
         selectedArtistAlbum = nil
@@ -607,31 +656,83 @@ public final class LibrarySessionController: ObservableObject {
             let needsFetch = !sameArtist
                 || lastLoadedContentRevisionForArtist != store.libraryContentRevision
                 || lastLoadedNonSortFilterForArtist != currentNonSortFilter
-                || (loadedArtistTracks.isEmpty && !isLoadingArtistDetail)
+                || (rawArtistTracks.isEmpty && !isLoadingArtistDetail)
             if needsFetch {
                 artistFetchTask?.cancel()
+                rawArtistTracks = []
+                rawArtistAlbums = []
                 loadedArtistTracks = []
                 loadedArtistAlbums = []
                 loadedArtistTotalDuration = 0
                 loadedArtistHasHiRes = false
+                lastArtistAlbumsSortSig = ""
+                lastArtistTracksSortSig = ""
                 loadedArtistRevision &+= 1
                 isLoadingArtistDetail = true
                 lastLoadedContentRevisionForArtist = store.libraryContentRevision
                 lastLoadedNonSortFilterForArtist = currentNonSortFilter
                 fetchArtistTracksAsync(artist, from: store)
+            } else {
+                applyArtistDetailSortingIfNeeded(for: store)
             }
         } else {
             artistFetchTask?.cancel()
+            rawArtistTracks = []
+            rawArtistAlbums = []
             loadedArtistTracks = []
             loadedArtistAlbums = []
             loadedArtistTotalDuration = 0
             loadedArtistHasHiRes = false
+            lastArtistAlbumsSortSig = ""
+            lastArtistTracksSortSig = ""
             loadedArtistRevision &+= 1
             isLoadingArtistDetail = false
         }
 
         recordCurrentRoute(replace: replaceHistory)
         syncWithStore(store)
+    }
+
+    /// Plays an artist directly from the Artist Index (0 main-thread SQLite blocking), respecting `.artistTracks` sort.
+    public func playArtist(_ artist: ArtistSummary, shuffled: Bool = false) {
+        guard let store else { return }
+        let db = store.database
+        let artistName = artist.name
+        let activeFilter = store.libraryFilter
+        let tracksSort = store.appliedSortSpec(for: .artistTracks)
+        Task.detached(priority: .userInitiated) { [store] in
+            let raw = db.fetchTracks(forArtist: artistName)
+            let filtered = raw.filter { activeFilter.matchesTrack($0) }
+            let sorted = LibrarySorter.sortTracks(filtered, by: tracksSort)
+            let queue = shuffled ? sorted.shuffled() : sorted
+            await MainActor.run {
+                if let first = queue.first {
+                    store.commandBus.playTrack(first, inQueue: queue, triggerSwap: true)
+                }
+            }
+        }
+    }
+
+    /// Re-sorts the currently loaded Artist Profile's albums & tracks in memory (< 1 ms, 0 SQL queries) when `.artistAlbums` or `.artistTracks` changes.
+    private func applyArtistDetailSortingIfNeeded(for store: TapeAmpStore, force: Bool = false) {
+        guard selectedArtist != nil else { return }
+        guard !rawArtistTracks.isEmpty || !rawArtistAlbums.isEmpty else { return }
+
+        let albSpec = store.appliedSortSpec(for: .artistAlbums)
+        let albSig = "\(loadedArtistRevision)|\(albSpec.signature)"
+        if force || albSig != lastArtistAlbumsSortSig {
+            lastArtistAlbumsSortSig = albSig
+            loadedArtistAlbums = LibrarySorter.sortAlbums(rawArtistAlbums, by: albSpec)
+            artistAlbumRenderGeneration &+= 1
+        }
+
+        let trkSpec = store.appliedSortSpec(for: .artistTracks)
+        let trkSig = "\(loadedArtistRevision)|\(trkSpec.signature)"
+        if force || trkSig != lastArtistTracksSortSig {
+            lastArtistTracksSortSig = trkSig
+            loadedArtistTracks = LibrarySorter.sortTracks(rawArtistTracks, by: trkSpec)
+            artistTrackRenderGeneration &+= 1
+        }
     }
 
     /// Switches between `歌曲` and `专辑` tabs on the active artist page (recorded in global `< >` history).
@@ -764,11 +865,15 @@ public final class LibrarySessionController: ObservableObject {
             loadedAlbumTracks = []
             loadedAlbumRevision &+= 1
         }
-        if !loadedArtistTracks.isEmpty || !loadedArtistAlbums.isEmpty {
+        if !loadedArtistTracks.isEmpty || !loadedArtistAlbums.isEmpty || !rawArtistTracks.isEmpty {
+            rawArtistTracks = []
+            rawArtistAlbums = []
             loadedArtistTracks = []
             loadedArtistAlbums = []
             loadedArtistTotalDuration = 0
             loadedArtistHasHiRes = false
+            lastArtistAlbumsSortSig = ""
+            lastArtistTracksSortSig = ""
             loadedArtistRevision &+= 1
         }
     }
@@ -801,26 +906,38 @@ public final class LibrarySessionController: ObservableObject {
         let db = store.database
         let artistName = artist.name
         let activeFilter = store.libraryFilter
+        let artistAlbumsSpec = store.appliedSortSpec(for: .artistAlbums)
+        let artistTracksSpec = store.appliedSortSpec(for: .artistTracks)
 
         artistFetchTask = Task.detached(priority: .userInitiated) { [weak self] in
             let raw = db.fetchTracks(forArtist: artistName)
             let filtered = raw.filter { activeFilter.matchesTrack($0) }
-            let albums = db.buildAlbumSummaries(from: filtered, sortOrder: .yearDesc)
+            let rawAlbums = db.buildAlbumSummaries(from: filtered, sortOrder: .yearDesc)
+            let sortedTracks = LibrarySorter.sortTracks(filtered, by: artistTracksSpec)
+            let sortedAlbums = LibrarySorter.sortAlbums(rawAlbums, by: artistAlbumsSpec)
             let totalDuration = filtered.reduce(0.0) { $0 + $1.duration }
             let hasHiRes = filtered.contains(where: \.isHiRes)
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.artistFetchGen == gen else { return }
-                self.loadedArtistTracks = filtered
-                self.loadedArtistAlbums = albums
+                self.rawArtistTracks = filtered
+                self.rawArtistAlbums = rawAlbums
+                self.loadedArtistTracks = sortedTracks
+                self.loadedArtistAlbums = sortedAlbums
                 self.loadedArtistTotalDuration = totalDuration
                 self.loadedArtistHasHiRes = hasHiRes
                 if let activeAlbum = self.selectedArtistAlbum,
-                   !albums.contains(where: { $0.id == activeAlbum.id }) {
+                   !rawAlbums.contains(where: { $0.id == activeAlbum.id }) {
                     self.selectedArtistAlbum = nil
                 }
                 self.isLoadingArtistDetail = false
                 self.loadedArtistRevision &+= 1
+                self.lastArtistAlbumsSortSig = "\(self.loadedArtistRevision)|\(artistAlbumsSpec.signature)"
+                self.lastArtistTracksSortSig = "\(self.loadedArtistRevision)|\(artistTracksSpec.signature)"
+                self.artistAlbumRenderGeneration &+= 1
+                self.artistTrackRenderGeneration &+= 1
                 if let s = self.store {
+                    // In case user tweaked `.artistAlbums`/`.artistTracks` while fetch was in flight
+                    self.applyArtistDetailSortingIfNeeded(for: s)
                     self.recomputeVisibleTracks(for: s, normalizedQuery: self.lastNormalizedQuery)
                 }
             }

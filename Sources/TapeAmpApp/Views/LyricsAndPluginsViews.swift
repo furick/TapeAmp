@@ -567,12 +567,16 @@ public struct ImmersiveNowPlayingView: View {
 
     public var body: some View {
         ZStack {
-            // Soft atmospheric album-extracted backdrop
+            // 100% solid opaque dark studio base so underlying library & dock NEVER bleed through!
+            Color(red: 0.06, green: 0.07, blue: 0.10)
+                .ignoresSafeArea()
+
+            // Soft atmospheric album-extracted gradient layered cleanly atop the solid base
             LinearGradient(
                 colors: [
-                    store.ambientPrimaryColor.opacity(0.82),
-                    Color(red: 0.07, green: 0.08, blue: 0.11),
-                    store.ambientAccentColor.opacity(0.28)
+                    store.ambientPrimaryColor.opacity(0.58),
+                    Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.88),
+                    store.ambientAccentColor.opacity(0.24)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -899,10 +903,9 @@ public struct ImmersiveNowPlayingView: View {
                     .help("打开均衡器 (EQ) 与声音设置")
 
                     DockVolumeControlView(
-                        volume: Binding(get: { store.volume }, set: { store.setVolume($0) }),
+                        store: store,
                         accent: palette.accent,
-                        secondaryText: .white.opacity(0.7),
-                        onToggleMute: { store.toggleMute() }
+                        secondaryText: .white.opacity(0.7)
                     )
 
                     DesktopLyricsBadgeButton(

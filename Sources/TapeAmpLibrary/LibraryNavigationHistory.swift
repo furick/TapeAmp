@@ -29,6 +29,20 @@ public enum ArtistAlbumLayoutMode: String, CaseIterable, Sendable, Identifiable,
     }
 }
 
+public enum ArtistIndexLayoutMode: String, CaseIterable, Sendable, Identifiable, Codable {
+    case grid = "网格"
+    case list = "列表"
+
+    public var id: String { rawValue }
+
+    public var iconName: String {
+        switch self {
+        case .grid: return "square.grid.2x2"
+        case .list: return "list.bullet"
+        }
+    }
+}
+
 /// Bounded linear browser-style navigation history stack (`<` Back / `>` Forward).
 public struct NavigationHistoryStack<Route: Equatable & Sendable>: Sendable, Equatable {
     public private(set) var entries: [Route] = []

@@ -1160,6 +1160,16 @@ public final class TapeAmpStore: ObservableObject {
                 }
             }
 
+        case .artistAlbums:
+            // Scoped strictly to the active Artist Profile's Albums tab; 0-SQLite instant in-memory re-sort in LibrarySessionController!
+            self.appliedSortPreferences.artistAlbums = spec
+            self.librarySortRevision &+= 1
+
+        case .artistTracks:
+            // Scoped strictly to the active Artist Profile's Tracks tab; 0-SQLite instant in-memory re-sort in LibrarySessionController!
+            self.appliedSortPreferences.artistTracks = spec
+            self.librarySortRevision &+= 1
+
         case .tracks:
             let curAllTracks = allFilteredTracks
             let curTracks = tracks

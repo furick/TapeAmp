@@ -245,6 +245,8 @@ public enum LibrarySortContext: String, Sendable, Equatable, Codable, Hashable {
     case tracks
     case albums
     case artists
+    case artistAlbums
+    case artistTracks
 }
 
 public enum LibrarySortDirection: String, Codable, Sendable, CaseIterable, Hashable {
@@ -306,6 +308,19 @@ public enum LibrarySortField: String, Codable, Sendable, Identifiable, Hashable 
                 .albumCount, .addedAt,
                 .year
             ]
+        case .artistAlbums:
+            return [
+                .year, .title,
+                .trackCount, .audioSpec,
+                .duration, .addedAt
+            ]
+        case .artistTracks:
+            return [
+                .year, .title,
+                .album, .audioSpec,
+                .duration, .playCount,
+                .addedAt
+            ]
         }
     }
 
@@ -315,14 +330,14 @@ public enum LibrarySortField: String, Codable, Sendable, Identifiable, Hashable 
         case .modifiedAt: return "修改时间"
         case .title:
             switch context {
-            case .tracks: return "歌曲名"
-            case .albums: return "专辑名"
+            case .tracks, .artistTracks: return "歌曲名"
+            case .albums, .artistAlbums: return "专辑名"
             case .artists: return "艺术家名"
             }
         case .artist: return "艺术家"
         case .album: return "专辑（音轨）"
         case .year: return context == .artists ? "最新作品年份" : "发行年份"
-        case .duration: return context == .albums ? "总时长" : "时长"
+        case .duration: return (context == .albums || context == .artistAlbums) ? "总时长" : "时长"
         case .audioSpec: return "音质规格"
         case .fileSize: return "文件大小"
         case .playCount: return "播放次数"
@@ -374,6 +389,8 @@ public enum LibrarySortField: String, Codable, Sendable, Identifiable, Hashable 
             return self == .title || self == .artist
         case .artists:
             return self == .title
+        case .artistAlbums, .artistTracks:
+            return false
         }
     }
 
@@ -384,8 +401,8 @@ public enum LibrarySortField: String, Codable, Sendable, Identifiable, Hashable 
         case .fileName: return "文件"
         default:
             switch context {
-            case .tracks: return "歌名"
-            case .albums: return "专辑"
+            case .tracks, .artistTracks: return "歌名"
+            case .albums, .artistAlbums: return "专辑"
             case .artists: return "艺人"
             }
         }
@@ -407,6 +424,8 @@ public struct LibrarySortSpec: Codable, Sendable, Equatable, Hashable {
         case .tracks: return LibrarySortSpec(field: .addedAt, direction: .descending)
         case .albums: return LibrarySortSpec(field: .addedAt, direction: .descending)
         case .artists: return LibrarySortSpec(field: .title, direction: .ascending)
+        case .artistAlbums: return LibrarySortSpec(field: .year, direction: .descending)
+        case .artistTracks: return LibrarySortSpec(field: .year, direction: .descending)
         }
     }
 
@@ -432,15 +451,34 @@ public struct PerViewLibrarySortPreferences: Codable, Sendable, Equatable, Hasha
     public var tracks: LibrarySortSpec
     public var albums: LibrarySortSpec
     public var artists: LibrarySortSpec
+    public var artistAlbums: LibrarySortSpec
+    public var artistTracks: LibrarySortSpec
+
+    private enum CodingKeys: String, CodingKey {
+        case tracks, albums, artists, artistAlbums, artistTracks
+    }
 
     public init(
         tracks: LibrarySortSpec = .defaultSpec(for: .tracks),
         albums: LibrarySortSpec = .defaultSpec(for: .albums),
-        artists: LibrarySortSpec = .defaultSpec(for: .artists)
+        artists: LibrarySortSpec = .defaultSpec(for: .artists),
+        artistAlbums: LibrarySortSpec = .defaultSpec(for: .artistAlbums),
+        artistTracks: LibrarySortSpec = .defaultSpec(for: .artistTracks)
     ) {
         self.tracks = tracks
         self.albums = albums
         self.artists = artists
+        self.artistAlbums = artistAlbums
+        self.artistTracks = artistTracks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tracks = try c.decodeIfPresent(LibrarySortSpec.self, forKey: .tracks) ?? .defaultSpec(for: .tracks)
+        self.albums = try c.decodeIfPresent(LibrarySortSpec.self, forKey: .albums) ?? .defaultSpec(for: .albums)
+        self.artists = try c.decodeIfPresent(LibrarySortSpec.self, forKey: .artists) ?? .defaultSpec(for: .artists)
+        self.artistAlbums = try c.decodeIfPresent(LibrarySortSpec.self, forKey: .artistAlbums) ?? .defaultSpec(for: .artistAlbums)
+        self.artistTracks = try c.decodeIfPresent(LibrarySortSpec.self, forKey: .artistTracks) ?? .defaultSpec(for: .artistTracks)
     }
 
     public subscript(_ context: LibrarySortContext) -> LibrarySortSpec {
@@ -449,6 +487,8 @@ public struct PerViewLibrarySortPreferences: Codable, Sendable, Equatable, Hasha
             case .tracks: return tracks
             case .albums: return albums
             case .artists: return artists
+            case .artistAlbums: return artistAlbums
+            case .artistTracks: return artistTracks
             }
         }
         set {
@@ -456,6 +496,8 @@ public struct PerViewLibrarySortPreferences: Codable, Sendable, Equatable, Hasha
             case .tracks: tracks = newValue
             case .albums: albums = newValue
             case .artists: artists = newValue
+            case .artistAlbums: artistAlbums = newValue
+            case .artistTracks: artistTracks = newValue
             }
         }
     }
@@ -471,9 +513,9 @@ public enum LibrarySortOrder: String, CaseIterable, Sendable, Identifiable {
     /// Converts legacy 4-way sort order to its corresponding `LibrarySortSpec`.
     public func toSortSpec(for context: LibrarySortContext) -> LibrarySortSpec {
         switch context {
-        case .tracks, .albums:
+        case .tracks, .albums, .artistAlbums, .artistTracks:
             switch self {
-            case .defaultOrder: return LibrarySortSpec(field: .addedAt, direction: .descending)
+            case .defaultOrder: return .defaultSpec(for: context)
             case .titleAsc: return LibrarySortSpec(field: .title, direction: .ascending)
             case .artistAsc: return LibrarySortSpec(field: .artist, direction: .ascending)
             case .yearDesc: return LibrarySortSpec(field: .year, direction: .descending)
@@ -491,14 +533,14 @@ public enum LibrarySortOrder: String, CaseIterable, Sendable, Identifiable {
     /// Context-aware display title so All Tracks, Albums, and Artists each offer 4 distinct, clear orders.
     public func label(for context: LibrarySortContext) -> String {
         switch context {
-        case .tracks:
+        case .tracks, .artistTracks:
             switch self {
             case .defaultOrder: return "最近添加"
             case .titleAsc: return "歌曲名 A–Z"
             case .artistAsc: return "艺术家 A–Z"
             case .yearDesc: return "发行年份"
             }
-        case .albums:
+        case .albums, .artistAlbums:
             switch self {
             case .defaultOrder: return "最近添加"
             case .titleAsc: return "专辑名 A–Z"
@@ -522,15 +564,17 @@ public enum LibrarySortOrder: String, CaseIterable, Sendable, Identifiable {
             return self == .titleAsc || self == .artistAsc
         case .artists:
             return self == .titleAsc
+        case .artistAlbums, .artistTracks:
+            return false
         }
     }
 
     /// Short badge describing which field is currently indexed by the A–Z jump bar.
     public func alphabetIndexFieldBadge(for context: LibrarySortContext) -> String {
         switch context {
-        case .tracks:
+        case .tracks, .artistTracks:
             return self == .artistAsc ? "艺人" : "歌名"
-        case .albums:
+        case .albums, .artistAlbums:
             return self == .artistAsc ? "艺人" : "专辑"
         case .artists:
             return "艺人"
