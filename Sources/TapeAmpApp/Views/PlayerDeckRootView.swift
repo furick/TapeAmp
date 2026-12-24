@@ -54,24 +54,40 @@ public struct PlayerDeckRootView: View {
             } else if store.activeSkin.isSingleWindowHardware {
                 let skin = store.activeSkin
                 let chassis = skin.soloHardwareChassisSize
+                let peripheralSize: CGSize = {
+                    if store.isHardwareLibraryExpanded {
+                        let baseExpanded = skin.expandedLibraryPeripheralSize(forScreenWidth: store.activeHardwareScreenWidth)
+                        return CGSize(
+                            width: max(780, baseExpanded.width + store.hardwareLibraryExtraWidth),
+                            height: max(468, baseExpanded.height + store.hardwareLibraryExtraHeight)
+                        )
+                    }
+                    return skin.compactPeripheralSize
+                }()
                 HStack(alignment: .center, spacing: store.isHardwarePeripheralHidden ? 0 : skin.hardwareCompanionGap) {
-                    // LEFT: Pure Borderless Physical Hardware Chassis (ZERO dark void, ZERO floating hinge!)
-                    hardwareSkinRootView
-                        .frame(width: chassis.width, height: chassis.height)
-                        .overlay(alignment: .trailing) {
-                            if store.isHardwarePeripheralHidden {
-                                HardwareSideEdgePullTab(material: palette.material) {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        store.isHardwarePeripheralHidden = false
-                                    }
+                    // LEFT: Pure Borderless Physical Hardware Chassis isolated by O(1) LayoutIsolationBarrier
+                    // so 30 Hz live meters/clocks NEVER propagate explicitAlignment/sizeThatFits into the companion console!
+                    LayoutIsolationBarrier {
+                        hardwareSkinRootView
+                    }
+                    .frame(width: chassis.width, height: chassis.height)
+                    .overlay(alignment: .trailing) {
+                        if store.isHardwarePeripheralHidden {
+                            HardwareSideEdgePullTab(material: palette.material) {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    store.isHardwarePeripheralHidden = false
                                 }
                             }
                         }
+                    }
 
                     // RIGHT: Option 2A Full-Height Companion Console / Horizontal Dual-Column Library Workbench
                     if !store.isHardwarePeripheralHidden {
-                        HardwareDualBayPeripheralView(store: store, palette: palette)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                        LayoutIsolationBarrier {
+                            HardwareDualBayPeripheralView(store: store, palette: palette)
+                        }
+                        .frame(width: peripheralSize.width, height: peripheralSize.height)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
                 .padding(skin.hardwareShadowMargin)

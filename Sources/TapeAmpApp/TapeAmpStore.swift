@@ -42,15 +42,65 @@ public enum RightPanelMode: Equatable, Sendable {
     case comments(String)
 }
 
+/// Isolated ~0.2 Hz active lyric line store so scrolling/desktop lyrics never wake on 30 Hz meters or 10 Hz clock ticks.
+@MainActor
+public final class LyricClockStore: ObservableObject {
+    @Published public var activeLyricIndex: Int?
+}
+
+/// Isolated playback progress store (never fires on 30 Hz audio level meters).
+@MainActor
+public final class ProgressClockStore: ObservableObject {
+    @Published public var currentTime: Double = 0
+    @Published public var duration: Double = 0
+}
+
+/// Isolated 1 Hz integer-second clock store for `MM:SS` text labels.
+@MainActor
+public final class SecondClockStore: ObservableObject {
+    @Published public var elapsedSecond: Int = 0
+    @Published public var durationSecond: Int = 0
+}
+
 /// High-frequency (10–30 Hz) playback clock, level meters & active lyric index isolated from `TapeAmpStore`.
 /// Only tiny leaf views (scrubber, digital clock, VU/spectrum, Walkman bay, lyrics) observe this object,
 /// dropping full-library SwiftUI diffing during playback from 30 Hz -> 0 Hz!
 @MainActor
 public final class PlaybackClockStore: ObservableObject {
-    @Published public var currentTime: Double = 0
-    @Published public var duration: Double = 0
+    public let progress = ProgressClockStore()
+    public let second = SecondClockStore()
+    public let lyric = LyricClockStore()
+
+    @Published public var currentTime: Double = 0 {
+        didSet {
+            if abs(progress.currentTime - currentTime) > 0.001 {
+                progress.currentTime = currentTime
+            }
+            let whole = max(0, Int(currentTime.rounded(.down)))
+            if second.elapsedSecond != whole {
+                second.elapsedSecond = whole
+            }
+        }
+    }
+    @Published public var duration: Double = 0 {
+        didSet {
+            if abs(progress.duration - duration) > 0.001 {
+                progress.duration = duration
+            }
+            let whole = max(0, Int(duration.rounded(.down)))
+            if second.durationSecond != whole {
+                second.durationSecond = whole
+            }
+        }
+    }
     @Published public var meterSnapshot: AudioMeterSnapshot = .silent
-    @Published public var activeLyricIndex: Int?
+    @Published public var activeLyricIndex: Int? {
+        didSet {
+            if lyric.activeLyricIndex != activeLyricIndex {
+                lyric.activeLyricIndex = activeLyricIndex
+            }
+        }
+    }
 }
 
 @MainActor
@@ -305,6 +355,9 @@ public final class TapeAmpStore: ObservableObject {
             if isMainWindowVisible != isPlayerWindowVisible {
                 isMainWindowVisible = isPlayerWindowVisible
             }
+            if isPlayerWindowVisible {
+                flushLatestPlaybackClockToUI()
+            }
             updateMeterActivation()
         }
     }
@@ -313,15 +366,28 @@ public final class TapeAmpStore: ObservableObject {
             if isPlayerWindowVisible != isMainWindowVisible {
                 isPlayerWindowVisible = isMainWindowVisible
             }
+            if isMainWindowVisible {
+                flushLatestPlaybackClockToUI()
+            }
             updateMeterActivation()
         }
     }
     @Published public var isLibraryWindowVisible: Bool = false
     @Published public var isWindowOccluded: Bool = false {
-        didSet { updateMeterActivation() }
+        didSet {
+            if !isWindowOccluded {
+                flushLatestPlaybackClockToUI()
+            }
+            updateMeterActivation()
+        }
     }
     @Published public var isMiniPlayerVisible: Bool = false {
-        didSet { updateMeterActivation() }
+        didSet {
+            if isMiniPlayerVisible {
+                flushLatestPlaybackClockToUI()
+            }
+            updateMeterActivation()
+        }
     }
     @Published public var showSkinPopover: Bool = false
     @Published public var librarySkinPopoverToggleToken: Int = 0
@@ -351,6 +417,13 @@ public final class TapeAmpStore: ObservableObject {
     public var onAppIconStyleChanged: ((AppIconStyle) -> Void)?
 
     private var meterTimer: Timer?
+    private var meterTimerInterval: TimeInterval = 0
+    /// Tracks whether TapeAmp is the frontmost macOS application (non-@Published to avoid full-tree diffs on focus switch).
+    public private(set) var isAppActive: Bool = NSApp.isActive
+    /// Authoritative playback position/duration kept up-to-date at 0 UI cost even when window is hidden/occluded.
+    public private(set) var latestPlaybackTime: Double = 0
+    public private(set) var latestPlaybackDuration: Double = 0
+    private var latestActiveLyricIndex: Int?
     private var lastBannerTask: Task<Void, Never>?
     private var rawCurrentLyricsText: String = ""
     private var cachedNowPlayingArtworkData: Data?
@@ -629,12 +702,28 @@ public final class TapeAmpStore: ObservableObject {
                 if update.state == .playing {
                     self.consecutiveUnreachableSkips = 0
                 }
-                // Write high-frequency clock updates ONLY to isolated `clock` (never wakes main library views!)
-                if update.currentTime >= 0, abs(self.clock.currentTime - update.currentTime) > 0.015 {
-                    self.clock.currentTime = update.currentTime
+                // Track authoritative playback position at zero UI cost even when occluded/hidden/closed.
+                if update.currentTime >= 0 {
+                    self.latestPlaybackTime = update.currentTime
                 }
-                if update.duration >= 0, abs(self.clock.duration - update.duration) > 0.01 {
-                    self.clock.duration = update.duration
+                if update.duration >= 0 {
+                    self.latestPlaybackDuration = update.duration
+                }
+
+                // Publish UI clock strictly under Energy & Background Guardrails:
+                // - Occluded / hidden / minimized / closed (`!shouldAnimateVisuals`): 0 Hz UI clock publishing!
+                // - Non-frontmost visible (`!isAppActive && !isMiniPlayerVisible`): throttled to 2 Hz (0.5s delta)
+                // - Frontmost or floating Mini Player: smooth 10 Hz (0.05s delta)
+                if self.shouldAnimateVisuals {
+                    let timeThreshold: Double = (self.isAppActive || self.isMiniPlayerVisible) ? 0.05 : 0.5
+                    if update.currentTime >= 0,
+                       abs(self.clock.currentTime - update.currentTime) >= timeThreshold
+                        || (update.currentTime == 0 && self.clock.currentTime != 0) {
+                        self.clock.currentTime = update.currentTime
+                    }
+                    if update.duration >= 0, abs(self.clock.duration - update.duration) > 0.01 {
+                        self.clock.duration = update.duration
+                    }
                 }
                 if let fmt = update.streamFormat, self.currentStreamFormat != fmt {
                     self.currentStreamFormat = fmt
@@ -647,6 +736,9 @@ public final class TapeAmpStore: ObservableObject {
                 }
                 self.updateActiveLyricLine()
                 if stateChanged {
+                    if self.shouldAnimateVisuals {
+                        self.flushLatestPlaybackClockToUI()
+                    }
                     self.syncNowPlaying()
                     self.updateMeterActivation()
                 }
@@ -800,25 +892,64 @@ public final class TapeAmpStore: ObservableObject {
         updateMeterActivation()
     }
 
-    public func updateMeterActivation() {
-        let needsMeter = shouldAnimateVisuals && (activeSkin.usesLiveMeters || isMiniPlayerVisible)
-        audioEngine.meterEngine.isEnabled = needsMeter
-        if needsMeter {
-            startMeterTimer()
-        } else {
-            stopMeterTimer()
-            if playbackState != .playing {
-                clock.meterSnapshot = .silent
-            }
+    /// Updates frontmost activation state without triggering full-store view diffs; throttles background timers cleanly.
+    public func setAppActive(_ active: Bool) {
+        guard isAppActive != active else { return }
+        isAppActive = active
+        if active {
+            flushLatestPlaybackClockToUI()
+        }
+        updateMeterActivation()
+    }
+
+    /// Immediately reconciles UI clocks and active lyric line from authoritative playback state on focus/un-occlusion.
+    public func flushLatestPlaybackClockToUI() {
+        if latestPlaybackDuration >= 0, abs(clock.duration - latestPlaybackDuration) > 0.01 {
+            clock.duration = latestPlaybackDuration
+        }
+        if latestPlaybackTime >= 0, abs(clock.currentTime - latestPlaybackTime) > 0.01 {
+            clock.currentTime = latestPlaybackTime
+        }
+        if clock.activeLyricIndex != latestActiveLyricIndex {
+            clock.activeLyricIndex = latestActiveLyricIndex
         }
     }
 
-    private func startMeterTimer() {
-        guard meterTimer == nil else { return }
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+    /// Desired meter polling interval: 30 Hz when frontmost/mini, 8 Hz when non-frontmost visible, 0 Hz when occluded/paused.
+    public var desiredMeterTimerInterval: TimeInterval? {
+        guard shouldAnimateVisuals && (activeSkin.usesLiveMeters || isMiniPlayerVisible) else {
+            return nil
+        }
+        return (isAppActive || isMiniPlayerVisible) ? (1.0 / 30.0) : (1.0 / 8.0)
+    }
+
+    public func updateMeterActivation() {
+        guard let interval = desiredMeterTimerInterval else {
+            audioEngine.meterEngine.isEnabled = false
+            stopMeterTimer()
+            if playbackState != .playing && clock.meterSnapshot != .silent {
+                clock.meterSnapshot = .silent
+            }
+            return
+        }
+        audioEngine.meterEngine.isEnabled = true
+        startMeterTimer(interval: interval)
+    }
+
+    private func startMeterTimer(interval: TimeInterval) {
+        if meterTimer != nil && abs(meterTimerInterval - interval) < 0.001 {
+            return
+        }
+        stopMeterTimer()
+        meterTimerInterval = interval
+        // Runs directly on Main RunLoop via `MainActor.assumeIsolated` (zero per-tick Task allocation or queue buildup!)
+        meterTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.shouldAnimateVisuals else { return }
-                self.clock.meterSnapshot = self.audioEngine.meterEngine.latestSnapshot()
+                let next = self.audioEngine.meterEngine.latestSnapshot()
+                if next != self.clock.meterSnapshot {
+                    self.clock.meterSnapshot = next
+                }
             }
         }
     }
@@ -826,6 +957,7 @@ public final class TapeAmpStore: ObservableObject {
     private func stopMeterTimer() {
         meterTimer?.invalidate()
         meterTimer = nil
+        meterTimerInterval = 0
     }
 
     // MARK: - Unified Library Refresh & Roon Focus Filtering
@@ -1415,6 +1547,9 @@ public final class TapeAmpStore: ObservableObject {
 
     private func startPlayingCurrentTrack(_ track: TrackRecord) {
         currentTrack = track
+        latestPlaybackTime = 0
+        latestPlaybackDuration = track.duration
+        latestActiveLyricIndex = nil
         clock.currentTime = 0
         clock.duration = track.duration
         lyricOffsetSeconds = 0
@@ -1547,6 +1682,9 @@ public final class TapeAmpStore: ObservableObject {
         queueIndex = nextIdx
         let nowTrack = playQueue[queueIndex]
         currentTrack = nowTrack
+        latestPlaybackTime = 0
+        latestPlaybackDuration = nowTrack.duration
+        latestActiveLyricIndex = nil
         clock.currentTime = 0
         clock.duration = nowTrack.duration
         lyricOffsetSeconds = 0
@@ -1615,7 +1753,7 @@ public final class TapeAmpStore: ObservableObject {
 
     public func playPreviousTrack() {
         guard !playQueue.isEmpty else { return }
-        if clock.currentTime > 4.0 {
+        if max(latestPlaybackTime, clock.currentTime) > 4.0 {
             seek(to: 0)
             return
         }
@@ -1628,7 +1766,9 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     public func seek(to seconds: Double) {
-        let clamped = max(0, min(clock.duration, seconds))
+        let effectiveDuration = max(latestPlaybackDuration, clock.duration)
+        let clamped = max(0, min(effectiveDuration, seconds))
+        latestPlaybackTime = clamped
         clock.currentTime = clamped
         audioEngine.seek(to: clamped)
         updateActiveLyricLine()
@@ -1829,8 +1969,8 @@ public final class TapeAmpStore: ObservableObject {
             title: track.title,
             artist: track.artist,
             album: track.album,
-            duration: clock.duration,
-            elapsed: clock.currentTime,
+            duration: max(latestPlaybackDuration, clock.duration),
+            elapsed: latestPlaybackTime,
             isPlaying: playbackState == .playing,
             artworkData: cachedNowPlayingArtworkData
         )
@@ -2279,10 +2419,22 @@ public final class TapeAmpStore: ObservableObject {
                 localAudioPath: localPath
             )
             guard self.currentTrack?.id == trackID else { return }
-            withAnimation(.easeInOut(duration: 0.55)) {
+            guard self.currentDominantPalette != pal else { return }
+            let primaryCol = Color(red: pal.primaryR, green: pal.primaryG, blue: pal.primaryB)
+            let accentCol = Color(red: pal.accentR, green: pal.accentG, blue: pal.accentB)
+            let shouldAnimatePalette = self.shouldAnimateVisuals
+                && self.isAppActive
+                && (self.activeSkin == .ambientGlow || self.showImmersiveView)
+            if shouldAnimatePalette {
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    self.currentDominantPalette = pal
+                    self.ambientPrimaryColor = primaryCol
+                    self.ambientAccentColor = accentCol
+                }
+            } else {
                 self.currentDominantPalette = pal
-                self.ambientPrimaryColor = Color(red: pal.primaryR, green: pal.primaryG, blue: pal.primaryB)
-                self.ambientAccentColor = Color(red: pal.accentR, green: pal.accentG, blue: pal.accentB)
+                self.ambientPrimaryColor = primaryCol
+                self.ambientAccentColor = accentCol
             }
         }
     }
@@ -2336,9 +2488,17 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     private func updateActiveLyricLine() {
-        let idx = parsedLyrics.activeLineIndex(at: clock.currentTime, offsetSeconds: lyricOffsetSeconds)
-        if idx != clock.activeLyricIndex {
-            clock.activeLyricIndex = idx
+        let wantsVisibleLyrics = shouldAnimateVisuals || showDesktopLyrics || showMenuBarLyrics
+        guard wantsVisibleLyrics else { return }
+        let idx = parsedLyrics.activeLineIndex(at: latestPlaybackTime, offsetSeconds: lyricOffsetSeconds)
+        if idx != latestActiveLyricIndex {
+            latestActiveLyricIndex = idx
+            if shouldAnimateVisuals {
+                clock.activeLyricIndex = idx
+            } else if clock.lyric.activeLyricIndex != idx {
+                // Keep floating desktop/menubar lyrics synced at ~0.2 Hz without waking occluded main-window clock observers!
+                clock.lyric.activeLyricIndex = idx
+            }
             if showMenuBarLyrics {
                 onUpdateMenuBarLyric?(currentLyricLineText)
             }
@@ -2346,12 +2506,12 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     public var currentLyricLineText: String? {
-        guard let idx = clock.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
+        guard let idx = clock.lyric.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
         return parsedLyrics.lines[idx].text
     }
 
     public var currentLyricTranslationText: String? {
-        guard let idx = clock.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
+        guard let idx = clock.lyric.activeLyricIndex, idx < parsedLyrics.lines.count else { return nil }
         return parsedLyrics.lines[idx].translation
     }
 

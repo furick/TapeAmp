@@ -202,8 +202,10 @@ public struct LibraryWindowView: View {
                         }
 
                         ZStack(alignment: .bottom) {
-                            centerContentView
-                                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                            LayoutIsolationBarrier {
+                                centerContentView
+                            }
+                            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
 
                             if store.selectedTrackIDs.count >= 2 {
                                 floatingBatchActionBar
@@ -220,19 +222,24 @@ public struct LibraryWindowView: View {
                         Rectangle()
                             .fill(palette.border)
                             .frame(width: 1)
-                        RightSidePanelView(store: store, mode: panel, palette: palette)
-                            .frame(width: 318)
-                            .transition(.move(edge: .trailing))
+                        LayoutIsolationBarrier {
+                            RightSidePanelView(store: store, mode: panel, palette: palette)
+                        }
+                        .frame(width: 318)
+                        .transition(.move(edge: .trailing))
                     }
                 }
 
                 // Unified QQ-Music-Style Bottom Player Dock (ONLY in modern main window — zero duplicate dock next to Hardware or Winamp decks!)
                 if presentation == .modernMainWindow {
-                    LibrarySlimStatusBar(
-                        store: store,
-                        palette: palette,
-                        showSkinPopover: $showSkinPopover
-                    )
+                    LayoutIsolationBarrier {
+                        LibrarySlimStatusBar(
+                            store: store,
+                            palette: palette,
+                            showSkinPopover: $showSkinPopover
+                        )
+                    }
+                    .frame(height: 64)
                 }
             }
 

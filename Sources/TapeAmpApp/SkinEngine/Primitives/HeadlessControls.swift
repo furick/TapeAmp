@@ -197,10 +197,10 @@ public struct ProgressControlState: Equatable, Sendable {
     }
 }
 
-/// Headless progress scrubber slot observing ONLY `PlaybackClockStore` (0 Hz impact on siblings).
+/// Headless progress scrubber slot observing ONLY `ProgressClockStore` (0 Hz impact on siblings, zero 30 Hz meter wakeups).
 /// Provides drag-debounce, anti-window-drag overlay, live hover preview time, and exact seek on release.
 public struct ProgressControlSlot<Content: View>: View {
-    @ObservedObject private var clock: PlaybackClockStore
+    @ObservedObject private var progressClock: ProgressClockStore
     public let inset: CGFloat
     public let toolTip: String?
     public let seekDuringDrag: Bool
@@ -213,6 +213,7 @@ public struct ProgressControlSlot<Content: View>: View {
     @State private var settledRatio: Double? = nil
     @State private var settleClearTask: Task<Void, Never>?
 
+    @MainActor
     public init(
         clock: PlaybackClockStore,
         inset: CGFloat = 0,
@@ -221,7 +222,7 @@ public struct ProgressControlSlot<Content: View>: View {
         onSeek: @escaping (Double) -> Void,
         @ViewBuilder content: @escaping (ProgressControlState) -> Content
     ) {
-        self.clock = clock
+        self.progressClock = clock.progress
         self.inset = inset
         self.toolTip = toolTip
         self.seekDuringDrag = seekDuringDrag
@@ -249,7 +250,7 @@ public struct ProgressControlSlot<Content: View>: View {
     }
 
     private var controlState: ProgressControlState {
-        let dur = max(0, clock.duration)
+        let dur = max(0, progressClock.duration)
         let isDragging = (dragRatio != nil)
         let effectiveProgress: Double
         let effectiveTime: Double
@@ -261,8 +262,8 @@ public struct ProgressControlSlot<Content: View>: View {
             effectiveProgress = sr
             effectiveTime = sr * dur
         } else if dur > 0 {
-            effectiveProgress = max(0, min(1, clock.currentTime / dur))
-            effectiveTime = max(0, min(dur, clock.currentTime))
+            effectiveProgress = max(0, min(1, progressClock.currentTime / dur))
+            effectiveTime = max(0, min(dur, progressClock.currentTime))
         } else {
             effectiveProgress = 0
             effectiveTime = 0
@@ -305,16 +306,16 @@ public struct ProgressControlSlot<Content: View>: View {
                         hoverRatio = ratio
                     },
                     onDragChanged: { ratio in
-                        guard clock.duration > 0 else { return }
+                        guard progressClock.duration > 0 else { return }
                         settleClearTask?.cancel()
                         settledRatio = nil
                         dragRatio = ratio
                         if seekDuringDrag {
-                            onSeek(ratio * clock.duration)
+                            onSeek(ratio * progressClock.duration)
                         }
                     },
                     onDragEnded: { ratio in
-                        let dur = clock.duration
+                        let dur = progressClock.duration
                         dragRatio = nil
                         guard dur > 0 else { return }
                         settledRatio = ratio

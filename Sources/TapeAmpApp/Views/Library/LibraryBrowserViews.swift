@@ -14,6 +14,7 @@ public struct AsyncArtworkView: View {
     public var bucket: ArtworkCache.SizeBucket = .wall
 
     @State private var image: NSImage?
+    @State private var loadedKey: String = ""
 
     public init(
         artworkKey: String,
@@ -32,7 +33,8 @@ public struct AsyncArtworkView: View {
     }
 
     public var body: some View {
-        let displayImg = image ?? ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket)
+        let memHit = ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket)
+        let displayImg = memHit ?? (loadedKey == artworkKey ? image : nil)
         Group {
             if let displayImg {
                 Image(nsImage: displayImg)
@@ -54,18 +56,21 @@ public struct AsyncArtworkView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .task(id: artworkKey) {
-            if let hit = ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket) {
-                image = hit
+            if ArtworkCache.shared.cachedImageInMemory(key: artworkKey, bucket: bucket) != nil {
+                // Already rendered synchronously via `memHit`; avoid redundant `@State` churn inside LazyVStack cells.
                 return
             }
-            image = nil
+            if ArtworkCache.shared.isKnownMissing(key: artworkKey) {
+                return
+            }
             let loaded = await ArtworkCache.shared.loadImage(
                 key: artworkKey,
                 localAudioPath: localAudioPath,
                 remoteCoverURL: remoteCoverURL,
                 bucket: bucket
             )
-            if !Task.isCancelled {
+            if !Task.isCancelled, let loaded {
+                loadedKey = artworkKey
                 image = loaded
             }
         }
@@ -259,7 +264,9 @@ public struct AlbumWallView: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
-                            albumShowcaseBody(visibleAlbums, alphaIndex: useAlpha ? alphaIndex : nil)
+                            LayoutIsolationBarrier {
+                                albumShowcaseBody(visibleAlbums, alphaIndex: useAlpha ? alphaIndex : nil)
+                            }
                         }
                     }
 
@@ -1239,19 +1246,31 @@ public struct ArtistBrowserView: View {
                                     .padding(.vertical, 8)
                                     .overlay(Rectangle().fill(palette.border.opacity(0.6)).frame(height: 1), alignment: .bottom)
 
-                                    ScrollView {
-                                        LazyVStack(spacing: 2) {
-                                            if useAlpha {
-                                                ForEach(alphaIndex.sections) { section in
-                                                    AlphabetSectionHeaderView(
-                                                        letter: section.letter,
-                                                        count: section.items.count,
-                                                        palette: palette,
-                                                        compact: true
-                                                    )
-                                                    .id(AlphabetScrollAnchor.sectionID(section.letter))
+                                    LayoutIsolationBarrier {
+                                        ScrollView {
+                                            LazyVStack(spacing: 2) {
+                                                if useAlpha {
+                                                    ForEach(alphaIndex.sections) { section in
+                                                        AlphabetSectionHeaderView(
+                                                            letter: section.letter,
+                                                            count: section.items.count,
+                                                            palette: palette,
+                                                            compact: true
+                                                        )
+                                                        .id(AlphabetScrollAnchor.sectionID(section.letter))
 
-                                                    ForEach(section.items) { artist in
+                                                        ForEach(section.items) { artist in
+                                                            ArtistMasterRowView(
+                                                                artist: artist,
+                                                                isSelected: session.selectedArtist?.id == artist.id,
+                                                                palette: palette
+                                                            ) {
+                                                                session.selectArtist(artist)
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    ForEach(session.filteredArtists) { artist in
                                                         ArtistMasterRowView(
                                                             artist: artist,
                                                             isSelected: session.selectedArtist?.id == artist.id,
@@ -1261,22 +1280,12 @@ public struct ArtistBrowserView: View {
                                                         }
                                                     }
                                                 }
-                                            } else {
-                                                ForEach(session.filteredArtists) { artist in
-                                                    ArtistMasterRowView(
-                                                        artist: artist,
-                                                        isSelected: session.selectedArtist?.id == artist.id,
-                                                        palette: palette
-                                                    ) {
-                                                        session.selectArtist(artist)
-                                                    }
-                                                }
                                             }
+                                            .id(session.artistListRenderGeneration)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .padding(.bottom, 20)
                                         }
-                                        .id(session.artistListRenderGeneration)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 6)
-                                        .padding(.bottom, 20)
                                     }
                                 }
                                 .frame(width: 228)
@@ -1708,48 +1717,52 @@ public struct ArtistBrowserView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if session.artistAlbumLayoutMode == .grid {
-                    ScrollView {
-                        let cardMin: CGFloat = compact ? 122 : 148
-                        let cardMax: CGFloat = compact ? 152 : 186
-                        let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: compact ? 14 : 20)]
-                        LazyVGrid(columns: cols, spacing: compact ? 16 : 22) {
-                            ForEach(artistAlbums) { album in
-                                ArtistAlbumGridCardView(
-                                    album: album,
-                                    cardSize: compact ? 126 : 154,
-                                    isPlayingAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist && store.playbackState == .playing,
-                                    palette: palette,
-                                    onOpenAlbum: { session.openArtistAlbum(album) },
-                                    onPlayAlbum: { playArtistAlbum(album) },
-                                    onScrapeAlbum: { session.scrapeAlbum(album) }
-                                )
+                    LayoutIsolationBarrier {
+                        ScrollView {
+                            let cardMin: CGFloat = compact ? 122 : 148
+                            let cardMax: CGFloat = compact ? 152 : 186
+                            let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: compact ? 14 : 20)]
+                            LazyVGrid(columns: cols, spacing: compact ? 16 : 22) {
+                                ForEach(artistAlbums) { album in
+                                    ArtistAlbumGridCardView(
+                                        album: album,
+                                        cardSize: compact ? 126 : 154,
+                                        isPlayingAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist && store.playbackState == .playing,
+                                        palette: palette,
+                                        onOpenAlbum: { session.openArtistAlbum(album) },
+                                        onPlayAlbum: { playArtistAlbum(album) },
+                                        onScrapeAlbum: { session.scrapeAlbum(album) }
+                                    )
+                                }
                             }
+                            .id("artist-albums-grid-\(artist.id)-\(artistAlbums.count)")
+                            .padding(.horizontal, hPad)
+                            .padding(.top, 14)
+                            .padding(.bottom, 28)
                         }
-                        .id("artist-albums-grid-\(artist.id)-\(artistAlbums.count)")
-                        .padding(.horizontal, hPad)
-                        .padding(.top, 14)
-                        .padding(.bottom, 28)
                     }
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 4) {
-                            ForEach(artistAlbums) { album in
-                                ArtistAlbumListRowView(
-                                    album: album,
-                                    isCurrentAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist,
-                                    isPlaying: store.playbackState == .playing,
-                                    palette: palette,
-                                    compact: compact,
-                                    onOpenAlbum: { session.openArtistAlbum(album) },
-                                    onPlayAlbum: { playArtistAlbum(album) },
-                                    onScrapeAlbum: { session.scrapeAlbum(album) }
-                                )
+                    LayoutIsolationBarrier {
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                ForEach(artistAlbums) { album in
+                                    ArtistAlbumListRowView(
+                                        album: album,
+                                        isCurrentAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist,
+                                        isPlaying: store.playbackState == .playing,
+                                        palette: palette,
+                                        compact: compact,
+                                        onOpenAlbum: { session.openArtistAlbum(album) },
+                                        onPlayAlbum: { playArtistAlbum(album) },
+                                        onScrapeAlbum: { session.scrapeAlbum(album) }
+                                    )
+                                }
                             }
+                            .id("artist-albums-list-\(artist.id)-\(artistAlbums.count)")
+                            .padding(.horizontal, compact ? 10 : 18)
+                            .padding(.top, 10)
+                            .padding(.bottom, 28)
                         }
-                        .id("artist-albums-list-\(artist.id)-\(artistAlbums.count)")
-                        .padding(.horizontal, compact ? 10 : 18)
-                        .padding(.top, 10)
-                        .padding(.bottom, 28)
                     }
                 }
             }
@@ -1982,7 +1995,7 @@ private struct ArtistMasterRowView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .frame(height: 46)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
@@ -2218,7 +2231,7 @@ private struct ArtistAlbumListRowView: View {
                 .foregroundColor(palette.secondaryText.opacity(isHovered ? 0.85 : 0.35))
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .frame(height: 60)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(isCurrentAlbum ? palette.accent.opacity(0.10) : (isHovered ? palette.cardSurface : Color.clear))
@@ -2505,32 +2518,34 @@ public struct TrackListTableView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        ScrollView {
-                            LazyVStack(spacing: 2) {
-                                if let activeAlpha {
-                                    ForEach(activeAlpha.sections) { section in
-                                        AlphabetSectionHeaderView(
-                                            letter: section.letter,
-                                            count: section.items.count,
-                                            palette: palette,
-                                            compact: compact
-                                        )
-                                        .id(AlphabetScrollAnchor.sectionID(section.letter))
+                        LayoutIsolationBarrier {
+                            ScrollView {
+                                LazyVStack(spacing: 2) {
+                                    if let activeAlpha {
+                                        ForEach(activeAlpha.sections) { section in
+                                            AlphabetSectionHeaderView(
+                                                letter: section.letter,
+                                                count: section.items.count,
+                                                palette: palette,
+                                                compact: compact
+                                            )
+                                            .id(AlphabetScrollAnchor.sectionID(section.letter))
 
-                                        ForEach(Array(section.items.enumerated()), id: \.element.id) { offset, track in
-                                            trackRow(track, index: section.startIndex + offset + 1)
+                                            ForEach(Array(section.items.enumerated()), id: \.element.id) { offset, track in
+                                                trackRow(track, index: section.startIndex + offset + 1)
+                                            }
+                                        }
+                                    } else {
+                                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                                            trackRow(track, index: idx + 1)
                                         }
                                     }
-                                } else {
-                                    ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
-                                        trackRow(track, index: idx + 1)
-                                    }
                                 }
+                                .id(renderGeneration)
+                                .padding(.horizontal, compact ? 6 : 18)
+                                .padding(.vertical, 6)
+                                .padding(.bottom, 22)
                             }
-                            .id(renderGeneration)
-                            .padding(.horizontal, compact ? 6 : 18)
-                            .padding(.vertical, 6)
-                            .padding(.bottom, 22)
                         }
                     }
                 }
@@ -2774,7 +2789,7 @@ private struct TrackRowItemView: View {
             .frame(width: compact ? 42 : 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .frame(height: 50)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
@@ -2956,45 +2971,47 @@ public struct PlayHistoryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
-                            let track = entry.track
-                            PlayHistoryRowItemView(
-                                entry: entry,
-                                index: idx + 1,
-                                resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
-                                isCurrent: store.currentTrack?.id == track.id,
-                                isPlaying: store.playbackState == .playing,
-                                isSelected: store.selectedTrackIDs.contains(track.id),
-                                palette: palette,
-                                compact: compact,
-                                onSingleClick: {
-                                    let ids = NSEvent.modifierFlags.contains(.shift) ? queueTracks.map(\.id) : []
-                                    store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
-                                },
-                                onDoubleClick: {
-                                    bus.playTrack(track, inQueue: queueTracks)
-                                },
-                                onToggleFavorite: {
-                                    bus.toggleFavorite(for: track)
-                                },
-                                onAddToPlaylist: {
-                                    let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
-                                    store.addToPlaylistTrackIDs = ids
-                                },
-                                onOpenBatchStudio: {
-                                    let picked = store.selectedTrackIDs.contains(track.id)
-                                        ? queueTracks.filter { store.selectedTrackIDs.contains($0.id) }
-                                        : [track]
-                                    store.openBatchTagStudio(for: picked)
-                                }
-                            )
+                LayoutIsolationBarrier {
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                let track = entry.track
+                                PlayHistoryRowItemView(
+                                    entry: entry,
+                                    index: idx + 1,
+                                    resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
+                                    isCurrent: store.currentTrack?.id == track.id,
+                                    isPlaying: store.playbackState == .playing,
+                                    isSelected: store.selectedTrackIDs.contains(track.id),
+                                    palette: palette,
+                                    compact: compact,
+                                    onSingleClick: {
+                                        let ids = NSEvent.modifierFlags.contains(.shift) ? queueTracks.map(\.id) : []
+                                        store.handleTrackRowClick(trackID: track.id, visibleTrackIDs: ids)
+                                    },
+                                    onDoubleClick: {
+                                        bus.playTrack(track, inQueue: queueTracks)
+                                    },
+                                    onToggleFavorite: {
+                                        bus.toggleFavorite(for: track)
+                                    },
+                                    onAddToPlaylist: {
+                                        let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
+                                        store.addToPlaylistTrackIDs = ids
+                                    },
+                                    onOpenBatchStudio: {
+                                        let picked = store.selectedTrackIDs.contains(track.id)
+                                            ? queueTracks.filter { store.selectedTrackIDs.contains($0.id) }
+                                            : [track]
+                                        store.openBatchTagStudio(for: picked)
+                                    }
+                                )
+                            }
                         }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 6)
+                        .padding(.bottom, 22)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 6)
-                    .padding(.bottom, 22)
                 }
             }
         }
@@ -3100,7 +3117,7 @@ private struct PlayHistoryRowItemView: View {
             .frame(width: 50, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .frame(height: 50)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(

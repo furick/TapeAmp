@@ -6,6 +6,54 @@ import TapeAmpLibrary
 import TapeAmpPlugins
 
 // ============================================================================
+// 0. O(1) SwiftUI Layout Isolation Barrier (Stops SecondaryLayerGeometryQuery
+//    & HStack/VStack explicitAlignment Cascade into LazyVStack/ScrollView!)
+// ============================================================================
+
+/// Breaks recursive SwiftUI `sizeThatFits` / `explicitAlignment` propagation across sibling
+/// containers (e.g. a 30 Hz ticking hardware chassis next to a 3,933-row `LazyVStack` queue).
+/// Accepts the parent's proposed size in O(1) without probing children and returns `nil` for
+/// explicit alignments so ancestor `.background`/`.overlay` `SecondaryLayerGeometryQuery` passes
+/// never descend into `ScrollViewLayoutComputer` / `LazyStack.measureEstimates`.
+public struct LayoutIsolationBarrier: Layout {
+    public init() {}
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(
+            width: proposal.width ?? 10,
+            height: proposal.height ?? 10
+        )
+    }
+
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let childProposal = ProposedViewSize(bounds.size)
+        for subview in subviews {
+            subview.place(at: bounds.origin, anchor: .topLeading, proposal: childProposal)
+        }
+    }
+
+    public func explicitAlignment(
+        of guide: HorizontalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGFloat? {
+        nil
+    }
+
+    public func explicitAlignment(
+        of guide: VerticalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGFloat? {
+        nil
+    }
+}
+
+// ============================================================================
 // 1. Global Modal Presentation Coordinator (Prevents Dual-Window Double Sheets!)
 // ============================================================================
 
@@ -101,17 +149,23 @@ private struct HostingWindowFinder: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         if let v = nsView as? WindowObserverNSView {
             v.onWindowChange = onResolve
-            DispatchQueue.main.async {
-                onResolve(v.window)
+            if v.window !== v.lastReportedWindow {
+                v.lastReportedWindow = v.window
+                let win = v.window
+                DispatchQueue.main.async {
+                    onResolve(win)
+                }
             }
         }
     }
 
     private final class WindowObserverNSView: NSView {
         var onWindowChange: ((NSWindow?) -> Void)?
+        weak var lastReportedWindow: NSWindow?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             let win = self.window
+            lastReportedWindow = win
             DispatchQueue.main.async { [weak self] in
                 self?.onWindowChange?(win)
             }
@@ -578,45 +632,47 @@ public struct PlayerSideTabDrawer: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 3) {
-                            ForEach(hits, id: \.offset) { idx, t in
-                                let isCur = idx == store.queueIndex
-                                HStack(spacing: 9) {
-                                    Text(isCur ? "♫" : "\(idx + 1)")
-                                        .font(.system(size: 10.5, weight: isCur ? .bold : .regular, design: .monospaced))
-                                        .foregroundColor(isCur ? palette.accent : palette.secondaryText.opacity(0.6))
-                                        .frame(width: 22, alignment: .trailing)
-                                    AsyncArtworkView(
-                                        artworkKey: t.artworkKey,
-                                        localAudioPath: t.originType == .local ? t.filePath : nil,
-                                        size: 30,
-                                        cornerRadius: 5
-                                    )
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(t.title)
-                                            .font(.system(size: 12, weight: isCur ? .semibold : .regular))
-                                            .foregroundColor(isCur ? palette.accent : palette.primaryText)
-                                            .lineLimit(1)
-                                        Text(t.artist)
-                                            .font(.system(size: 10.5))
-                                            .foregroundColor(palette.secondaryText)
-                                            .lineLimit(1)
+                    LayoutIsolationBarrier {
+                        ScrollView {
+                            LazyVStack(spacing: 3) {
+                                ForEach(hits, id: \.offset) { idx, t in
+                                    let isCur = idx == store.queueIndex
+                                    HStack(spacing: 9) {
+                                        Text(isCur ? "♫" : "\(idx + 1)")
+                                            .font(.system(size: 10.5, weight: isCur ? .bold : .regular, design: .monospaced))
+                                            .foregroundColor(isCur ? palette.accent : palette.secondaryText.opacity(0.6))
+                                            .frame(width: 22, alignment: .trailing)
+                                        AsyncArtworkView(
+                                            artworkKey: t.artworkKey,
+                                            localAudioPath: t.originType == .local ? t.filePath : nil,
+                                            size: 30,
+                                            cornerRadius: 5
+                                        )
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(t.title)
+                                                .font(.system(size: 12, weight: isCur ? .semibold : .regular))
+                                                .foregroundColor(isCur ? palette.accent : palette.primaryText)
+                                                .lineLimit(1)
+                                            Text(t.artist)
+                                                .font(.system(size: 10.5))
+                                                .foregroundColor(palette.secondaryText)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
                                     }
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5.5)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    store.queueIndex = idx
-                                    store.playTrack(t, inQueue: store.playQueue)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 42)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        store.queueIndex = idx
+                                        store.playTrack(t, inQueue: store.playQueue)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
                     }
                 }
             }
@@ -767,44 +823,47 @@ public struct DockScrubberBar: View {
     }
 
     public var body: some View {
-        ProgressControlSlot(
-            clock: clock,
-            inset: 0,
-            toolTip: nil,
-            seekDuringDrag: false,
-            onSeek: onSeek
-        ) { state in
-            GeometryReader { geo in
-                let barH = (state.isHovered || state.isDragging) ? hoveredThickness : restingThickness
-                ZStack(alignment: .leading) {
-                    Rectangle()
-                        .fill(border.opacity(1.2))
-                        .frame(height: barH)
-                    Rectangle()
-                        .fill(accent)
-                        .frame(width: geo.size.width * state.progress, height: barH)
+        LayoutIsolationBarrier {
+            ProgressControlSlot(
+                clock: clock,
+                inset: 0,
+                toolTip: nil,
+                seekDuringDrag: false,
+                onSeek: onSeek
+            ) { state in
+                GeometryReader { geo in
+                    let barH = (state.isHovered || state.isDragging) ? hoveredThickness : restingThickness
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(border.opacity(1.2))
+                            .frame(height: barH)
+                        Rectangle()
+                            .fill(accent)
+                            .frame(width: geo.size.width * state.progress, height: barH)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
         .frame(height: height)
     }
 }
 
-/// Isolated playback elapsed/duration text leaf.
+/// Isolated playback elapsed/duration text leaf (strictly 1 Hz via `SecondClockStore` — zero 30 Hz meter wakeups!).
 public struct DockTimeReadout: View {
-    @ObservedObject var clock: PlaybackClockStore
+    @ObservedObject var secondClock: SecondClockStore
     public let showDuration: Bool
     public let color: Color
 
+    @MainActor
     public init(clock: PlaybackClockStore, showDuration: Bool, color: Color) {
-        self.clock = clock
+        self.secondClock = clock.second
         self.showDuration = showDuration
         self.color = color
     }
 
     public var body: some View {
-        Text(formatClock(showDuration ? clock.duration : clock.currentTime))
+        Text(formatClock(Double(showDuration ? secondClock.durationSecond : secondClock.elapsedSecond)))
             .font(.system(size: 10.5, design: .monospaced))
             .foregroundColor(color)
     }

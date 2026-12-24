@@ -945,6 +945,10 @@ func runV2Tests() async {
         try testBundledHardwareSkinPlatesIntegrity()
     }
 
+    await runTest("Background Playback UI Hang Guard (Clock Isolation, Layout Barriers & Non-Frontmost Throttling)") {
+        try testBackgroundPlaybackLayoutAndClockIsolationGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -2590,6 +2594,52 @@ func testBundledHardwareSkinPlatesIntegrity() throws {
     try assertEqual(ipodClassicSizes.count, 2, "Expected both iPod Classic Silver & Black plates")
     try assertEqual(ipodClassicSizes[0].0, ipodClassicSizes[1].0, "iPod Classic Silver & Black plates must be pixel-locked in width")
     try assertEqual(ipodClassicSizes[0].1, ipodClassicSizes[1].1, "iPod Classic Silver & Black plates must be pixel-locked in height")
+}
+
+func testBackgroundPlaybackLayoutAndClockIsolationGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    // 1. Sub-clock isolation + non-frontmost throttling + occluded 0 Hz clock guard in TapeAmpStore
+    let storeSrc = try readSource("Sources/TapeAmpApp/TapeAmpStore.swift")
+    try assertTrue(storeSrc.contains("public final class LyricClockStore: ObservableObject"), "LyricClockStore must exist to decouple ~0.2 Hz lyrics from 30 Hz meters")
+    try assertTrue(storeSrc.contains("public final class ProgressClockStore: ObservableObject"), "ProgressClockStore must exist to decouple scrubber from 30 Hz meters")
+    try assertTrue(storeSrc.contains("public final class SecondClockStore: ObservableObject"), "SecondClockStore must exist to decouple 1 Hz MM:SS readouts")
+    try assertTrue(storeSrc.contains("public func setAppActive(_ active: Bool)"), "TapeAmpStore must track frontmost/background activation state")
+    try assertTrue(storeSrc.contains("public var desiredMeterTimerInterval: TimeInterval?"), "TapeAmpStore must expose foreground/background/occluded meter cadence")
+    try assertTrue(storeSrc.contains("MainActor.assumeIsolated"), "meterTimer must run directly on MainActor without spawning per-tick Task closures")
+
+    // 2. Hardware deck vs companion console O(1) LayoutIsolationBarrier in PlayerDeckRootView
+    let deckSrc = try readSource("Sources/TapeAmpApp/Views/PlayerDeckRootView.swift")
+    let deckBarrierCount = deckSrc.components(separatedBy: "LayoutIsolationBarrier").count - 1
+    try assertTrue(deckBarrierCount >= 2, "PlayerDeckRootView must isolate both hardware chassis and HardwareDualBayPeripheralView with LayoutIsolationBarrier (found \(deckBarrierCount))")
+
+    // 3. PlayQueueDrawerView & SyncedLyricsView anti-hang invariants
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(!lyricsSrc.contains("Array(store.playQueue.enumerated())"), "PlayQueueDrawerView must NOT allocate Array(playQueue.enumerated()) inside LazyVStack")
+    try assertTrue(lyricsSrc.contains("private struct PlayQueueRowView: View, Equatable"), "PlayQueueDrawerView must use Equatable fixed-height PlayQueueRowView")
+    try assertTrue(lyricsSrc.contains("@ObservedObject var lyricClock: LyricClockStore"), "SyncedLyricsView must observe LyricClockStore (~0.2 Hz), not 30 Hz PlaybackClockStore")
+    try assertTrue(lyricsSrc.contains("LayoutIsolationBarrier"), "LyricsAndPluginsViews must wrap ScrollView containers in LayoutIsolationBarrier")
+
+    // 4. AppKit hosting views & didResignActive lifecycle hooks
+    let appSrc = try readSource("Sources/TapeAmpApp/FloatingWindowsAndApp.swift")
+    try assertTrue(appSrc.contains("NSApplication.didResignActiveNotification"), "AppDelegate must observe didResignActiveNotification for background throttling")
+    try assertTrue(appSrc.contains("@ObservedObject var lyricClock: LyricClockStore"), "DesktopLyricsOverlayView must observe LyricClockStore (~0.2 Hz)")
+    let sizingOptCount = appSrc.components(separatedBy: "sizingOptions = []").count - 1
+    try assertTrue(sizingOptCount >= 3, "Main window, DesktopLyricsPanel, and MenuBarPopover must all set sizingOptions = [] (found \(sizingOptCount))")
+
+    // 5. Headless ProgressControlSlot & DockTimeReadout decoupled from 30 Hz meterSnapshot
+    let headlessSrc = try readSource("Sources/TapeAmpApp/SkinEngine/Primitives/HeadlessControls.swift")
+    try assertTrue(headlessSrc.contains("@ObservedObject private var progressClock: ProgressClockStore"), "ProgressControlSlot must observe ProgressClockStore, not 30 Hz meterSnapshot")
+    let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
+    try assertTrue(sharedSrc.contains("public struct LayoutIsolationBarrier: Layout"), "SharedSkinControls must define O(1) LayoutIsolationBarrier")
+    try assertTrue(sharedSrc.contains("@ObservedObject var secondClock: SecondClockStore"), "DockTimeReadout must observe 1 Hz SecondClockStore")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

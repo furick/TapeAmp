@@ -49,18 +49,21 @@ public final class DesktopLyricsPanelController {
         p.hasShadow = false
         p.isMovableByWindowBackground = true
         p.ignoresMouseEvents = store.desktopLyricsLocked
-        p.contentView = NSHostingView(rootView: DesktopLyricsOverlayView(store: store, clock: store.clock))
+        let hostingView = NSHostingView(rootView: DesktopLyricsOverlayView(store: store, lyricClock: store.clock.lyric))
+        hostingView.sizingOptions = []
+        hostingView.frame = NSRect(origin: .zero, size: rect.size)
+        p.contentView = hostingView
         panel = p
     }
 }
 
 private struct DesktopLyricsOverlayView: View {
     @ObservedObject var store: TapeAmpStore
-    @ObservedObject var clock: PlaybackClockStore
+    @ObservedObject var lyricClock: LyricClockStore
     @State private var hovered: Bool = false
 
     var body: some View {
-        let _ = clock.activeLyricIndex
+        let _ = lyricClock.activeLyricIndex
         VStack(spacing: 4) {
             if hovered && !store.desktopLyricsLocked {
                 HStack(spacing: 8) {
@@ -267,15 +270,22 @@ public struct ModernMiniCapsuleView: View {
 }
 
 private struct MiniProgressHairline: View {
-    @ObservedObject var clock: PlaybackClockStore
+    @ObservedObject var progressClock: ProgressClockStore
     let accent: Color
     let border: Color
     let onSeek: (Double) -> Void
     @State private var isHovered = false
 
+    init(clock: PlaybackClockStore, accent: Color, border: Color, onSeek: @escaping (Double) -> Void) {
+        self.progressClock = clock.progress
+        self.accent = accent
+        self.border = border
+        self.onSeek = onSeek
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let frac = clock.duration > 0 ? max(0, min(1, clock.currentTime / clock.duration)) : 0
+            let frac = progressClock.duration > 0 ? max(0, min(1, progressClock.currentTime / progressClock.duration)) : 0
             ZStack(alignment: .leading) {
                 Rectangle().fill(border).frame(height: isHovered ? 4.5 : 2.5)
                 Rectangle().fill(accent).frame(width: geo.size.width * frac, height: isHovered ? 4.5 : 2.5)
@@ -286,9 +296,9 @@ private struct MiniProgressHairline: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
-                        guard clock.duration > 0 else { return }
+                        guard progressClock.duration > 0 else { return }
                         let ratio = max(0, min(1, val.location.x / max(1, geo.size.width)))
-                        onSeek(ratio * clock.duration)
+                        onSeek(ratio * progressClock.duration)
                     }
             )
         }
@@ -369,7 +379,7 @@ public final class MenuBarStatusController: NSObject {
 
         popover.behavior = .transient
         popover.contentSize = NSSize(width: 318, height: 224)
-        popover.contentViewController = NSHostingController(
+        let menuHosting = NSHostingController(
             rootView: MenuBarPopoverView(
                 store: store,
                 onFocusPlayer: { [weak self] in
@@ -390,6 +400,9 @@ public final class MenuBarStatusController: NSObject {
                 }
             )
         )
+        menuHosting.sizingOptions = []
+        menuHosting.view.frame = NSRect(origin: .zero, size: popover.contentSize)
+        popover.contentViewController = menuHosting
     }
 
     public func updateLyricText(_ lyric: String?) {
@@ -640,6 +653,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             self,
             selector: #selector(handleAppDidBecomeActive),
             name: NSApplication.didBecomeActiveNotification,
+            object: NSApp
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidResignActive),
+            name: NSApplication.didResignActiveNotification,
             object: NSApp
         )
 
@@ -1271,7 +1290,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func handleAppDidBecomeActive() {
+        store.setAppActive(true)
         store.syncVolumeFromSystem()
+    }
+
+    @objc private func handleAppDidResignActive() {
+        store.setAppActive(false)
     }
 
     /// Closing main window keeps audio playing silently in low-memory background mode (~20 MB RSS).
