@@ -13,20 +13,18 @@ import TapeAmpSources
 
 public struct WinampMediaLibraryView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     @ObservedObject var dockState: WinampDockState
     unowned let dock: WinampDesktopDockController
 
-    @StateObject private var session = LibrarySessionController()
-
-    @State private var isLocalMediaExpanded: Bool = true
-    @State private var isSourcesExpanded: Bool = true
-    @State private var isPlaylistsExpanded: Bool = true
     @State private var isResizing: Bool = false
 
     @FocusState private var isSearchFocused: Bool
 
+    @MainActor
     public init(store: TapeAmpStore, dock: WinampDesktopDockController, dockState: WinampDockState) {
         self.store = store
+        self.session = store.librarySession
         self.dock = dock
         self.dockState = dockState
     }
@@ -40,20 +38,10 @@ public struct WinampMediaLibraryView: View {
         )
     }
 
-    /// O(1) dirty-check signature driving `session.syncWithStore(store)` so unrelated store
+    /// O(1) dirty-check key driving `session.syncWithStore(store)` so unrelated store
     /// updates (e.g. 60fps volume drags) never re-run O(N) search filtering or duration sums.
-    private var sessionSyncSignature: String {
-        [
-            "\(store.destination)",
-            store.searchQuery,
-            "\(store.libraryDataRevision)",
-            "\(store.tracks.count):\(store.tracks.first?.id ?? ""):\(store.tracks.last?.id ?? "")",
-            "\(store.allFilteredTracks.count):\(store.allFilteredTracks.first?.id ?? ""):\(store.allFilteredTracks.last?.id ?? "")",
-            "\(store.albums.count):\(store.albums.first?.id ?? ""):\(store.albums.last?.id ?? "")",
-            "\(store.artists.count):\(store.artists.first?.id ?? ""):\(store.artists.last?.id ?? "")",
-            "\(store.playHistory.count):\(store.playHistory.first?.id ?? -1):\(store.playHistory.last?.id ?? -1)",
-            "\(Int(store.stats.totalDurationSeconds))"
-        ].joined(separator: "|")
+    private var sessionSyncKey: LibrarySessionSyncKey {
+        LibrarySessionSyncKey(store: store)
     }
 
     private var showGenreStrip: Bool {
@@ -101,6 +89,12 @@ public struct WinampMediaLibraryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .preferredColorScheme(.dark)
         .background(keyboardShortcutsLayer)
+        .background(
+            MouseBackForwardNavigationMonitor(
+                onBack: { session.goBack() },
+                onForward: { session.goForward() }
+            )
+        )
         .onChange(of: dockState.mediaLibrarySearchFocusToken) { _, _ in
             isSearchFocused = true
         }
@@ -112,11 +106,8 @@ public struct WinampMediaLibraryView: View {
         .onAppear {
             session.syncWithStore(store)
         }
-        .onChange(of: sessionSyncSignature) { _, _ in
+        .onChange(of: sessionSyncKey) { _, _ in
             session.syncWithStore(store)
-        }
-        .onDisappear {
-            session.cancelAllTasks()
         }
         .alert("重命名歌单", isPresented: $session.isRenamePlaylistPresented) {
             TextField("歌单名称", text: $session.renamePlaylistDraft)
@@ -151,14 +142,28 @@ public struct WinampMediaLibraryView: View {
                     isSearchFocused = false
                 } else if !store.selectedTrackIDs.isEmpty {
                     store.clearTrackSelection()
-                } else if session.isDrilledDown {
-                    session.clearDrillDown()
+                } else if session.selectedArtistAlbum != nil {
+                    session.closeArtistAlbum()
+                } else if session.selectedAlbum != nil {
+                    session.selectAlbum(nil)
+                } else if session.selectedArtist != nil {
+                    session.selectArtist(nil)
                 }
             }
             .keyboardShortcut(.escape, modifiers: [])
 
             Button("") {
-                if !isSearchFocused {
+                session.goBack()
+            }
+            .keyboardShortcut("[", modifiers: .command)
+
+            Button("") {
+                session.goForward()
+            }
+            .keyboardShortcut("]", modifiers: .command)
+
+            Button("") {
+                if !isSearchFocused && !dockState.showSkinPopover && !store.isSkinTransitionInputGuarded {
                     _ = store.playSingleSelectedTrackIfAny(in: session.visibleTracks)
                 }
             }
@@ -251,8 +256,8 @@ public struct WinampMediaLibraryView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         // Section 1: LOCAL MEDIA
                         VStack(alignment: .leading, spacing: 1) {
-                            treeSectionHeader("LOCAL MEDIA", expanded: $isLocalMediaExpanded)
-                            if isLocalMediaExpanded {
+                            treeSectionHeader("LOCAL MEDIA", expanded: $dockState.isMLLocalMediaExpanded)
+                            if dockState.isMLLocalMediaExpanded {
                                 treeDestRow("Audio (全部歌曲)", badge: "\(store.stats.totalTracks)", dest: .allTracks)
                                 treeDestRow("Albums (专辑)", badge: "\(store.stats.totalAlbums)", dest: .albums)
                                 treeDestRow("Artists (艺术家)", badge: "\(store.artists.count)", dest: .artists)
@@ -263,8 +268,8 @@ public struct WinampMediaLibraryView: View {
 
                         // Section 2: SOURCES & NAS
                         VStack(alignment: .leading, spacing: 1) {
-                            treeSectionHeader("SOURCES & NAS", expanded: $isSourcesExpanded)
-                            if isSourcesExpanded {
+                            treeSectionHeader("SOURCES & NAS", expanded: $dockState.isMLSourcesExpanded)
+                            if dockState.isMLSourcesExpanded {
                                 if store.watchedFolders.isEmpty {
                                     WinampMLTreeRow(
                                         title: "+ Add Local Folder...",
@@ -335,8 +340,8 @@ public struct WinampMediaLibraryView: View {
 
                         // Section 3: PLAYLISTS
                         VStack(alignment: .leading, spacing: 1) {
-                            treeSectionHeader("PLAYLISTS", expanded: $isPlaylistsExpanded)
-                            if isPlaylistsExpanded {
+                            treeSectionHeader("PLAYLISTS", expanded: $dockState.isMLPlaylistsExpanded)
+                            if dockState.isMLPlaylistsExpanded {
                                 ForEach(store.smartPlaylists) { sp in
                                     WinampMLTreeRow(
                                         title: "* \(sp.name)",
@@ -671,7 +676,11 @@ public struct WinampMediaLibraryView: View {
 
         case .artists:
             if let artist = session.selectedArtist {
-                artistDrillDownView(artist)
+                if let artistAlbum = session.selectedArtistAlbum {
+                    artistAlbumDrillDownView(artist: artist, album: artistAlbum)
+                } else {
+                    artistDrillDownView(artist)
+                }
             } else {
                 crtArtistsGridView
             }
@@ -714,7 +723,7 @@ public struct WinampMediaLibraryView: View {
 
         case .remoteSource(let sid):
             if let src = store.remoteSources.first(where: { $0.id == sid }) {
-                WinampMLRemoteBrowserView(store: store, sourceConfig: src)
+                WinampMLRemoteBrowserView(store: store, session: session, sourceConfig: src)
             } else {
                 crtMessageState(title: "SOURCE UNAVAILABLE", detail: "该远端音源已移除或不可用")
             }
@@ -924,7 +933,7 @@ public struct WinampMediaLibraryView: View {
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 WinampClassicActionKey(title: "< BACK", height: 21, horizontalPadding: 8, fontSize: 8.5) {
-                    session.clearDrillDown()
+                    session.selectAlbum(nil)
                 }
 
                 AsyncArtworkView(
@@ -1006,10 +1015,11 @@ public struct WinampMediaLibraryView: View {
 
     private func artistDrillDownView(_ artist: ArtistSummary) -> some View {
         let artistTracks = session.loadedArtistTracks
+        let artistAlbums = session.loadedArtistAlbums
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 WinampClassicActionKey(title: "< BACK", height: 21, horizontalPadding: 8, fontSize: 8.5) {
-                    session.clearDrillDown()
+                    session.selectArtist(nil)
                 }
 
                 AsyncArtworkView(
@@ -1027,16 +1037,36 @@ public struct WinampMediaLibraryView: View {
                         .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    Text("\(artist.albumCount) ALBUMS | \(artist.trackCount) TRACKS")
+                    Text("\(artistAlbums.isEmpty ? artist.albumCount : artistAlbums.count) ALBUMS | \(artistTracks.isEmpty ? artist.trackCount : artistTracks.count) TRACKS")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.82))
                 }
 
                 Spacer(minLength: 6)
 
-                WinampClassicActionKey(title: "PLAY ALL", isHighlighted: true, isDisabled: artistTracks.isEmpty, height: 21, horizontalPadding: 8) {
-                    if let f = artistTracks.first {
-                        store.commandBus.playTrack(f, inQueue: artistTracks)
+                HStack(spacing: 4) {
+                    WinampClassicActionKey(
+                        title: "TRACKS",
+                        isHighlighted: session.selectedArtistTab == .tracks,
+                        height: 21,
+                        horizontalPadding: 7,
+                        fontSize: 8
+                    ) {
+                        session.selectArtistTab(.tracks)
+                    }
+                    WinampClassicActionKey(
+                        title: "ALBUMS",
+                        isHighlighted: session.selectedArtistTab == .albums,
+                        height: 21,
+                        horizontalPadding: 7,
+                        fontSize: 8
+                    ) {
+                        session.selectArtistTab(.albums)
+                    }
+                    WinampClassicActionKey(title: "PLAY ALL", isHighlighted: true, isDisabled: artistTracks.isEmpty, height: 21, horizontalPadding: 8) {
+                        if let f = artistTracks.first {
+                            store.commandBus.playTrack(f, inQueue: artistTracks)
+                        }
                     }
                 }
             }
@@ -1045,7 +1075,94 @@ public struct WinampMediaLibraryView: View {
             .background(Color(hex: "#121622"))
             .overlay(Rectangle().fill(Color(hex: "#2B3248")).frame(height: 1), alignment: .bottom)
 
-            makeTrackTable(tracks: artistTracks, activePlaylistID: nil)
+            if session.selectedArtistTab == .albums {
+                if artistAlbums.isEmpty {
+                    crtMessageState(title: "NO ALBUMS", detail: "当前筛选条件下暂无专辑")
+                } else {
+                    ScrollView {
+                        let cols = [GridItem(.adaptive(minimum: 128, maximum: 156), spacing: 10)]
+                        LazyVGrid(columns: cols, spacing: 12) {
+                            ForEach(artistAlbums) { album in
+                                let isCurrent = store.currentTrack?.album == album.album
+                                    && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                                WinampMLAlbumCard(
+                                    album: album,
+                                    isCurrent: isCurrent,
+                                    onPlay: { store.commandBus.playAlbum(album, shuffled: false, triggerSwap: false) },
+                                    onOpen: { session.openArtistAlbum(album) },
+                                    onScrape: { session.scrapeAlbum(album) }
+                                )
+                            }
+                        }
+                        .padding(10)
+                    }
+                }
+            } else {
+                makeTrackTable(tracks: artistTracks, activePlaylistID: nil)
+            }
+        }
+    }
+
+    private func artistAlbumDrillDownView(artist: ArtistSummary, album: AlbumSummary) -> some View {
+        let albumTracks = session.loadedArtistAlbumTracks
+        let first = albumTracks.first
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                WinampClassicActionKey(title: "< \(artist.name)", height: 21, horizontalPadding: 8, fontSize: 8.5) {
+                    session.closeArtistAlbum()
+                }
+
+                AsyncArtworkView(
+                    artworkKey: album.sampleArtworkKey,
+                    localAudioPath: first?.originType == .local ? first?.filePath : (album.sampleFilePath.isEmpty ? nil : album.sampleFilePath),
+                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                    size: 50,
+                    cornerRadius: 0,
+                    bucket: .wall
+                )
+                .overlay(Rectangle().stroke(Winamp2Theme.bevelLight.opacity(0.75), lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(album.album)
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        if let hr = album.hiResBadge {
+                            Text(hr)
+                                .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                                .foregroundColor(Winamp2Theme.crtBackground)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Winamp2Theme.hiResAmber)
+                        }
+                    }
+                    Text("\(album.albumArtist) | \(album.year > 0 ? "\(album.year) | " : "")\(album.trackCount) TRACKS | \(formatClock(album.totalDuration))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.82))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 4) {
+                    WinampClassicActionKey(title: "PLAY ALBUM", isHighlighted: true, isDisabled: albumTracks.isEmpty, height: 21, horizontalPadding: 8) {
+                        if let f = albumTracks.first {
+                            store.commandBus.playTrack(f, inQueue: albumTracks)
+                        }
+                    }
+                    WinampClassicActionKey(title: "SHUF", isDisabled: albumTracks.isEmpty, height: 21, horizontalPadding: 7) {
+                        let s = albumTracks.shuffled()
+                        if let f = s.first { store.commandBus.playTrack(f, inQueue: s) }
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(Color(hex: "#121622"))
+            .overlay(Rectangle().fill(Color(hex: "#2B3248")).frame(height: 1), alignment: .bottom)
+
+            makeTrackTable(tracks: albumTracks, activePlaylistID: nil)
         }
     }
 
@@ -1711,15 +1828,27 @@ private struct WinampMLArtistCard: View {
 
 private struct WinampMLRemoteBrowserView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     let sourceConfig: RemoteSourceConfig
 
-    @State private var currentPath: String = "/"
-    @State private var pathHistory: [String] = []
     @State private var entries: [RemoteEntry] = []
     @State private var selectedEntryID: String?
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var isIndexing: Bool = false
+    @State private var loadGeneration: UInt64 = 0
+
+    private var browseState: RemoteBrowseState {
+        session.remoteBrowseState(for: sourceConfig)
+    }
+
+    private var currentPath: String {
+        browseState.currentPath
+    }
+
+    private var pathHistory: [String] {
+        browseState.pathHistory
+    }
 
     private var isOnline: Bool {
         (store.sourceReachability[sourceConfig.id] ?? .online) == .online
@@ -1843,10 +1972,8 @@ private struct WinampMLRemoteBrowserView: View {
                                     onSingleClick: { selectedEntryID = entry.id },
                                     onDoubleClick: {
                                         if entry.isDirectory {
-                                            pathHistory.append(currentPath)
-                                            currentPath = entry.path
                                             selectedEntryID = nil
-                                            loadDirectory(path: entry.path)
+                                            session.pushRemoteDirectory(for: sourceConfig, to: entry.path)
                                         } else {
                                             store.playRemoteEntry(entry, source: sourceConfig, siblings: entries)
                                         }
@@ -1859,25 +1986,37 @@ private struct WinampMLRemoteBrowserView: View {
             }
         }
         .onAppear {
-            currentPath = sourceConfig.rootPath.isEmpty ? "/" : sourceConfig.rootPath
-            loadDirectory(path: currentPath)
+            syncOrLoadDirectory(path: currentPath)
         }
         .onChange(of: sourceConfig.id) { _, _ in
-            pathHistory.removeAll()
             selectedEntryID = nil
-            currentPath = sourceConfig.rootPath.isEmpty ? "/" : sourceConfig.rootPath
-            loadDirectory(path: currentPath)
+            syncOrLoadDirectory(path: currentPath)
+        }
+        .onChange(of: currentPath) { _, newPath in
+            selectedEntryID = nil
+            syncOrLoadDirectory(path: newPath)
         }
     }
 
     private func goBack() {
-        guard let prev = pathHistory.popLast() else { return }
-        currentPath = prev
         selectedEntryID = nil
-        loadDirectory(path: prev)
+        _ = session.popRemoteDirectory(for: sourceConfig)
+    }
+
+    private func syncOrLoadDirectory(path: String, forceReload: Bool = false) {
+        if !forceReload, let cached = session.cachedRemoteEntries(for: sourceConfig.id, path: path) {
+            self.entries = cached
+            self.errorMessage = nil
+            self.isLoading = false
+            return
+        }
+        loadDirectory(path: path)
     }
 
     private func loadDirectory(path: String) {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let targetSourceID = sourceConfig.id
         isLoading = true
         errorMessage = nil
         Task {
@@ -1886,13 +2025,18 @@ private struct WinampMLRemoteBrowserView: View {
                     throw AudioSourceError.notFound("未找到数据源处理器，请确认对应云盘插件已启用")
                 }
                 let list = try await provider.listDirectory(path: path)
+                guard loadGeneration == gen, sourceConfig.id == targetSourceID, currentPath == path else { return }
                 self.entries = list
-                store.sourceReachability[sourceConfig.id] = .online
+                session.updateCachedRemoteEntries(list, for: targetSourceID, path: path)
+                store.sourceReachability[targetSourceID] = .online
             } catch {
+                guard loadGeneration == gen, sourceConfig.id == targetSourceID, currentPath == path else { return }
                 self.errorMessage = error.localizedDescription
-                store.sourceReachability[sourceConfig.id] = .offline
+                store.sourceReachability[targetSourceID] = .offline
             }
-            self.isLoading = false
+            if loadGeneration == gen {
+                self.isLoading = false
+            }
         }
     }
 

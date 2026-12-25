@@ -105,6 +105,10 @@ public final class WinampDockState: ObservableObject {
     @Published public var showSkinPopover: Bool = false
     @Published public var playlistSearchFocusToken: Int = 0
     @Published public var mediaLibrarySearchFocusToken: Int = 0
+    @Published public var isMLLocalMediaExpanded: Bool = true
+    @Published public var isMLSourcesExpanded: Bool = true
+    @Published public var isMLPlaylistsExpanded: Bool = true
+    @Published public var lyricsModuleShowsComments: Bool = false
 }
 
 // ============================================================================
@@ -283,7 +287,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         store.updateMeterActivation()
     }
 
-    public func hideCluster() {
+    public func hideCluster(preserveMediaLibraryPreference: Bool = false) {
         guard isClusterVisible || !windows.isEmpty else { return }
         if let mlWin = windows[.mediaLibrary] {
             persistMLLayout(from: mlWin)
@@ -304,7 +308,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         }
         windows.removeAll()
         isClusterVisible = false
-        dockState.isMediaLibraryVisible = false
+        if !preserveMediaLibraryPreference {
+            dockState.isMediaLibraryVisible = false
+        }
         dockState.showSkinPopover = false
         store.isMiniPlayerVisible = false
         store.isLibraryWindowVisible = false
@@ -342,6 +348,9 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
     }
 
     public func closeMediaLibrary() {
+        let hadWindow = (windows[.mediaLibrary] != nil)
+        let wasVisible = dockState.isMediaLibraryVisible
+        guard hadWindow || wasVisible else { return }
         if let win = windows[.mediaLibrary] {
             persistMLLayout(from: win)
             if dockState.isMediaLibraryShaded, let prev = savedFrames[.mediaLibrary] {
@@ -361,7 +370,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
         dockState.isMediaLibraryVisible = false
         store.isLibraryWindowVisible = false
         store.releaseLibraryViewMemory()
-        if windows.isEmpty {
+        if windows.isEmpty && store.activeSkin == .winampClassic {
             store.isWindowOccluded = true
         }
     }
@@ -784,7 +793,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 
     public func closeModule(_ kind: WinampModuleKind) {
         if kind == .main {
-            hideCluster()
+            hideCluster(preserveMediaLibraryPreference: true)
             onCloseEntireAppToBackground()
         } else if kind == .mediaLibrary {
             closeMediaLibrary()
@@ -1974,7 +1983,9 @@ public struct WinampMainModuleView: View {
                         onClose: { dock.closeModule(.main) }
                     )
                     .popover(isPresented: $dockState.showSkinPopover, arrowEdge: .bottom) {
-                        SkinSwitcherPopoverView(store: store, palette: skinPopoverPalette)
+                        SkinSwitcherPopoverView(store: store, palette: skinPopoverPalette) {
+                            dockState.showSkinPopover = false
+                        }
                     }
 
                     mainBodyContent
@@ -2094,7 +2105,9 @@ public struct WinampMainModuleView: View {
             }
             .buttonStyle(.plain)
             .popover(isPresented: $dockState.showSkinPopover, arrowEdge: .bottom) {
-                SkinSwitcherPopoverView(store: store, palette: skinPopoverPalette)
+                SkinSwitcherPopoverView(store: store, palette: skinPopoverPalette) {
+                    dockState.showSkinPopover = false
+                }
             }
 
             WinampInsetWell {
@@ -2107,7 +2120,7 @@ public struct WinampMainModuleView: View {
                 WinampBevelTransportButton(symbol: "backward.end.fill", width: 18, height: 17, iconSize: 7.5, help: "上一曲") { bus.previousTrack() }
                 WinampBevelTransportButton(symbol: "play.fill", width: 18, height: 17, iconSize: 7.5, help: "播放") { if !bus.isPlaying { bus.playPause() } }
                 WinampBevelTransportButton(symbol: "pause.fill", width: 18, height: 17, iconSize: 7.5, help: "暂停") { if bus.isPlaying { bus.playPause() } }
-                WinampBevelTransportButton(symbol: "stop.fill", width: 18, height: 17, iconSize: 7.5, help: "停止") { store.audioEngine.stop() }
+                WinampBevelTransportButton(symbol: "stop.fill", width: 18, height: 17, iconSize: 7.5, help: "停止") { bus.stop() }
                 WinampBevelTransportButton(symbol: "forward.end.fill", width: 18, height: 17, iconSize: 7.5, help: "下一曲") { bus.nextTrack() }
             }
 
@@ -2343,7 +2356,7 @@ public struct WinampMainModuleView: View {
                     WinampBevelTransportButton(symbol: "backward.end.fill", width: 27, height: 22, iconSize: 10, help: "上一曲") { bus.previousTrack() }
                     WinampBevelTransportButton(symbol: "play.fill", width: 27, height: 22, iconSize: 10, help: "播放") { if !bus.isPlaying { bus.playPause() } }
                     WinampBevelTransportButton(symbol: "pause.fill", width: 27, height: 22, iconSize: 10, help: "暂停") { if bus.isPlaying { bus.playPause() } }
-                    WinampBevelTransportButton(symbol: "stop.fill", width: 27, height: 22, iconSize: 10, help: "停止") { store.audioEngine.stop() }
+                    WinampBevelTransportButton(symbol: "stop.fill", width: 27, height: 22, iconSize: 10, help: "停止") { bus.stop() }
                     WinampBevelTransportButton(symbol: "forward.end.fill", width: 27, height: 22, iconSize: 10, help: "下一曲") { bus.nextTrack() }
                 }
 
@@ -3320,10 +3333,6 @@ public struct WinampLyricsModuleView: View {
     @ObservedObject var dockState: WinampDockState
     unowned let dock: WinampDesktopDockController
 
-    private enum ModuleTab: Int { case lyrics = 0, comments = 1 }
-
-    @State private var activeTab: ModuleTab = .lyrics
-    @State private var showLatestComments: Bool = false
     @State private var isResizing: Bool = false
 
     public init(store: TapeAmpStore, dock: WinampDesktopDockController, dockState: WinampDockState) {
@@ -3344,7 +3353,7 @@ public struct WinampLyricsModuleView: View {
             } else {
                 VStack(spacing: 0) {
                     WinampScanlineTitleBar(
-                        title: activeTab == .comments && commentsPluginID != nil ? "WINAMP COMMENTS" : "WINAMP LYRICS",
+                        title: dockState.lyricsModuleShowsComments && commentsPluginID != nil ? "WINAMP COMMENTS" : "WINAMP LYRICS",
                         isActive: dockState.activeModule == .lyrics,
                         isShaded: false,
                         showMinimize: false,
@@ -3361,17 +3370,17 @@ public struct WinampLyricsModuleView: View {
                     // Optional [歌词 | 热评] segmented switch (auto-hidden when comments plugin disabled)
                     if let pid = commentsPluginID {
                         HStack(spacing: 4) {
-                            winampCRTModeButton("歌词", active: activeTab == .lyrics) {
-                                activeTab = .lyrics
+                            winampCRTModeButton("歌词", active: !dockState.lyricsModuleShowsComments) {
+                                dockState.lyricsModuleShowsComments = false
                             }
-                            winampCRTModeButton("热评", active: activeTab == .comments) {
-                                activeTab = .comments
+                            winampCRTModeButton("热评", active: dockState.lyricsModuleShowsComments) {
+                                dockState.lyricsModuleShowsComments = true
                                 store.loadCommentsForCurrentTrack(pluginId: pid)
                             }
                             Spacer()
-                            if activeTab == .comments {
-                                Button(showLatestComments ? "最新" : "热评") {
-                                    showLatestComments.toggle()
+                            if dockState.lyricsModuleShowsComments {
+                                Button(store.showLatestComments ? "最新" : "热评") {
+                                    store.showLatestComments.toggle()
                                 }
                                 .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                                 .foregroundColor(Winamp2Theme.titleGold)
@@ -3398,7 +3407,7 @@ public struct WinampLyricsModuleView: View {
                         .padding(.top, 6)
                     }
 
-                    if activeTab == .comments, let pid = commentsPluginID {
+                    if dockState.lyricsModuleShowsComments, let pid = commentsPluginID {
                         winampCRTCommentsWell(pluginId: pid)
                             .padding(.horizontal, 10)
                             .padding(.top, 6)
@@ -3512,12 +3521,12 @@ public struct WinampLyricsModuleView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: store.primaryCommentsPlugin?.id) { _, newID in
-            if newID == nil && activeTab == .comments {
-                activeTab = .lyrics
+            if newID == nil && dockState.lyricsModuleShowsComments {
+                dockState.lyricsModuleShowsComments = false
             }
         }
         .onChange(of: store.currentTrack?.id) { _, _ in
-            if activeTab == .comments, let pid = commentsPluginID {
+            if dockState.lyricsModuleShowsComments, let pid = commentsPluginID {
                 store.loadCommentsForCurrentTrack(pluginId: pid)
             }
         }
@@ -3564,7 +3573,7 @@ public struct WinampLyricsModuleView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let items = showLatestComments ? store.commentFeed.latestComments : store.commentFeed.hotComments
+                let items = store.showLatestComments ? store.commentFeed.latestComments : store.commentFeed.hotComments
                 if items.isEmpty {
                     Text(store.commentFeed.notice ?? "NO COMMENTS · PLAY A TRACK")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))

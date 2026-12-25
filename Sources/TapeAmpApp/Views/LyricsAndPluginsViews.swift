@@ -79,13 +79,6 @@ public struct PlayQueueDrawerView: View {
     public let palette: SkinPalette
     public var compactHeader: Bool = false
 
-    private enum Mode: Int {
-        case queue = 0
-        case history = 1
-    }
-
-    @State private var mode: Mode = .queue
-
     public init(store: TapeAmpStore, palette: SkinPalette, compactHeader: Bool = false) {
         self.store = store
         self.palette = palette
@@ -98,17 +91,17 @@ public struct PlayQueueDrawerView: View {
                 if palette.material.isHardware {
                     HardwareTactileSegmentedControl(
                         options: [
-                            ("队列 (\(store.playQueue.count))", Mode.queue),
-                            ("历史 (\(store.playHistory.count))", Mode.history)
+                            ("队列 (\(store.playQueue.count))", QueueDrawerMode.queue),
+                            ("历史 (\(store.playHistory.count))", QueueDrawerMode.history)
                         ],
-                        selection: $mode,
+                        selection: $store.queueDrawerMode,
                         palette: palette,
                         compactHeight: compactHeader ? 18 : 20
                     )
                 } else {
-                    Picker("", selection: $mode) {
-                        Text("当前队列 (\(store.playQueue.count))").tag(Mode.queue)
-                        Text("播放历史 (\(store.playHistory.count))").tag(Mode.history)
+                    Picker("", selection: $store.queueDrawerMode) {
+                        Text("当前队列 (\(store.playQueue.count))").tag(QueueDrawerMode.queue)
+                        Text("播放历史 (\(store.playHistory.count))").tag(QueueDrawerMode.history)
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
@@ -116,15 +109,16 @@ public struct PlayQueueDrawerView: View {
 
                 Spacer(minLength: 2)
 
-                if mode == .queue && !store.playQueue.isEmpty {
+                if store.queueDrawerMode == .queue && !store.playQueue.isEmpty {
                     Button("清空") {
+                        guard !store.isSkinTransitionInputGuarded else { return }
                         store.playQueue = []
                         store.queueIndex = -1
                     }
                     .font(.system(size: 10.5, weight: .medium))
                     .buttonStyle(.plain)
                     .foregroundColor(palette.secondaryText)
-                } else if mode == .history && !store.playHistory.isEmpty {
+                } else if store.queueDrawerMode == .history && !store.playHistory.isEmpty {
                     Button("全部") {
                         store.showImmersiveView = false
                         store.destination = .playHistory
@@ -142,7 +136,7 @@ public struct PlayQueueDrawerView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, compactHeader ? 4 : 7)
 
-            if mode == .queue {
+            if store.queueDrawerMode == .queue {
                 queueListBody
             } else {
                 historyListBody
@@ -185,8 +179,9 @@ public struct PlayQueueDrawerView: View {
                                 invertedHighlightText: palette.invertedHighlightText,
                                 compactHeader: compactHeader
                             ) {
+                                guard !store.isSkinTransitionInputGuarded else { return }
                                 store.queueIndex = idx
-                                store.playTrack(t, inQueue: store.playQueue)
+                                store.commandBus.playTrack(t, inQueue: store.playQueue)
                             }
                             .equatable()
                         }
@@ -227,7 +222,8 @@ public struct PlayQueueDrawerView: View {
                                 primaryText: palette.primaryText,
                                 secondaryText: palette.secondaryText
                             ) {
-                                store.playTrack(t, inQueue: store.playHistory.map(\.track))
+                                guard !store.isSkinTransitionInputGuarded else { return }
+                                store.commandBus.playTrack(t, inQueue: store.playHistory.map(\.track))
                             }
                             .equatable()
                         }
@@ -523,8 +519,9 @@ public struct SyncedLyricsView: View {
                                     .id(idx)
                                     .contentShape(Rectangle())
                                     .onTapGesture {
+                                        guard !store.isSkinTransitionInputGuarded else { return }
                                         if line.timestamp >= 0 {
-                                            store.seek(to: line.timestamp)
+                                            store.commandBus.seek(to: line.timestamp)
                                         }
                                     }
                                 }
@@ -835,7 +832,7 @@ public struct ImmersiveNowPlayingView: View {
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain)
 
-                    Button(action: { store.playPreviousTrack() }) {
+                    Button(action: { store.commandBus.previousTrack() }) {
                         Image(systemName: "backward.fill")
                             .font(.system(size: 15))
                             .foregroundColor(.white)
@@ -843,14 +840,14 @@ public struct ImmersiveNowPlayingView: View {
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain)
 
-                    Button(action: { store.togglePlayPause() }) {
+                    Button(action: { store.commandBus.playPause() }) {
                         Image(systemName: store.playbackState == .playing ? "pause.circle.fill" : "play.circle.fill")
                             .font(.system(size: 36))
                             .foregroundColor(palette.accent)
                             .contentShape(Circle())
                     }.buttonStyle(.plain)
 
-                    Button(action: { store.playNextTrack() }) {
+                    Button(action: { store.commandBus.nextTrack() }) {
                         Image(systemName: "forward.fill")
                             .font(.system(size: 15))
                             .foregroundColor(.white)
@@ -1008,7 +1005,6 @@ public struct NetEaseCommentsPanelView: View {
     public let pluginId: String
     public let palette: SkinPalette
 
-    @State private var showLatest: Bool = false
     @State private var showQRLoginSheet: Bool = false
     @State private var newCommentText: String = ""
     @State private var replyTarget: PluginCommentItem?
@@ -1018,7 +1014,7 @@ public struct NetEaseCommentsPanelView: View {
         VStack(spacing: 0) {
             // Top bar: Hot/Latest switcher + Match switcher + Login/User badge
             HStack(spacing: 6) {
-                Picker("", selection: $showLatest) {
+                Picker("", selection: $store.showLatestComments) {
                     Text("热评").tag(false)
                     Text("最新").tag(true)
                 }
@@ -1099,7 +1095,7 @@ public struct NetEaseCommentsPanelView: View {
                 .padding(16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let items = showLatest ? store.commentFeed.latestComments : store.commentFeed.hotComments
+                let items = store.showLatestComments ? store.commentFeed.latestComments : store.commentFeed.hotComments
                 if items.isEmpty {
                     Text(store.commentFeed.notice ?? "暂无评论，播放歌曲后自动加载")
                         .font(.system(size: 12))

@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import TapeAmpLibrary
+import TapeAmpSources
 
 // ============================================================================
 // SkinEngine Core: LibrarySessionController
@@ -20,6 +21,65 @@ import TapeAmpLibrary
 //   generation-token stale-result protection.
 // ============================================================================
 
+public struct RemoteBrowseState: Equatable, Sendable {
+    public var currentPath: String
+    public var pathHistory: [String]
+
+    public init(currentPath: String, pathHistory: [String] = []) {
+        self.currentPath = currentPath
+        self.pathHistory = pathHistory
+    }
+}
+
+public struct LibrarySessionSyncKey: Equatable {
+    public let destination: SidebarDestination
+    public let searchQuery: String
+    public let libraryDataRevision: UInt64
+    public let librarySortRevision: UInt64
+    public let sortPreferences: PerViewLibrarySortPreferences
+    public let tracksCount: Int
+    public let firstTrackID: String?
+    public let lastTrackID: String?
+    public let allFilteredCount: Int
+    public let firstAllFilteredID: String?
+    public let lastAllFilteredID: String?
+    public let albumsCount: Int
+    public let firstAlbumID: String?
+    public let lastAlbumID: String?
+    public let artistsCount: Int
+    public let firstArtistID: String?
+    public let lastArtistID: String?
+    public let historyCount: Int
+    public let firstHistoryID: Int64?
+    public let lastHistoryID: Int64?
+    public let totalDurationSeconds: Double
+
+    @MainActor
+    public init(store: TapeAmpStore) {
+        self.destination = store.destination
+        self.searchQuery = store.searchQuery
+        self.libraryDataRevision = store.libraryDataRevision
+        self.librarySortRevision = store.librarySortRevision
+        self.sortPreferences = store.appliedSortPreferences
+        self.tracksCount = store.tracks.count
+        self.firstTrackID = store.tracks.first?.id
+        self.lastTrackID = store.tracks.last?.id
+        self.allFilteredCount = store.allFilteredTracks.count
+        self.firstAllFilteredID = store.allFilteredTracks.first?.id
+        self.lastAllFilteredID = store.allFilteredTracks.last?.id
+        self.albumsCount = store.albums.count
+        self.firstAlbumID = store.albums.first?.id
+        self.lastAlbumID = store.albums.last?.id
+        self.artistsCount = store.artists.count
+        self.firstArtistID = store.artists.first?.id
+        self.lastArtistID = store.artists.last?.id
+        self.historyCount = store.playHistory.count
+        self.firstHistoryID = store.playHistory.first?.id
+        self.lastHistoryID = store.playHistory.last?.id
+        self.totalDurationSeconds = store.stats.totalDurationSeconds
+    }
+}
+
 public struct LibraryNavRoute: Equatable, Sendable {
     public var destination: SidebarDestination
     public var selectedAlbum: AlbumSummary?
@@ -27,6 +87,8 @@ public struct LibraryNavRoute: Equatable, Sendable {
     public var artistTab: ArtistDetailTab
     public var selectedArtistAlbum: AlbumSummary?
     public var selectedSubfolderPath: String?
+    public var selectedRemotePath: String?
+    public var remotePathHistory: [String]
 
     public init(
         destination: SidebarDestination,
@@ -34,7 +96,9 @@ public struct LibraryNavRoute: Equatable, Sendable {
         selectedArtist: ArtistSummary? = nil,
         artistTab: ArtistDetailTab = .tracks,
         selectedArtistAlbum: AlbumSummary? = nil,
-        selectedSubfolderPath: String? = nil
+        selectedSubfolderPath: String? = nil,
+        selectedRemotePath: String? = nil,
+        remotePathHistory: [String] = []
     ) {
         self.destination = destination
         self.selectedAlbum = selectedAlbum
@@ -42,6 +106,8 @@ public struct LibraryNavRoute: Equatable, Sendable {
         self.artistTab = artistTab
         self.selectedArtistAlbum = selectedArtistAlbum
         self.selectedSubfolderPath = selectedSubfolderPath
+        self.selectedRemotePath = selectedRemotePath
+        self.remotePathHistory = remotePathHistory
     }
 }
 
@@ -103,6 +169,8 @@ public final class LibrarySessionController: ObservableObject {
     @Published public private(set) var isLoadingArtistDetail: Bool = false
     @Published public var selectedSubfolderPath: String? = nil
     @Published public private(set) var loadedFolderTracks: [TrackRecord] = []
+    @Published public private(set) var remoteBrowseStates: [String: RemoteBrowseState] = [:]
+    private var remoteEntriesCache: [String: (path: String, entries: [RemoteEntry])] = [:]
 
     // Raw (unsorted) artist caches enabling < 1 ms 0-SQLite local re-sorting inside the Artist Profile page
     private var rawArtistTracks: [TrackRecord] = []
@@ -142,8 +210,8 @@ public final class LibrarySessionController: ObservableObject {
     private var lastTrackRenderOrderSig: String = ""
     private var lastAlbumRenderOrderSig: String = ""
     private var lastArtistRenderOrderSig: String = ""
-    private var lastLoadedDataRevisionForAlbum: UInt64 = 0
-    private var lastLoadedContentRevisionForArtist: UInt64 = 0
+    private var lastLoadedDataRevisionForAlbum: UInt64? = nil
+    private var lastLoadedContentRevisionForArtist: UInt64? = nil
     private var lastLoadedNonSortFilterForArtist: LibraryQueryFilter?
     private var lastLoadedFolderPathKey: String = ""
 
@@ -181,7 +249,16 @@ public final class LibrarySessionController: ObservableObject {
     // MARK: - Global Back / Forward Navigation History
 
     private func makeCurrentRoute(destination: SidebarDestination) -> LibraryNavRoute {
-        LibraryNavRoute(
+        let remoteState: RemoteBrowseState? = {
+            if case .remoteSource(let sid) = destination {
+                if let existing = remoteBrowseStates[sid] { return existing }
+                if let src = store?.remoteSources.first(where: { $0.id == sid }) {
+                    return RemoteBrowseState(currentPath: remoteDefaultRootPath(for: src), pathHistory: [])
+                }
+            }
+            return nil
+        }()
+        return LibraryNavRoute(
             destination: destination,
             selectedAlbum: destination == .albums ? selectedAlbum : nil,
             selectedArtist: destination == .artists ? selectedArtist : nil,
@@ -190,7 +267,9 @@ public final class LibrarySessionController: ObservableObject {
             selectedSubfolderPath: {
                 if case .localFolder = destination { return selectedSubfolderPath }
                 return nil
-            }()
+            }(),
+            selectedRemotePath: remoteState?.currentPath,
+            remotePathHistory: remoteState?.pathHistory ?? []
         )
     }
 
@@ -316,6 +395,23 @@ public final class LibrarySessionController: ObservableObject {
             lastLoadedFolderPathKey = ""
         }
 
+        // Restore remote source directory path & back-history
+        if case .remoteSource(let sid) = route.destination {
+            if let remotePath = route.selectedRemotePath {
+                remoteBrowseStates[sid] = RemoteBrowseState(
+                    currentPath: remotePath,
+                    pathHistory: route.remotePathHistory
+                )
+            } else if let src = store.remoteSources.first(where: { $0.id == sid }) {
+                remoteBrowseStates[sid] = RemoteBrowseState(
+                    currentPath: remoteDefaultRootPath(for: src),
+                    pathHistory: []
+                )
+            } else {
+                remoteBrowseStates.removeValue(forKey: sid)
+            }
+        }
+
         store.reloadTracksForCurrentDestination()
         syncWithStore(store)
     }
@@ -367,6 +463,9 @@ public final class LibrarySessionController: ObservableObject {
            (lastLoadedContentRevisionForArtist != contentRev || lastLoadedNonSortFilterForArtist != nonSortFilter) {
             lastLoadedContentRevisionForArtist = contentRev
             lastLoadedNonSortFilterForArtist = nonSortFilter
+            if rawArtistTracks.isEmpty {
+                isLoadingArtistDetail = true
+            }
             fetchArtistTracksAsync(artist, from: store)
         } else if selectedArtist != nil {
             applyArtistDetailSortingIfNeeded(for: store)
@@ -695,7 +794,7 @@ public final class LibrarySessionController: ObservableObject {
 
     /// Plays an artist directly from the Artist Index (0 main-thread SQLite blocking), respecting `.artistTracks` sort.
     public func playArtist(_ artist: ArtistSummary, shuffled: Bool = false) {
-        guard let store else { return }
+        guard let store, !store.isSkinTransitionInputGuarded else { return }
         let db = store.database
         let artistName = artist.name
         let activeFilter = store.libraryFilter
@@ -842,6 +941,93 @@ public final class LibrarySessionController: ObservableObject {
         syncWithStore(store)
     }
 
+    // MARK: - Persistent Remote Source Directory Navigation (Preserved Across All Skins)
+
+    public func remoteDefaultRootPath(for source: RemoteSourceConfig) -> String {
+        source.rootPath.isEmpty ? "/" : source.rootPath
+    }
+
+    public func remoteBrowseState(for source: RemoteSourceConfig) -> RemoteBrowseState {
+        if let existing = remoteBrowseStates[source.id] {
+            return existing
+        }
+        return RemoteBrowseState(currentPath: remoteDefaultRootPath(for: source), pathHistory: [])
+    }
+
+    public func cachedRemoteEntries(for sourceId: String, path: String) -> [RemoteEntry]? {
+        guard let cached = remoteEntriesCache[sourceId], cached.path == path else { return nil }
+        return cached.entries
+    }
+
+    public func updateCachedRemoteEntries(_ entries: [RemoteEntry], for sourceId: String, path: String) {
+        remoteEntriesCache[sourceId] = (path: path, entries: entries)
+    }
+
+    public func pushRemoteDirectory(for source: RemoteSourceConfig, to nextPath: String) {
+        var state = remoteBrowseState(for: source)
+        guard state.currentPath != nextPath else { return }
+        state.pathHistory.append(state.currentPath)
+        state.currentPath = nextPath
+        remoteBrowseStates[source.id] = state
+        recordCurrentRoute()
+    }
+
+    @discardableResult
+    public func popRemoteDirectory(for source: RemoteSourceConfig) -> String? {
+        var state = remoteBrowseState(for: source)
+        guard let prev = state.pathHistory.popLast() else { return nil }
+        state.currentPath = prev
+        remoteBrowseStates[source.id] = state
+        recordCurrentRoute()
+        return prev
+    }
+
+    public func clearRemoteBrowseState(forSourceId sourceId: String) {
+        remoteBrowseStates.removeValue(forKey: sourceId)
+        remoteEntriesCache.removeValue(forKey: sourceId)
+    }
+
+    /// Releases heavy cached track/album/artist/index collections during background low-memory mode
+    /// while preserving lightweight navigation routes (`selectedAlbum`, `selectedArtist`, `selectedArtistTab`,
+    /// `selectedArtistAlbum`, `selectedSubfolderPath`, `remoteBrowseStates`, and Back/Forward history).
+    public func releaseCachedDataForLowMemory() {
+        cancelAllTasks()
+        isLoadingArtistDetail = false
+        visibleTracks = []
+        filteredAlbums = []
+        filteredArtists = []
+        filteredHistoryTracks = []
+        filteredFolderTracks = []
+        totalVisibleDuration = 0
+        trackAlphabetIndex = .empty
+        albumAlphabetIndex = .empty
+        artistAlphabetIndex = .empty
+        loadedAlbumTracks = []
+        loadedArtistTracks = []
+        loadedArtistAlbums = []
+        loadedArtistTotalDuration = 0
+        loadedArtistHasHiRes = false
+        rawArtistTracks = []
+        rawArtistAlbums = []
+        loadedFolderTracks = []
+        remoteEntriesCache.removeAll()
+
+        lastAlbumsSig = ""
+        lastArtistsSig = ""
+        lastHistorySig = ""
+        lastFolderSig = ""
+        lastVisibleSig = ""
+        lastArtistAlbumsSortSig = ""
+        lastArtistTracksSortSig = ""
+        lastLoadedDataRevisionForAlbum = nil
+        lastLoadedContentRevisionForArtist = nil
+        lastLoadedNonSortFilterForArtist = nil
+        lastLoadedFolderPathKey = ""
+        loadedAlbumRevision &+= 1
+        loadedArtistRevision &+= 1
+        loadedFolderRevision &+= 1
+    }
+
     public func cancelAllTasks() {
         albumFetchTask?.cancel()
         albumFetchTask = nil
@@ -978,7 +1164,7 @@ public final class LibrarySessionController: ObservableObject {
     }
 
     public func playVisibleTracks(startingAt track: TrackRecord? = nil, shuffled: Bool = false) {
-        guard let store else { return }
+        guard let store, !store.isSkinTransitionInputGuarded else { return }
         let bus = DeckCommandBus(store: store)
 
         if let track {
@@ -1011,7 +1197,7 @@ public final class LibrarySessionController: ObservableObject {
                 await MainActor.run {
                     let queue = shuffled ? fetched.shuffled() : fetched
                     if let first = queue.first {
-                        store.playTrack(first, inQueue: queue)
+                        store.commandBus.playTrack(first, inQueue: queue)
                     }
                 }
             }

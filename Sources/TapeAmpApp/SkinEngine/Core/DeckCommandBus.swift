@@ -71,26 +71,38 @@ public struct DeckCommandBus {
     // MARK: - Playback Commands
 
     public func playPause() {
+        guard !store.isSkinTransitionInputGuarded else { return }
         store.togglePlayPause()
     }
 
     public func previousTrack() {
+        guard !store.isSkinTransitionInputGuarded else { return }
         store.playPreviousTrack()
     }
 
     public func nextTrack() {
+        guard !store.isSkinTransitionInputGuarded else { return }
         store.playNextTrack(autoAdvance: false)
     }
 
+    public func stop() {
+        guard !store.isSkinTransitionInputGuarded else { return }
+        store.audioEngine.stop()
+        store.clock.currentTime = 0
+    }
+
     public func seek(to seconds: Double) {
+        guard !store.isSkinTransitionInputGuarded else { return }
         store.seek(to: seconds)
     }
 
     public func playTrack(_ track: TrackRecord, inQueue queue: [TrackRecord]? = nil, triggerSwap: Bool = false) {
+        guard !store.isSkinTransitionInputGuarded else { return }
         store.playTrack(track, inQueue: queue, triggerTapeSwap: triggerSwap)
     }
 
     public func playAlbum(_ album: AlbumSummary, shuffled: Bool = false, triggerSwap: Bool = true) {
+        guard !store.isSkinTransitionInputGuarded else { return }
         store.playAlbum(album, shuffled: shuffled, triggerTapeSwap: triggerSwap)
     }
 

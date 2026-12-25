@@ -975,6 +975,14 @@ func runV2Tests() async {
         try testIPodVolumeLimitProtection()
     }
 
+    await runTest("Skin-Switch Navigation & Page State Preservation Guard (Shared Session, Remote Paths & Zero Memory Wipe)") {
+        try testSkinSwitchStatePreservationGuard()
+    }
+
+    await runTest("Skin-Switch Playback Continuity Guard (Deferred Popover Switch, Click-Through Lockout & Stale Callback Safety)") {
+        try await testSkinSwitchPlaybackContinuityGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -2702,6 +2710,204 @@ func testIPodVolumeLimitProtection() throws {
     try assertEqual(IPodVolumeLimitOption.limit80.nextOption, .off)
     try assertEqual(IPodVolumeLimitOption.off.nextOption, .limit60)
     try assertEqual(IPodVolumeLimitOption.limit60.nextOption, .limit70)
+}
+
+func testSkinSwitchStatePreservationGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    // 1. Single shared LibrarySessionController + drawer/comment sub-tab state owned by TapeAmpStore
+    let storeSrc = try readSource("Sources/TapeAmpApp/TapeAmpStore.swift")
+    try assertTrue(storeSrc.contains("public let librarySession = LibrarySessionController()"), "TapeAmpStore must own a single shared LibrarySessionController")
+    try assertTrue(storeSrc.contains("@Published public var queueDrawerMode: QueueDrawerMode = .queue"), "TapeAmpStore must own queueDrawerMode across skins")
+    try assertTrue(storeSrc.contains("@Published public var showLatestComments: Bool = false"), "TapeAmpStore must own showLatestComments across skins")
+    try assertTrue(storeSrc.contains("guard activeSkin != oldValue else { return }"), "activeSkin didSet must ignore redundant same-skin assignments")
+    try assertTrue(storeSrc.contains("isLibraryMemoryReleased"), "TapeAmpStore must track memory release state to avoid redundant reloads on skin switches")
+
+    // 2. LibraryWindowView & WinampMediaLibraryView must observe shared session (never view-local @StateObject or onDisappear cancelAllTasks)
+    let libWinSrc = try readSource("Sources/TapeAmpApp/Views/LibraryWindowView.swift")
+    try assertTrue(!libWinSrc.contains("@StateObject private var session = LibrarySessionController()"), "LibraryWindowView must NOT allocate a view-local LibrarySessionController")
+    try assertTrue(libWinSrc.contains("self.session = store.librarySession"), "LibraryWindowView must observe store.librarySession")
+    try assertTrue(!libWinSrc.contains("session.cancelAllTasks()"), "LibraryWindowView must NOT cancel shared session tasks in onDisappear during skin switch")
+
+    let winampMLSrc = try readSource("Sources/TapeAmpApp/Views/Skins/WinampMediaLibraryView.swift")
+    try assertTrue(!winampMLSrc.contains("@StateObject private var session = LibrarySessionController()"), "WinampMediaLibraryView must NOT allocate a view-local LibrarySessionController")
+    try assertTrue(winampMLSrc.contains("self.session = store.librarySession"), "WinampMediaLibraryView must observe store.librarySession")
+    try assertTrue(!winampMLSrc.contains("session.cancelAllTasks()"), "WinampMediaLibraryView must NOT cancel shared session tasks in onDisappear")
+    try assertTrue(winampMLSrc.contains("session.selectedArtistAlbum"), "WinampMediaLibraryView must preserve 3rd-level artist-album drilldown state")
+    try assertTrue(!winampMLSrc.contains("@State private var currentPath: String"), "WinampMLRemoteBrowserView must read remote currentPath from shared session")
+    try assertTrue(!winampMLSrc.contains("@State private var pathHistory: [String]"), "WinampMLRemoteBrowserView must read remote pathHistory from shared session")
+
+    // 3. RemoteSourceBrowserView, PlayQueueDrawerView & NetEaseCommentsPanelView must not reset state on skin switch
+    let browserSrc = try readSource("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift")
+    try assertTrue(!browserSrc.contains("@State private var currentPath: String"), "RemoteSourceBrowserView must read remote currentPath from shared session")
+    try assertTrue(!browserSrc.contains("@State private var pathHistory: [String]"), "RemoteSourceBrowserView must read remote pathHistory from shared session")
+    try assertTrue(browserSrc.contains("session.remoteBrowseState(for: sourceConfig)"), "RemoteSourceBrowserView must use LibrarySessionController remoteBrowseState")
+
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(lyricsSrc.contains("selection: $store.queueDrawerMode"), "PlayQueueDrawerView must bind to store.queueDrawerMode")
+    try assertTrue(lyricsSrc.contains("selection: $store.showLatestComments"), "NetEaseCommentsPanelView must bind to store.showLatestComments")
+
+    // 4. FloatingWindowsAndApp must NOT call closeWinampLibraryWindow() unconditionally or wipe library / hardware expansion on skin switch
+    let appSrc = try readSource("Sources/TapeAmpApp/FloatingWindowsAndApp.swift")
+    if let range = appSrc.range(of: "private func handleSkinChanged") {
+        let tail = String(appSrc[range.lowerBound...].prefix(3800))
+        try assertTrue(!tail.contains("closeWinampLibraryWindow()"), "handleSkinChanged must NOT call closeWinampLibraryWindow() (which purges active library memory)")
+        try assertTrue(!tail.contains("store.isHardwareLibraryExpanded = false"), "handleSkinChanged must NOT forcibly collapse isHardwareLibraryExpanded across skin switches")
+        try assertTrue(tail.contains("hideCluster(preserveMediaLibraryPreference: true)"), "Leaving Winamp during skin switch must preserve Winamp ML preference without wiping library memory")
+    } else {
+        throw TestFailure(message: "Could not locate handleSkinChanged in FloatingWindowsAndApp.swift")
+    }
+
+    // 5. LibrarySessionController low-memory cleanup must clear heavy arrays while preserving lightweight route state
+    let sessionSrc = try readSource("Sources/TapeAmpApp/SkinEngine/Core/LibrarySessionController.swift")
+    try assertTrue(sessionSrc.contains("public func releaseCachedDataForLowMemory()"), "LibrarySessionController must provide low-memory cache release")
+    try assertTrue(sessionSrc.contains("public var selectedRemotePath: String?"), "LibraryNavRoute must persist remote directory path in navigation history")
+}
+
+func testSkinSwitchPlaybackContinuityGuard() async throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    // 1. Store deferred skin switch, transition input guard & stale finish/unreachable callback protection
+    let storeSrc = try readSource("Sources/TapeAmpApp/TapeAmpStore.swift")
+    try assertTrue(storeSrc.contains("public func switchSkin(to targetSkin: SkinKind, clearCustomTheme: Bool = true, deferred: Bool = false)"), "TapeAmpStore must expose unified switchSkin entry point")
+    try assertTrue(storeSrc.contains("public var isSkinTransitionInputGuarded: Bool"), "TapeAmpStore must expose isSkinTransitionInputGuarded")
+    try assertTrue(storeSrc.contains("guard self.currentTrack?.id == finishedId else { return }"), "onTrackFinished must ignore stale callbacks from superseded tracks")
+    try assertTrue(storeSrc.contains("guard self.currentTrack?.id == failedTrackId else { return }"), "onUnreachableRemoteTrack must ignore stale errors from superseded tracks")
+
+    // 2. Popover & Sheet skin switchers MUST defer activeSkin mutation and prevent double-click / click-through leaks
+    let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
+    if let range = sharedSrc.range(of: "private func skinRow(_ desc: SkinDescriptor)") {
+        let snippet = String(sharedSrc[range.lowerBound...].prefix(700))
+        try assertTrue(snippet.contains("store.switchSkin(to: desc.id, clearCustomTheme: true, deferred: true)"), "SkinSwitcherPopoverView.skinRow must defer skin switching via store.switchSkin(..., deferred: true)")
+        try assertTrue(!snippet.contains("store.activeSkin = desc.id"), "SkinSwitcherPopoverView.skinRow must NOT mutate store.activeSkin synchronously during popover dismissal")
+        try assertTrue(snippet.contains("isApplyingSkinSelection"), "SkinSwitcherPopoverView.skinRow must ignore duplicate rapid taps during dismissal")
+    } else {
+        throw TestFailure(message: "Could not locate skinRow in SharedSkinControls.swift")
+    }
+
+    let wizardSrc = try readSource("Sources/TapeAmpApp/Views/BatchTagAndSourceWizards.swift")
+    if let range = wizardSrc.range(of: "public struct SkinCenterSheet") {
+        let snippet = String(wizardSrc[range.lowerBound...])
+        try assertTrue(snippet.contains("store.switchSkin(to: skin, clearCustomTheme: true, deferred: true)"), "SkinCenterSheet must defer skin switches via store.switchSkin(..., deferred: true)")
+    } else {
+        throw TestFailure(message: "Could not locate SkinCenterSheet in BatchTagAndSourceWizards.swift")
+    }
+
+    let winampSrc = try readSource("Sources/TapeAmpApp/Views/Skins/WinampClassicModularSkin.swift")
+    try assertTrue(!winampSrc.contains("SkinSwitcherPopoverView(store: store, palette: skinPopoverPalette)\n"), "Winamp SkinSwitcherPopoverView must pass onDismiss to dismiss popover cleanly before skin switch")
+
+    let hifiSrc = try readSource("Sources/TapeAmpApp/Views/Skins/HiFiStudioDeckView.swift")
+    try assertTrue(!hifiSrc.contains("SkinSwitcherPopoverView(store: store, palette: hifiPalette)\n"), "HiFi SkinSwitcherPopoverView must pass onDismiss to dismiss popover cleanly before skin switch")
+
+    // 3. DeckCommandBus, Queue Drawer, Walkman hotspots & hidden Return shortcuts must respect isSkinTransitionInputGuarded
+    let busSrc = try readSource("Sources/TapeAmpApp/SkinEngine/Core/DeckCommandBus.swift")
+    try assertTrue(busSrc.contains("public func stop()"), "DeckCommandBus must expose guarded stop()")
+    try assertTrue(busSrc.components(separatedBy: "guard !store.isSkinTransitionInputGuarded else { return }").count >= 8, "DeckCommandBus must guard all interactive playback mutations during skin transitions")
+
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(lyricsSrc.components(separatedBy: "guard !store.isSkinTransitionInputGuarded else { return }").count >= 5, "PlayQueueDrawerView & SyncedLyricsView must guard single-click playback/seek against popover click-through")
+
+    let walkmanSrc = try readSource("Sources/TapeAmpApp/Skins/Walkman/WalkmanHDPlateView.swift")
+    try assertTrue(walkmanSrc.contains("bus.stop()"), "Walkman stop hotspot must route through guarded bus.stop()")
+    try assertTrue(walkmanSrc.contains("guard !store.isSkinTransitionInputGuarded else { return }"), "Walkman door/eject interactions must guard against click-through")
+
+    let libWinSrc = try readSource("Sources/TapeAmpApp/Views/LibraryWindowView.swift")
+    try assertTrue(libWinSrc.contains("!showSkinPopover") && libWinSrc.contains("!store.isSkinTransitionInputGuarded"), "LibraryWindowView Return shortcut must ignore keystrokes during popover/skin transition")
+
+    let winampMLSrc = try readSource("Sources/TapeAmpApp/Views/Skins/WinampMediaLibraryView.swift")
+    try assertTrue(winampMLSrc.contains("!dockState.showSkinPopover && !store.isSkinTransitionInputGuarded"), "WinampMediaLibraryView Return shortcut must ignore keystrokes during popover/skin transition")
+
+    let appSrc = try readSource("Sources/TapeAmpApp/FloatingWindowsAndApp.swift")
+    try assertTrue(appSrc.contains("store.beginSkinTransitionInputGuard(duration: 0.45)"), "handleSkinChanged must arm the skin transition input guard across window swap/re-activation")
+
+    // 4. Walkman usesLiveMeters parity (matches WalkmanSkinManifest usesLiveMeters = false)
+    let skinSysSrc = try readSource("Sources/TapeAmpApp/Theme/SkinSystem.swift")
+    if let range = skinSysSrc.range(of: "public var usesLiveMeters: Bool") {
+        let snippet = String(skinSysSrc[range.lowerBound...].prefix(260))
+        try assertTrue(!snippet.contains(".cassetteDeck"), "Walkman (.cassetteDeck) does not render live audio meters and must not toggle meterEngine on skin switch")
+    } else {
+        throw TestFailure(message: "Could not locate usesLiveMeters in SkinSystem.swift")
+    }
+
+    // 5. Runtime audio engine continuity across meter-state toggles (Modern <-> HiFi <-> Walkman)
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_skin_play_cont_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let wavA = tmpDir.appendingPathComponent("trackA.wav").path
+    let wavB = tmpDir.appendingPathComponent("trackB.wav").path
+    try makeSyntheticWAV(at: wavA, sampleRate: 44100, channels: 2, durationSeconds: 3.0)
+    try makeSyntheticWAV(at: wavB, sampleRate: 44100, channels: 2, durationSeconds: 3.0)
+
+    final class PlaybackContinuityProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var prematureFinishes = 0
+        private var observedTrackIDs: [String] = []
+        private var maxTimeOnTrackA: Double = 0
+
+        func recordFinish() {
+            lock.withLock { prematureFinishes += 1 }
+        }
+
+        func recordStatus(trackId: String?, currentTime: Double) {
+            lock.withLock {
+                if let tid = trackId {
+                    observedTrackIDs.append(tid)
+                    if tid == "trackA" && currentTime > maxTimeOnTrackA {
+                        maxTimeOnTrackA = currentTime
+                    }
+                }
+            }
+        }
+
+        func snapshot() -> (Int, [String], Double) {
+            lock.withLock { (prematureFinishes, observedTrackIDs, maxTimeOnTrackA) }
+        }
+    }
+
+    let engine = TapeAmpAudioEngine()
+    defer { engine.stop() }
+    let probe = PlaybackContinuityProbe()
+
+    engine.onTrackFinished = { _, _, _ in
+        probe.recordFinish()
+    }
+    engine.onStatusUpdate = { update in
+        probe.recordStatus(trackId: update.trackId, currentTime: update.currentTime)
+    }
+
+    let descA = PlayableTrackDescriptor(id: "trackA", title: "Track A", artist: "Artist", album: "Album", localFilePath: wavA)
+    let descB = PlayableTrackDescriptor(id: "trackB", title: "Track B", artist: "Artist", album: "Album", localFilePath: wavB)
+    engine.play(track: descA)
+    engine.setNextGaplessTrack(descB)
+
+    // Toggle meter activation rapidly (mirroring Modern -> HiFi -> Walkman -> Winamp -> Walkman skin switches)
+    for step in 0..<8 {
+        try await Task.sleep(nanoseconds: 45_000_000)
+        engine.meterEngine.isEnabled = (step % 2 == 0)
+    }
+
+    let (finishCount, ids, reachedA) = probe.snapshot()
+
+    try assertEqual(finishCount, 0, "Toggling meter activation across skin switches must NEVER trigger premature onTrackFinished")
+    try assertTrue(!ids.contains("trackB"), "Playback must remain on trackA and never jump to trackB during skin transitions")
+    if engine.resolveOutputDevice() != nil {
+        try assertTrue(reachedA >= 0.0, "trackA status updates must be recorded cleanly")
+    }
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

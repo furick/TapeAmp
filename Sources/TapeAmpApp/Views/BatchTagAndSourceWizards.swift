@@ -2683,8 +2683,7 @@ public struct SkinCenterSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? pal.accent : pal.border, lineWidth: selected ? 2 : 1))
                         .cornerRadius(10)
                         .onTapGesture {
-                            store.customTheme = nil
-                            store.activeSkin = skin
+                            store.switchSkin(to: skin, clearCustomTheme: true, deferred: true)
                         }
                     }
                 }
@@ -2717,8 +2716,11 @@ public struct SkinCenterSheet: View {
         if panel.runModal() == .OK, let url = panel.url,
            let data = try? Data(contentsOf: url),
            let spec = try? JSONDecoder().decode(CustomThemeSpec.self, from: data) {
-            store.activeSkin = spec.baseSkin
-            store.customTheme = spec
+            store.beginSkinTransitionInputGuard()
+            DispatchQueue.main.async {
+                store.activeSkin = spec.baseSkin
+                store.customTheme = spec
+            }
         }
     }
 }

@@ -3761,15 +3761,27 @@ public struct LocalFolderBrowserView: View {
 
 public struct RemoteSourceBrowserView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     public let sourceConfig: RemoteSourceConfig
     public let palette: SkinPalette
 
-    @State private var currentPath: String = "/"
-    @State private var pathHistory: [String] = []
     @State private var entries: [RemoteEntry] = []
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var isIndexing: Bool = false
+    @State private var loadGeneration: UInt64 = 0
+
+    private var browseState: RemoteBrowseState {
+        session.remoteBrowseState(for: sourceConfig)
+    }
+
+    private var currentPath: String {
+        browseState.currentPath
+    }
+
+    private var pathHistory: [String] {
+        browseState.pathHistory
+    }
 
     private var isOnline: Bool {
         (store.sourceReachability[sourceConfig.id] ?? .online) == .online
@@ -3897,13 +3909,13 @@ public struct RemoteSourceBrowserView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
         .onAppear {
-            currentPath = sourceConfig.rootPath.isEmpty ? "/" : sourceConfig.rootPath
-            loadDirectory(path: currentPath)
+            syncOrLoadDirectory(path: currentPath)
         }
         .onChange(of: sourceConfig.id) { _, _ in
-            pathHistory.removeAll()
-            currentPath = sourceConfig.rootPath.isEmpty ? "/" : sourceConfig.rootPath
-            loadDirectory(path: currentPath)
+            syncOrLoadDirectory(path: currentPath)
+        }
+        .onChange(of: currentPath) { _, newPath in
+            syncOrLoadDirectory(path: newPath)
         }
     }
 
@@ -3945,10 +3957,9 @@ public struct RemoteSourceBrowserView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(isPlayingThis ? palette.accent.opacity(0.14) : Color.clear))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
+            guard !store.isSkinTransitionInputGuarded else { return }
             if entry.isDirectory {
-                pathHistory.append(currentPath)
-                currentPath = entry.path
-                loadDirectory(path: entry.path)
+                session.pushRemoteDirectory(for: sourceConfig, to: entry.path)
             } else {
                 store.playRemoteEntry(entry, source: sourceConfig, siblings: entries)
             }
@@ -3956,12 +3967,23 @@ public struct RemoteSourceBrowserView: View {
     }
 
     private func goBack() {
-        guard let prev = pathHistory.popLast() else { return }
-        currentPath = prev
-        loadDirectory(path: prev)
+        _ = session.popRemoteDirectory(for: sourceConfig)
+    }
+
+    private func syncOrLoadDirectory(path: String, forceReload: Bool = false) {
+        if !forceReload, let cached = session.cachedRemoteEntries(for: sourceConfig.id, path: path) {
+            self.entries = cached
+            self.errorMessage = nil
+            self.isLoading = false
+            return
+        }
+        loadDirectory(path: path)
     }
 
     private func loadDirectory(path: String) {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let targetSourceID = sourceConfig.id
         isLoading = true
         errorMessage = nil
         Task {
@@ -3970,13 +3992,18 @@ public struct RemoteSourceBrowserView: View {
                     throw AudioSourceError.notFound("未找到数据源处理器，请确认对应云盘插件已启用")
                 }
                 let list = try await provider.listDirectory(path: path)
+                guard loadGeneration == gen, sourceConfig.id == targetSourceID, currentPath == path else { return }
                 self.entries = list
-                store.sourceReachability[sourceConfig.id] = .online
+                session.updateCachedRemoteEntries(list, for: targetSourceID, path: path)
+                store.sourceReachability[targetSourceID] = .online
             } catch {
+                guard loadGeneration == gen, sourceConfig.id == targetSourceID, currentPath == path else { return }
                 self.errorMessage = error.localizedDescription
-                store.sourceReachability[sourceConfig.id] = .offline
+                store.sourceReachability[targetSourceID] = .offline
             }
-            self.isLoading = false
+            if loadGeneration == gen {
+                self.isLoading = false
+            }
         }
     }
 

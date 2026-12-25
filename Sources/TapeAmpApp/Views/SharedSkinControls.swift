@@ -665,8 +665,9 @@ public struct PlayerSideTabDrawer: View {
                                     .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
                                     .contentShape(Rectangle())
                                     .onTapGesture {
+                                        guard !store.isSkinTransitionInputGuarded else { return }
                                         store.queueIndex = idx
-                                        store.playTrack(t, inQueue: store.playQueue)
+                                        store.commandBus.playTrack(t, inQueue: store.playQueue)
                                     }
                                 }
                             }
@@ -1077,6 +1078,7 @@ public struct SkinSwitcherPopoverView: View {
     public let palette: SkinPalette
     public var onDismiss: (() -> Void)? = nil
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var isApplyingSkinSelection: Bool = false
 
     public init(store: TapeAmpStore, palette: SkinPalette, onDismiss: (() -> Void)? = nil) {
         self.store = store
@@ -1225,9 +1227,14 @@ public struct SkinSwitcherPopoverView: View {
 
             HStack {
                 Button("极简迷你模式") {
+                    guard !isApplyingSkinSelection else { return }
+                    isApplyingSkinSelection = true
+                    store.beginSkinTransitionInputGuard()
                     store.showSkinPopover = false
                     onDismiss?()
-                    store.onToggleMiniPlayer?()
+                    DispatchQueue.main.async {
+                        store.onToggleMiniPlayer?()
+                    }
                 }
                 .font(.system(size: 11))
                 .buttonStyle(.bordered)
@@ -1236,9 +1243,13 @@ public struct SkinSwitcherPopoverView: View {
                 Spacer()
 
                 Button("自定义 JSON 主题...") {
+                    guard !isApplyingSkinSelection else { return }
+                    isApplyingSkinSelection = true
                     store.showSkinPopover = false
                     onDismiss?()
-                    store.showSkinCenterSheet = true
+                    DispatchQueue.main.async {
+                        store.showSkinCenterSheet = true
+                    }
                 }
                 .font(.system(size: 11))
                 .buttonStyle(.borderless)
@@ -1247,15 +1258,20 @@ public struct SkinSwitcherPopoverView: View {
         }
         .padding(12)
         .frame(width: 282)
+        .onAppear {
+            isApplyingSkinSelection = false
+        }
     }
 
     private func skinRow(_ desc: SkinDescriptor) -> some View {
         let active = store.activeSkin == desc.id
         return Button(action: {
+            guard !isApplyingSkinSelection else { return }
+            isApplyingSkinSelection = true
+            store.beginSkinTransitionInputGuard()
             store.showSkinPopover = false
             onDismiss?()
-            store.customTheme = nil
-            store.activeSkin = desc.id
+            store.switchSkin(to: desc.id, clearCustomTheme: true, deferred: true)
         }) {
             HStack(spacing: 10) {
                 Circle()

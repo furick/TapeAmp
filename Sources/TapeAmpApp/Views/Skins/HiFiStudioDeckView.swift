@@ -184,7 +184,9 @@ public struct HiFiStudioDeckView: View {
             )
         )
         .popover(isPresented: $store.showSkinPopover, arrowEdge: .bottom) {
-            SkinSwitcherPopoverView(store: store, palette: hifiPalette)
+            SkinSwitcherPopoverView(store: store, palette: hifiPalette) {
+                store.showSkinPopover = false
+            }
         }
     }
 

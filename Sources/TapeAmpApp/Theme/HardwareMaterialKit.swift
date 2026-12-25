@@ -1101,6 +1101,7 @@ public struct HardwareCornerResizeHandle: View {
 
 public struct HardwareDualBayPeripheralView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     public let palette: SkinPalette
 
     @State private var showSkinPopover: Bool = false
@@ -1113,20 +1114,13 @@ public struct HardwareDualBayPeripheralView: View {
     }
 
     private var currentVisibleLibraryTracks: [TrackRecord] {
-        switch store.destination {
-        case .allTracks:
-            return store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? store.allFilteredTracks
-                : store.tracks
-        case .playHistory:
-            return store.playHistory.map(\.track)
-        default:
-            return store.tracks
-        }
+        session.visibleTracks
     }
 
+    @MainActor
     public init(store: TapeAmpStore, palette: SkinPalette) {
         self.store = store
+        self.session = store.librarySession
         self.palette = palette
     }
 
@@ -1486,17 +1480,6 @@ public struct HardwareDualBayPeripheralView: View {
     }
 
     private func triggerHardwareLibraryScrape() {
-        if !store.selectedTrackIDs.isEmpty {
-            let inView = currentVisibleLibraryTracks.filter { store.selectedTrackIDs.contains($0.id) }
-            if !inView.isEmpty {
-                store.openBatchTagStudio(for: inView)
-                return
-            }
-            store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
-            return
-        }
-        let batch = Array(currentVisibleLibraryTracks.prefix(200))
-        guard !batch.isEmpty else { return }
-        store.openBatchTagStudio(for: batch)
+        session.scrapeVisibleTracks()
     }
 }

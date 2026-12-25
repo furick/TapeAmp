@@ -385,7 +385,7 @@ public struct CDDiscmanDeckView: View {
                         plateSize: plateSize,
                         tooltip: "停止",
                         shape: .capsule
-                    ) { bus.store.audioEngine.stop() }
+                    ) { bus.stop() }
 
                     NormalizedHotspotButton(
                         normalizedRect: layout.btnNext,

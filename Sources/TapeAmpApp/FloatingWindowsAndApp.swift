@@ -701,9 +701,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             return
         }
 
-        closeWinampLibraryWindow()
-        if winampDockController.isClusterVisible {
-            winampDockController.hideCluster()
+        if winampDockController.isClusterVisible || winampDockController.isMediaLibraryOpen {
+            winampDockController.hideCluster(preserveMediaLibraryPreference: true)
         }
 
         if let win = mainWindow {
@@ -714,6 +713,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             win.makeKeyAndOrderFront(nil)
             store.isMainWindowVisible = true
             store.isWindowOccluded = !win.occlusionState.contains(.visible)
+            if skin.isModernDeck || store.isHardwareLibraryExpanded {
+                store.prepareLibraryWindowForDisplay()
+            }
             store.updateMeterActivation()
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -721,7 +723,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
         store.isMiniPlayerVisible = false
         store.exitBackgroundLowMemoryMode()
-        store.prepareLibraryWindowForDisplay()
+        if skin.isModernDeck || store.isHardwareLibraryExpanded {
+            store.prepareLibraryWindowForDisplay()
+        }
 
         let isExpandedHardware = skin.isSingleWindowHardware && store.isHardwareLibraryExpanded
         let initialFrame = computeFrameForMainWindow(skin: skin, family: family, expandedHardwareWing: isExpandedHardware, anchorScreen: NSScreen.main)
@@ -879,6 +883,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func closeWinampLibraryWindow() {
+        guard winampDockController.isMediaLibraryOpen || winampDockController.dockState.isMediaLibraryVisible else { return }
         winampDockController.closeMediaLibrary()
         if !isAnyPrimaryWindowOpen {
             store.enterBackgroundLowMemoryMode()
@@ -892,7 +897,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 savedMiniWindowOrigin = win.frame.origin
                 store.isMiniPlayerVisible = false
             } else if let family = currentPlayerFamily {
-                if store.activeSkin.isSingleWindowHardware && store.isHardwareLibraryExpanded {
+                if (win is BorderlessKeyableWindow) && store.isHardwareLibraryExpanded {
                     savedExpandedHardwareFrame = win.frame
                 } else {
                     savedCompactFrames[family] = win.frame
@@ -1064,6 +1069,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     // MARK: - Skin Transition & Per-Family Window Sizing
 
     private func handleSkinChanged(_ skin: SkinKind) {
+        store.beginSkinTransitionInputGuard(duration: 0.45)
+        defer { store.beginSkinTransitionInputGuard(duration: 0.45) }
         let newFamily = PlayerWindowFamily.from(skin)
 
         // Switching TO Winamp 5-module cluster
@@ -1073,7 +1080,6 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 anchorCenter = NSPoint(x: win.frame.midX, y: win.frame.midY)
                 closeUnifiedMainWindow(saveFrame: true)
             }
-            store.isHardwareLibraryExpanded = false
             store.showImmersiveView = false
             store.isMiniPlayerVisible = false
             currentPlayerFamily = .winamp
@@ -1081,16 +1087,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             return
         }
 
-        // Leaving Winamp -> hide Winamp cluster & Winamp ML window cleanly
-        closeWinampLibraryWindow()
-        if winampDockController.isClusterVisible {
-            winampDockController.hideCluster()
+        // Leaving Winamp -> hide Winamp cluster cleanly WITHOUT releasing active library memory or forgetting ML open state
+        if winampDockController.isClusterVisible || winampDockController.isMediaLibraryOpen {
+            winampDockController.hideCluster(preserveMediaLibraryPreference: true)
         }
 
         if skin.isModernDeck {
-            if store.isHardwareLibraryExpanded {
-                store.isHardwareLibraryExpanded = false
-            }
             store.isLibraryWindowVisible = true
         } else {
             store.showImmersiveView = false
@@ -1146,6 +1148,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 win.makeKeyAndOrderFront(nil)
                 store.isMainWindowVisible = true
                 store.isWindowOccluded = !win.occlusionState.contains(.visible)
+                if store.isHardwareLibraryExpanded {
+                    store.prepareLibraryWindowForDisplay()
+                }
                 store.updateMeterActivation()
                 NSApp.activate(ignoringOtherApps: true)
             } else {
@@ -1156,6 +1161,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 win.makeKeyAndOrderFront(nil)
                 store.isMainWindowVisible = true
                 store.isWindowOccluded = !win.occlusionState.contains(.visible)
+                store.prepareLibraryWindowForDisplay()
                 store.updateMeterActivation()
                 NSApp.activate(ignoringOtherApps: true)
             }
@@ -1391,8 +1397,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     @objc private func menuSelectSkin(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String else { return }
-        store.customTheme = nil
-        store.activeSkin = SkinKind.fromPersisted(raw)
+        store.switchSkin(to: SkinKind.fromPersisted(raw), clearCustomTheme: true, deferred: false)
     }
 
     @objc private func menuToggleSkinPopover() {

@@ -42,6 +42,11 @@ public enum RightPanelMode: Equatable, Sendable {
     case comments(String)
 }
 
+public enum QueueDrawerMode: Int, Sendable {
+    case queue = 0
+    case history = 1
+}
+
 /// Isolated ~0.2 Hz active lyric line store so scrolling/desktop lyrics never wake on 30 Hz meters or 10 Hz clock ticks.
 @MainActor
 public final class LyricClockStore: ObservableObject {
@@ -118,6 +123,8 @@ public final class TapeAmpStore: ObservableObject {
     public let eqRepository: EQPresetRepository
     public let remoteController: InlineRemoteController
     public let clock = PlaybackClockStore()
+    /// Shared cross-skin library navigation & drill-down session (Modern, Hardware Wing, and Winamp ML).
+    public let librarySession = LibrarySessionController()
 
     // Playback Published State (low-frequency ONLY — never fires at 10–30 Hz!)
     @Published public var playbackState: PlaybackState = .stopped
@@ -214,6 +221,49 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var activeFileBrowserSourceID: String = "local"
 
     // Skins & Visual State
+    private var skinTransitionInputGuardUntil: CFAbsoluteTime = 0
+
+    /// True briefly during and right after a skin switch so dismissing an NSPopover / swapping
+    /// NSWindows can never leak a stray click-through, double-click, or Return shortcut into
+    /// underlying playback controls (e.g. single-click queue rows or Walkman transport hotspots).
+    public var isSkinTransitionInputGuarded: Bool {
+        CFAbsoluteTimeGetCurrent() < skinTransitionInputGuardUntil
+    }
+
+    public func beginSkinTransitionInputGuard(duration: TimeInterval = 0.45) {
+        if duration <= 0 {
+            skinTransitionInputGuardUntil = 0
+            return
+        }
+        let deadline = CFAbsoluteTimeGetCurrent() + duration
+        if deadline > skinTransitionInputGuardUntil {
+            skinTransitionInputGuardUntil = deadline
+        }
+    }
+
+    /// Unified skin switcher entry point.
+    /// - Arms the transition input guard immediately before popover/sheet dismissal.
+    /// - When `deferred == true` (required for NSPopover/sheet actions), applies `activeSkin` on the
+    ///   next main-runloop tick so the hosting window is never torn down synchronously mid-dismissal.
+    public func switchSkin(to targetSkin: SkinKind, clearCustomTheme: Bool = true, deferred: Bool = false) {
+        beginSkinTransitionInputGuard(duration: 0.45)
+        let apply: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.beginSkinTransitionInputGuard(duration: 0.45)
+            if clearCustomTheme && self.customTheme != nil {
+                self.customTheme = nil
+            }
+            if self.activeSkin != targetSkin {
+                self.activeSkin = targetSkin
+            }
+        }
+        if deferred {
+            DispatchQueue.main.async(execute: apply)
+        } else {
+            apply()
+        }
+    }
+
     @Published public var activeSkin: SkinKind = .liquidGlass {
         didSet {
             UserDefaults.standard.set(activeSkin.rawValue, forKey: "com.tapeamp.activeSkin")
@@ -221,6 +271,7 @@ public final class TapeAmpStore: ObservableObject {
                 cdPlayerStyle = mappedCD
             }
             showSkinPopover = false
+            guard activeSkin != oldValue else { return }
             updateMeterActivation()
             onSkinChanged?(activeSkin)
             ensureAlbumsLoadedForRackSkinIfNeeded()
@@ -346,6 +397,8 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var showImmersiveView: Bool = false
     // Single-purpose right slide-over panel opened from dedicated bottom dock buttons (☰ Queue or 💬 Comments)
     @Published public var activeRightPanel: RightPanelMode? = nil
+    @Published public var queueDrawerMode: QueueDrawerMode = .queue
+    @Published public var showLatestComments: Bool = false
 
     // Lyrics State
     @Published public var parsedLyrics: ParsedLyrics = .empty
@@ -461,6 +514,7 @@ public final class TapeAmpStore: ObservableObject {
     private var trackReloadGeneration: UInt64 = 0
     private var lastLoadedTracksKey: String = ""
     private var latestPlaybackGeneration: UInt64 = 0
+    private var isLibraryMemoryReleased: Bool = false
 
     /// True ONLY when UI animation loops (Walkman 3D CADisplayLink / VU / Spectrum) are allowed to tick.
     /// Strictly enforces Energy Hard Rule #1: 0 Hz when occluded, minimized, hidden, or paused!
@@ -645,6 +699,7 @@ public final class TapeAmpStore: ObservableObject {
         refreshPlugins()
         refreshRemoteSources()
         self.watchedFolders = database.listWatchedFolders()
+        self.librarySession.syncWithStore(self)
         refreshLibraryState()
 
         if watchedFolders.isEmpty,
@@ -773,6 +828,8 @@ public final class TapeAmpStore: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.database.recordPlay(trackId: finishedId)
+                // Ignore stale finish callbacks from an already-superseded track so they can never hijack active playback.
+                guard self.currentTrack?.id == finishedId else { return }
                 if gaplessContinued {
                     self.advanceQueueIndexAfterGapless(playingTrackId: nextTrackId)
                 } else {
@@ -788,6 +845,8 @@ public final class TapeAmpStore: ObservableObject {
                     self.sourceReachability[failed.sourceId] = .offline
                     self.syncFilterOnlineSources()
                 }
+                // Ignore stale unreachable errors for a track that is no longer the active playing track.
+                guard self.currentTrack?.id == failedTrackId else { return }
                 self.showTemporaryBanner(reason)
                 self.consecutiveUnreachableSkips += 1
                 if self.consecutiveUnreachableSkips < min(5, max(1, self.playQueue.count)) {
@@ -835,6 +894,7 @@ public final class TapeAmpStore: ObservableObject {
     /// Preserves lightweight `albums` metadata (~250 KB) whenever the active player skin displays a Cassette/CD/Cartridge Rack.
     public func releaseLibraryViewMemory() {
         isLibraryWindowVisible = false
+        isLibraryMemoryReleased = true
         libraryRefreshGeneration &+= 1
         trackReloadGeneration &+= 1
         artworkCache.purgeMemory()
@@ -849,6 +909,7 @@ public final class TapeAmpStore: ObservableObject {
         lastLoadedTracksKey = ""
         selectedTrackIDs.removeAll()
         lastSelectedTrackID = nil
+        librarySession.releaseCachedDataForLowMemory()
     }
 
     /// Lightly hydrates ONLY `albums` off-main-thread when switching into a hardware rack skin after Library was closed.
@@ -869,13 +930,21 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     /// Hydrates the main/library window when opened or focused.
-    public func prepareLibraryWindowForDisplay() {
+    /// When library data is already warm in memory (e.g. during skin switches), avoids redundant SQLite reloads and selection churn.
+    public func prepareLibraryWindowForDisplay(forceRefresh: Bool = false) {
         isLibraryWindowVisible = true
         isWindowOccluded = false
-        refreshLibraryState()
-        reloadTracksForCurrentDestination()
+        if forceRefresh || isLibraryMemoryReleased || (allFilteredTracks.isEmpty && stats.totalTracks > 0) {
+            isLibraryMemoryReleased = false
+            refreshLibraryState()
+        } else {
+            reloadTracksForCurrentDestination()
+        }
         if let cur = currentTrack, currentArtworkImage == nil {
             loadArtworkForCurrentTrack(cur)
+        }
+        if latestPlaybackTime > 0 || latestPlaybackDuration > 0 {
+            flushLatestPlaybackClockToUI()
         }
         updateMeterActivation()
     }
@@ -883,6 +952,7 @@ public final class TapeAmpStore: ObservableObject {
     public func enterBackgroundLowMemoryMode() {
         isPlayerWindowVisible = false
         isLibraryWindowVisible = false
+        isLibraryMemoryReleased = true
         libraryRefreshGeneration &+= 1
         trackReloadGeneration &+= 1
         stopMeterTimer()
@@ -904,14 +974,21 @@ public final class TapeAmpStore: ObservableObject {
         selectedTrackIDs.removeAll()
         lastSelectedTrackID = nil
         commentFeed = .empty
+        librarySession.releaseCachedDataForLowMemory()
     }
 
     public func exitBackgroundLowMemoryMode() {
         isPlayerWindowVisible = true
         isWindowOccluded = false
-        refreshLibraryState()
-        if let cur = currentTrack {
+        if isLibraryMemoryReleased || (allFilteredTracks.isEmpty && stats.totalTracks > 0) {
+            isLibraryMemoryReleased = false
+            refreshLibraryState()
+        }
+        if let cur = currentTrack, currentArtworkImage == nil {
             loadArtworkForCurrentTrack(cur)
+        }
+        if latestPlaybackTime > 0 || latestPlaybackDuration > 0 {
+            flushLatestPlaybackClockToUI()
         }
         updateMeterActivation()
     }
@@ -2664,6 +2741,7 @@ public final class TapeAmpStore: ObservableObject {
     public func removeRemoteSource(_ source: RemoteSourceConfig) {
         remoteManager.remove(id: source.id)
         database.deleteTracks(forSourceId: source.id)
+        librarySession.clearRemoteBrowseState(forSourceId: source.id)
         if destination == .remoteSource(source.id) {
             destination = .allTracks
         }

@@ -236,6 +236,7 @@ public struct WalkmanHDPlateDeckView: View {
                     .contentShape(Rectangle())
                     .position(glassFrame.centerPoint)
                     .onTapGesture {
+                        guard !store.isSkinTransitionInputGuarded else { return }
                         let now = CFAbsoluteTimeGetCurrent()
                         if isDoorOpen && !isRunningSwapRitual {
                             lastWindowTapTime = 0
@@ -303,8 +304,7 @@ public struct WalkmanHDPlateDeckView: View {
                     tooltip: "停止",
                     shape: .roundedRect(5)
                 ) {
-                    store.audioEngine.stop()
-                    store.clock.currentTime = 0
+                    bus.stop()
                 }
                 .zIndex(5)
 
@@ -395,6 +395,7 @@ public struct WalkmanHDPlateDeckView: View {
     }
 
     private func toggleCassetteDoor(toggleLibraryIfOpening: Bool) {
+        guard !store.isSkinTransitionInputGuarded else { return }
         doorChoreographyTask?.cancel()
         doorChoreographyTask = nil
         isRunningSwapRitual = false

@@ -74,7 +74,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var usesLiveMeters: Bool {
         switch self {
-        case .hifiStudio, .winampClassic, .cassetteDeck, .ipodNano, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
+        case .hifiStudio, .winampClassic, .ipodNano, .gbcAtomicPurple, .gbPocketGreen, .gbDMG01:
             return true
         default:
             return false

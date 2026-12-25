@@ -22,67 +22,23 @@ public enum LibraryPresentationMode: Sendable, Equatable {
 
 public struct LibraryWindowView: View {
     @ObservedObject var store: TapeAmpStore
+    @ObservedObject var session: LibrarySessionController
     public let presentation: LibraryPresentationMode
     @Environment(\.colorScheme) private var systemColorScheme
 
-    @StateObject private var session = LibrarySessionController()
     @State private var showSkinPopover: Bool = false
     @State private var showSortPopover: Bool = false
     @FocusState private var isSearchFocused: Bool
 
+    @MainActor
     public init(store: TapeAmpStore, presentation: LibraryPresentationMode = .modernMainWindow) {
         self.store = store
+        self.session = store.librarySession
         self.presentation = presentation
     }
 
-    private struct LibrarySessionSyncKey: Equatable {
-        let destination: SidebarDestination
-        let searchQuery: String
-        let libraryDataRevision: UInt64
-        let librarySortRevision: UInt64
-        let sortPreferences: PerViewLibrarySortPreferences
-        let tracksCount: Int
-        let firstTrackID: String?
-        let lastTrackID: String?
-        let allFilteredCount: Int
-        let firstAllFilteredID: String?
-        let lastAllFilteredID: String?
-        let albumsCount: Int
-        let firstAlbumID: String?
-        let lastAlbumID: String?
-        let artistsCount: Int
-        let firstArtistID: String?
-        let lastArtistID: String?
-        let historyCount: Int
-        let firstHistoryID: Int64?
-        let lastHistoryID: Int64?
-        let totalDurationSeconds: Double
-    }
-
     private var sessionSyncKey: LibrarySessionSyncKey {
-        LibrarySessionSyncKey(
-            destination: store.destination,
-            searchQuery: store.searchQuery,
-            libraryDataRevision: store.libraryDataRevision,
-            librarySortRevision: store.librarySortRevision,
-            sortPreferences: store.appliedSortPreferences,
-            tracksCount: store.tracks.count,
-            firstTrackID: store.tracks.first?.id,
-            lastTrackID: store.tracks.last?.id,
-            allFilteredCount: store.allFilteredTracks.count,
-            firstAllFilteredID: store.allFilteredTracks.first?.id,
-            lastAllFilteredID: store.allFilteredTracks.last?.id,
-            albumsCount: store.albums.count,
-            firstAlbumID: store.albums.first?.id,
-            lastAlbumID: store.albums.last?.id,
-            artistsCount: store.artists.count,
-            firstArtistID: store.artists.first?.id,
-            lastArtistID: store.artists.last?.id,
-            historyCount: store.playHistory.count,
-            firstHistoryID: store.playHistory.first?.id,
-            lastHistoryID: store.playHistory.last?.id,
-            totalDurationSeconds: store.stats.totalDurationSeconds
-        )
+        LibrarySessionSyncKey(store: store)
     }
 
     private var currentSortContext: LibrarySortContext {
@@ -266,9 +222,6 @@ public struct LibraryWindowView: View {
         .onChange(of: sessionSyncKey) { _, _ in
             session.syncWithStore(store)
         }
-        .onDisappear {
-            session.cancelAllTasks()
-        }
         .onChange(of: store.searchFocusToken) { _, _ in
             if !(presentation == .modernMainWindow && store.showImmersiveView) {
                 isSearchFocused = true
@@ -359,7 +312,13 @@ public struct LibraryWindowView: View {
             .keyboardShortcut("]", modifiers: .command)
 
             Button("") {
-                if !isSearchFocused && !(presentation == .modernMainWindow && store.showImmersiveView) {
+                if !isSearchFocused
+                    && !showSkinPopover
+                    && !showSortPopover
+                    && !store.showFilterPopover
+                    && !store.showSkinPopover
+                    && !store.isSkinTransitionInputGuarded
+                    && !(presentation == .modernMainWindow && store.showImmersiveView) {
                     _ = store.playSingleSelectedTrackIfAny(in: currentVisibleTracks)
                 }
             }
@@ -1111,7 +1070,7 @@ public struct LibraryWindowView: View {
             LocalFolderBrowserView(store: store, session: session, rootFolderPath: path, palette: palette, compact: compactTables)
         case .remoteSource(let sid):
             if let src = store.remoteSources.first(where: { $0.id == sid }) {
-                RemoteSourceBrowserView(store: store, sourceConfig: src, palette: palette)
+                RemoteSourceBrowserView(store: store, session: session, sourceConfig: src, palette: palette)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "externaldrive.badge.wifi")
