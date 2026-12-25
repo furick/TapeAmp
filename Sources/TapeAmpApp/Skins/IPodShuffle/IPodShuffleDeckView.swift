@@ -33,6 +33,7 @@ public struct IPodShuffleDeckView: View {
     @State private var isHovered: Bool = false
     @State private var ledFlash: ShuffleLEDFlash = .none
     @State private var statusPillText: String? = nil
+    @State private var isPillWarning: Bool = false
 
     @State private var flashTask: Task<Void, Never>?
     @State private var pillTask: Task<Void, Never>?
@@ -90,10 +91,18 @@ public struct IPodShuffleDeckView: View {
                             innerRadiusRatio: layout.padInnerRatio,
                             onVolumeStep: { delta in
                                 fireButtonHaptic()
-                                store.commandBus.adjustVolume(delta: delta)
-                                let pct = Int((Double(max(0, min(1, store.volume))) * 100.0).rounded())
-                                triggerFlash(pct >= 100 || pct <= 0 ? .amber : .green)
-                                showPill("音量 \(pct)%")
+                                let res = applyIPodVolumeLimit(currentVolume: store.volume, delta: delta, option: store.ipodVolumeLimit)
+                                if abs(res.targetVolume - store.volume) > 0.0005 {
+                                    store.commandBus.setVolume(res.targetVolume, commit: true)
+                                }
+                                let pct = Int((Double(max(0, min(1, res.targetVolume))) * 100.0).rounded())
+                                if res.hitLimit, let limitPct = res.limitPercent {
+                                    triggerFlash(.amber)
+                                    showPill("音量保护上限 \(limitPct)%", warning: true)
+                                } else {
+                                    triggerFlash(pct >= 100 || pct <= 0 ? .amber : .green)
+                                    showPill("音量 \(pct)%")
+                                }
                             },
                             onPrevious: {
                                 fireButtonHaptic()
@@ -157,9 +166,15 @@ public struct IPodShuffleDeckView: View {
                         VStack {
                             Spacer()
                             HStack(spacing: 4) {
-                                Circle()
-                                    .fill(store.playbackState == .playing ? Color(hex: "#22c55e") : Color(hex: "#f59e0b"))
-                                    .frame(width: 5, height: 5)
+                                if isPillWarning && statusPillText != nil {
+                                    Image(systemName: "ear.trianglebadge.exclamationmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundColor(Color(hex: "#f59e0b"))
+                                } else {
+                                    Circle()
+                                        .fill(store.playbackState == .playing ? Color(hex: "#22c55e") : Color(hex: "#f59e0b"))
+                                        .frame(width: 5, height: 5)
+                                }
                                 Text(pill)
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .foregroundColor(.white)
@@ -167,9 +182,14 @@ public struct IPodShuffleDeckView: View {
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3.5)
-                            .background(Color.black.opacity(0.76))
+                            .background(Color.black.opacity(isPillWarning && statusPillText != nil ? 0.86 : 0.76))
                             .overlay(
-                                Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6)
+                                Capsule().stroke(
+                                    (isPillWarning && statusPillText != nil)
+                                        ? Color(hex: "#f59e0b").opacity(0.8)
+                                        : Color.white.opacity(0.16),
+                                    lineWidth: (isPillWarning && statusPillText != nil) ? 0.9 : 0.6
+                                )
                             )
                             .clipShape(Capsule())
                             .padding(.bottom, 6)
@@ -192,6 +212,9 @@ public struct IPodShuffleDeckView: View {
         .deckContextMenu(store: store) {
             Button("拨片模式：\(modeLabel)（点此切换）") {
                 cycleShuffleHardwareSwitch()
+            }
+            IPodVolumeLimitContextMenu(store: store) { opt in
+                showPill("音量保护：\(opt.rawValue)")
             }
             Divider()
             PlateCalibrationMenuItems(controller: calibration, store: store)
@@ -295,14 +318,20 @@ public struct IPodShuffleDeckView: View {
         }
     }
 
-    private func showPill(_ text: String) {
-        withAnimation(.easeOut(duration: 0.12)) { statusPillText = text }
+    private func showPill(_ text: String, warning: Bool = false) {
+        withAnimation(.easeOut(duration: 0.12)) {
+            isPillWarning = warning
+            statusPillText = text
+        }
         pillTask?.cancel()
         pillTask = Task {
-            try? await Task.sleep(nanoseconds: 1_700_000_000)
+            try? await Task.sleep(nanoseconds: warning ? 2_000_000_000 : 1_700_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.22)) { statusPillText = nil }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    statusPillText = nil
+                    isPillWarning = false
+                }
             }
         }
     }
@@ -366,6 +395,8 @@ public struct IPodShuffleMiniView: View {
     @State private var plateImage: NSImage? = nil
     @State private var activePadZone: IPodWheelZone = .none
     @State private var isHovered: Bool = false
+    @State private var limitPill: String? = nil
+    @State private var pillTask: Task<Void, Never>?
 
     private let layout = IPodShufflePlateLayout()
 
@@ -377,6 +408,18 @@ public struct IPodShuffleMiniView: View {
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
+    private func flashLimitPill(_ text: String) {
+        withAnimation(.easeOut(duration: 0.12)) { limitPill = text }
+        pillTask?.cancel()
+        pillTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) { limitPill = nil }
+            }
+        }
+    }
+
     public var body: some View {
         HardwarePlateCanvas(
             plateImage: plateImage,
@@ -385,7 +428,9 @@ public struct IPodShuffleMiniView: View {
             fallbackPlate: { size in IPodShuffleFallbackPlate(size: size) },
             dynamicLayer: { plateSize in
                 let pt = CGPoint(x: layout.ledPoint.x * plateSize.width, y: layout.ledPoint.y * plateSize.height)
-                let color = store.playbackState == .playing ? Color(hex: "#22c55e") : Color(hex: "#d97706").opacity(0.6)
+                let color = limitPill != nil
+                    ? Color(hex: "#f59e0b")
+                    : (store.playbackState == .playing ? Color(hex: "#22c55e") : Color(hex: "#d97706").opacity(0.6))
                 Circle()
                     .fill(color)
                     .frame(width: 3.6, height: 3.6)
@@ -406,7 +451,16 @@ public struct IPodShuffleMiniView: View {
 
                     IPodShufflePadSurface(
                         innerRadiusRatio: layout.padInnerRatio,
-                        onVolumeStep: { fireButtonHaptic(); store.commandBus.adjustVolume(delta: $0) },
+                        onVolumeStep: { delta in
+                            fireButtonHaptic()
+                            let res = applyIPodVolumeLimit(currentVolume: store.volume, delta: delta, option: store.ipodVolumeLimit)
+                            if abs(res.targetVolume - store.volume) > 0.0005 {
+                                store.commandBus.setVolume(res.targetVolume, commit: true)
+                            }
+                            if res.hitLimit, let limitPct = res.limitPercent {
+                                flashLimitPill("音量保护上限 \(limitPct)%")
+                            }
+                        },
                         onPrevious: { fireButtonHaptic(); store.commandBus.previousTrack() },
                         onNext: { fireButtonHaptic(); store.commandBus.nextTrack() },
                         onPlayPause: { fireButtonHaptic(); store.commandBus.playPause() },
@@ -425,16 +479,19 @@ public struct IPodShuffleMiniView: View {
                         store.commandBus.toggleMiniPlayer()
                     }
 
-                    if isHovered, let title = store.currentTrack?.title {
+                    if let text = limitPill ?? (isHovered ? store.currentTrack?.title : nil) {
                         VStack {
                             Spacer()
-                            Text(title)
+                            Text(text)
                                 .font(.system(size: 8.5, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2.5)
-                                .background(Color.black.opacity(0.76))
+                                .background(Color.black.opacity(limitPill != nil ? 0.86 : 0.76))
+                                .overlay(
+                                    Capsule().stroke(limitPill != nil ? Color(hex: "#f59e0b").opacity(0.8) : .clear, lineWidth: 0.8)
+                                )
                                 .clipShape(Capsule())
                                 .padding(.bottom, 4)
                         }
@@ -448,9 +505,14 @@ public struct IPodShuffleMiniView: View {
         .padding(8)
         .shadow(color: .black.opacity(0.28), radius: 10, y: 5)
         .onHover { isHovered = $0 }
-        .deckContextMenu(store: store)
+        .deckContextMenu(store: store) {
+            IPodVolumeLimitContextMenu(store: store)
+        }
         .onAppear {
             plateImage = SkinPlateAssetLoader.shared.loadPlate(named: IPodShufflePlateLayout.plateAssetName)?.image
+        }
+        .onDisappear {
+            pillTask?.cancel()
         }
     }
 }

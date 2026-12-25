@@ -971,6 +971,10 @@ func runV2Tests() async {
         try testBackgroundPlaybackLayoutAndClockIsolationGuard()
     }
 
+    await runTest("iPod Volume Limit Protection (60%/70%/80%/Off Cap, Free Below Limit & Unrestricted Decrease)") {
+        try testIPodVolumeLimitProtection()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -2662,6 +2666,42 @@ func testBackgroundPlaybackLayoutAndClockIsolationGuard() throws {
     let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
     try assertTrue(sharedSrc.contains("public struct LayoutIsolationBarrier: Layout"), "SharedSkinControls must define O(1) LayoutIsolationBarrier")
     try assertTrue(sharedSrc.contains("@ObservedObject var secondClock: SecondClockStore"), "DockTimeReadout must observe 1 Hz SecondClockStore")
+}
+
+func testIPodVolumeLimitProtection() throws {
+    // 1. Below limit (70%): 100% linear, zero damping, hitLimit == false
+    let r1 = applyIPodVolumeLimit(currentVolume: 0.20, delta: 0.12, option: .limit70)
+    try assertTrue(abs(r1.targetVolume - 0.32) < 0.001, "Below limit must apply full linear delta, got \(r1.targetVolume)")
+    try assertTrue(!r1.hitLimit && r1.limitPercent == nil, "Below limit must not report hitLimit")
+
+    // 2. Fast scroll crossing 70% cap -> clamps cleanly at 0.70 and signals hitLimit + 70%
+    let r2 = applyIPodVolumeLimit(currentVolume: 0.50, delta: 0.45, option: .limit70)
+    try assertTrue(abs(r2.targetVolume - 0.70) < 0.001, "Crossing 70% cap must stop at 0.70, got \(r2.targetVolume)")
+    try assertTrue(r2.hitLimit && r2.limitPercent == 70, "Crossing 70% cap must report hitLimit=true, limitPercent=70")
+
+    // 3. 60% and 80% presets clamp accurately
+    let r60 = applyIPodVolumeLimit(currentVolume: 0.55, delta: 0.15, option: .limit60)
+    try assertTrue(abs(r60.targetVolume - 0.60) < 0.001 && r60.hitLimit && r60.limitPercent == 60, "60% cap mismatch")
+    let r80 = applyIPodVolumeLimit(currentVolume: 0.70, delta: 0.25, option: .limit80)
+    try assertTrue(abs(r80.targetVolume - 0.80) < 0.001 && r80.hitLimit && r80.limitPercent == 80, "80% cap mismatch")
+
+    // 4. External hardware volume already > 70% (e.g. 85%): scrolling UP holds at 85% (never louder, never yanks down) + alerts
+    let rAbove = applyIPodVolumeLimit(currentVolume: 0.85, delta: 0.03, option: .limit70)
+    try assertTrue(abs(rAbove.targetVolume - 0.85) < 0.001 && rAbove.hitLimit && rAbove.limitPercent == 70, "Above-cap upward scroll must hold steady and notify")
+
+    // 5. Turning volume DOWN is always completely unrestricted (even from above cap)
+    let rDown = applyIPodVolumeLimit(currentVolume: 0.85, delta: -0.20, option: .limit70)
+    try assertTrue(abs(rDown.targetVolume - 0.65) < 0.001 && !rDown.hitLimit, "Lowering volume must be unrestricted")
+
+    // 6. Option .off allows full 100% range without alert
+    let rOff = applyIPodVolumeLimit(currentVolume: 0.85, delta: 0.20, option: .off)
+    try assertTrue(abs(rOff.targetVolume - 1.0) < 0.001 && !rOff.hitLimit, "Disabled limit must allow full 100%")
+
+    // 7. Menu cycle order: 70% -> 80% -> 关闭 -> 60% -> 70%
+    try assertEqual(IPodVolumeLimitOption.limit70.nextOption, .limit80)
+    try assertEqual(IPodVolumeLimitOption.limit80.nextOption, .off)
+    try assertEqual(IPodVolumeLimitOption.off.nextOption, .limit60)
+    try assertEqual(IPodVolumeLimitOption.limit60.nextOption, .limit70)
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

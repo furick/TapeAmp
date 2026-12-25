@@ -1152,22 +1152,36 @@ public struct IPodOSStatusBar: View {
     }
 }
 
-/// Glossy 2007 Aqua blue-crystal progress / volume bar with optional scrub diamond cursor.
+/// Glossy 2007 Aqua blue-crystal progress / volume bar with optional scrub diamond cursor & safe volume limit mark.
 public struct IPodCrystalMeterBar: View {
     public let value: Double // 0...1
     public let showScrubDiamond: Bool
     public let isDark: Bool
     public let height: CGFloat
+    public let warningTint: Bool
+    public let limitMark: Double?
 
-    public init(value: Double, showScrubDiamond: Bool = false, isDark: Bool = false, height: CGFloat = 7) {
+    public init(
+        value: Double,
+        showScrubDiamond: Bool = false,
+        isDark: Bool = false,
+        height: CGFloat = 7,
+        warningTint: Bool = false,
+        limitMark: Double? = nil
+    ) {
         self.value = value
         self.showScrubDiamond = showScrubDiamond
         self.isDark = isDark
         self.height = height
+        self.warningTint = warningTint
+        self.limitMark = limitMark
     }
 
     public var body: some View {
         let clamped = max(0.0, min(1.0, value))
+        let fillColors: [Color] = warningTint
+            ? [Color(hex: "#fde68a"), Color(hex: "#f59e0b"), Color(hex: "#d97706")]
+            : [Color(hex: "#7dd3fc"), Color(hex: "#2563eb"), Color(hex: "#1d4ed8")]
         GeometryReader { geo in
             let w = geo.size.width
             let fillW = max(0, w * CGFloat(clamped))
@@ -1184,14 +1198,19 @@ public struct IPodCrystalMeterBar: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: height * 0.35)
-                            .stroke(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.22), lineWidth: 0.6)
+                            .stroke(
+                                warningTint
+                                    ? Color(hex: "#f59e0b").opacity(0.70)
+                                    : (isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.22)),
+                                lineWidth: warningTint ? 0.8 : 0.6
+                            )
                     )
 
                 if !showScrubDiamond {
                     RoundedRectangle(cornerRadius: height * 0.35)
                         .fill(
                             LinearGradient(
-                                colors: [Color(hex: "#7dd3fc"), Color(hex: "#2563eb"), Color(hex: "#1d4ed8")],
+                                colors: fillColors,
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
@@ -1222,9 +1241,88 @@ public struct IPodCrystalMeterBar: View {
                         .rotationEffect(.degrees(45))
                         .position(x: max(height * 0.6, min(w - height * 0.6, fillW)), y: height * 0.5)
                 }
+
+                if let mark = limitMark, mark > 0.05, mark < 0.95, !showScrubDiamond {
+                    Rectangle()
+                        .fill(warningTint ? Color.white.opacity(0.9) : Color(hex: "#f59e0b").opacity(0.88))
+                        .frame(width: 1.5, height: height + 1.0)
+                        .offset(x: max(0, min(w - 1.5, w * CGFloat(mark) - 0.75)))
+                }
             }
         }
         .frame(height: height)
+    }
+}
+
+/// Compact amber LCD alert banner shown only when volume hits the active safe limit.
+public struct IPodVolumeLimitBanner: View {
+    public let limitPercent: Int
+    public let compact: Bool
+
+    public init(limitPercent: Int, compact: Bool = false) {
+        self.limitPercent = limitPercent
+        self.compact = compact
+    }
+
+    public var body: some View {
+        HStack(spacing: compact ? 4 : 5) {
+            Image(systemName: "ear.trianglebadge.exclamationmark")
+                .font(.system(size: compact ? 8.5 : 10, weight: .bold))
+                .foregroundColor(Color(hex: "#f59e0b"))
+
+            VStack(alignment: .leading, spacing: 0.5) {
+                Text("音量保护上限 \(limitPercent)%")
+                    .font(.system(size: compact ? 8.5 : 9.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                if !compact {
+                    Text("右键或菜单可调整或关闭")
+                        .font(.system(size: 7.5, weight: .medium))
+                        .foregroundColor(Color(hex: "#fde68a").opacity(0.9))
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, compact ? 7 : 9)
+        .padding(.vertical, compact ? 3.5 : 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: compact ? 6 : 7, style: .continuous)
+                .fill(Color(hex: "#0b111c").opacity(0.88))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: compact ? 6 : 7, style: .continuous)
+                .stroke(Color(hex: "#f59e0b").opacity(0.78), lineWidth: 0.9)
+        )
+        .shadow(color: .black.opacity(0.4), radius: 4, y: 1.5)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Shared right-click submenu for choosing `60% / 70% / 80% / 关闭` across all iPod skins.
+public struct IPodVolumeLimitContextMenu: View {
+    @ObservedObject var store: TapeAmpStore
+    public var onChanged: ((IPodVolumeLimitOption) -> Void)?
+
+    public init(store: TapeAmpStore, onChanged: ((IPodVolumeLimitOption) -> Void)? = nil) {
+        self.store = store
+        self.onChanged = onChanged
+    }
+
+    public var body: some View {
+        Menu("音量保护（\(store.ipodVolumeLimit.shortStatusLabel)）") {
+            ForEach(IPodVolumeLimitOption.allCases, id: \.self) { opt in
+                Button {
+                    store.ipodVolumeLimit = opt
+                    onChanged?(opt)
+                } label: {
+                    if store.ipodVolumeLimit == opt {
+                        Label(opt.menuTitle, systemImage: "checkmark")
+                    } else {
+                        Text(opt.menuTitle)
+                    }
+                }
+            }
+        }
     }
 }
 

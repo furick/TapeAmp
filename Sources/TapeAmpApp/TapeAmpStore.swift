@@ -255,6 +255,12 @@ public final class TapeAmpStore: ObservableObject {
             UserDefaults.standard.set(ipodClassicFinish.rawValue, forKey: "com.tapeamp.ipodClassicFinish")
         }
     }
+    /// Simple safe volume cap for iPod skins (`60% / 70% / 80% / 关闭`), defaulting to `70%`.
+    @Published public var ipodVolumeLimit: IPodVolumeLimitOption = .limit70 {
+        didSet {
+            UserDefaults.standard.set(ipodVolumeLimit.rawValue, forKey: "com.tapeamp.ipodVolumeLimit")
+        }
+    }
     @Published public var libraryAppearance: LibraryAppearanceMode = .system {
         didSet {
             UserDefaults.standard.set(libraryAppearance.rawValue, forKey: "com.tapeamp.libraryAppearance")
@@ -572,6 +578,10 @@ public final class TapeAmpStore: ObservableObject {
         if let rawIPod = UserDefaults.standard.string(forKey: "com.tapeamp.ipodClassicFinish"),
            let finish = IPodClassicFinish(rawValue: rawIPod) {
             self.ipodClassicFinish = finish
+        }
+        if let rawLimit = UserDefaults.standard.string(forKey: "com.tapeamp.ipodVolumeLimit"),
+           let limit = IPodVolumeLimitOption(rawValue: rawLimit) {
+            self.ipodVolumeLimit = limit
         }
         let persistedRawSkin = UserDefaults.standard.string(forKey: "com.tapeamp.activeSkin")
         if let rawSkin = persistedRawSkin {

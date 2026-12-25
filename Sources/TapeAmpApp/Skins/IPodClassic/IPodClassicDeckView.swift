@@ -31,10 +31,11 @@ private enum IPodClassicMenuItem: Int, CaseIterable, Identifiable {
     case library
     case equalizer
     case shuffle
+    case volumeLimit
 
     var id: Int { rawValue }
 
-    func title(isShuffled: Bool, queueCount: Int) -> String {
+    func title(isShuffled: Bool, queueCount: Int, volumeLimit: IPodVolumeLimitOption) -> String {
         switch self {
         case .nowPlaying: return "正在播放"
         case .coverFlow: return "封面流"
@@ -43,6 +44,7 @@ private enum IPodClassicMenuItem: Int, CaseIterable, Identifiable {
         case .library: return "展开曲库"
         case .equalizer: return "均衡器"
         case .shuffle: return isShuffled ? "随机播放：开" : "随机播放：关"
+        case .volumeLimit: return "音量上限：\(volumeLimit.shortStatusLabel)"
         }
     }
 }
@@ -66,10 +68,12 @@ public struct IPodClassicDeckView: View {
     @State private var coverFlowIndex: Int = 0
     @State private var isScrubMode: Bool = false
     @State private var showVolumeBar: Bool = false
+    @State private var volumeLimitAlertPercent: Int? = nil
     @StateObject private var wheelMotion = IPodWheelMotionController()
     @State private var transientToast: String? = nil
 
     @State private var volumeHideTask: Task<Void, Never>?
+    @State private var limitAlertTask: Task<Void, Never>?
     @State private var scrubResetTask: Task<Void, Never>?
     @State private var toastTask: Task<Void, Never>?
 
@@ -193,6 +197,13 @@ public struct IPodClassicDeckView: View {
 
             Divider()
 
+            IPodVolumeLimitContextMenu(store: store) { opt in
+                clearLimitAlert()
+                flashToast("音量保护：\(opt.rawValue)")
+            }
+
+            Divider()
+
             PlateCalibrationMenuItems(controller: calibration, store: store)
         }
         .plateCalibrationSupport(
@@ -214,11 +225,15 @@ public struct IPodClassicDeckView: View {
         .onChange(of: store.ipodClassicFinish) { _, _ in
             activeCalibration.reloadPlate(force: false)
         }
+        .onChange(of: store.ipodVolumeLimit) { _, _ in
+            clearLimitAlert()
+        }
         .onChange(of: store.currentTrack?.id) { _, _ in
             syncQueueSelection()
         }
         .onDisappear {
             volumeHideTask?.cancel()
+            limitAlertTask?.cancel()
             scrubResetTask?.cancel()
             toastTask?.cancel()
             wheelMotion.cancelAll()
@@ -229,6 +244,7 @@ public struct IPodClassicDeckView: View {
 
     private func handleMenuPress() {
         isScrubMode = false
+        clearLimitAlert()
         withAnimation(.easeInOut(duration: 0.16)) {
             switch screen {
             case .nowPlaying:
@@ -246,6 +262,7 @@ public struct IPodClassicDeckView: View {
         case .nowPlaying:
             isScrubMode.toggle()
             showVolumeBar = false
+            clearLimitAlert()
             if isScrubMode {
                 armScrubReset()
             } else {
@@ -270,6 +287,10 @@ public struct IPodClassicDeckView: View {
             case .shuffle:
                 store.commandBus.toggleShuffle()
                 flashToast(store.isShuffled ? "随机播放：开" : "随机播放：关")
+            case .volumeLimit:
+                store.ipodVolumeLimit = store.ipodVolumeLimit.nextOption
+                clearLimitAlert()
+                flashToast("音量保护：\(store.ipodVolumeLimit.rawValue)")
             }
         case .coverFlow:
             let albums = store.albums
@@ -301,6 +322,19 @@ public struct IPodClassicDeckView: View {
         }
     }
 
+    private func adjustVolumeWithLimit(delta: Float) {
+        let res = applyIPodVolumeLimit(currentVolume: store.volume, delta: delta, option: store.ipodVolumeLimit)
+        if abs(res.targetVolume - store.volume) > 0.0005 {
+            store.commandBus.setVolume(res.targetVolume, commit: true)
+        }
+        triggerVolumeBar()
+        if res.hitLimit, let pct = res.limitPercent {
+            triggerLimitAlert(pct)
+        } else if delta < 0 {
+            clearLimitAlert()
+        }
+    }
+
     private func handleWheelRotate(_ step: Int) {
         guard step != 0 else { return }
         switch screen {
@@ -311,8 +345,7 @@ public struct IPodClassicDeckView: View {
                 store.commandBus.seek(to: nextTime)
                 armScrubReset()
             } else {
-                store.commandBus.adjustVolume(delta: Float(step) * 0.03)
-                triggerVolumeBar()
+                adjustVolumeWithLimit(delta: Float(step) * 0.03)
             }
         case .splitMenu:
             let count = IPodClassicMenuItem.allCases.count
@@ -326,8 +359,7 @@ public struct IPodClassicDeckView: View {
             let count = max(1, store.playQueue.count)
             queueSelectionIndex = max(0, min(count - 1, queueSelectionIndex + step))
         case .lyrics:
-            store.commandBus.adjustVolume(delta: Float(step) * 0.03)
-            triggerVolumeBar()
+            adjustVolumeWithLimit(delta: Float(step) * 0.03)
         }
     }
 
@@ -362,6 +394,27 @@ public struct IPodClassicDeckView: View {
             await MainActor.run {
                 withAnimation(.easeOut(duration: 0.2)) { showVolumeBar = false }
             }
+        }
+    }
+
+    private func triggerLimitAlert(_ pct: Int) {
+        if volumeLimitAlertPercent != pct {
+            withAnimation(.easeOut(duration: 0.12)) { volumeLimitAlertPercent = pct }
+        }
+        limitAlertTask?.cancel()
+        limitAlertTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.22)) { volumeLimitAlertPercent = nil }
+            }
+        }
+    }
+
+    private func clearLimitAlert() {
+        limitAlertTask?.cancel()
+        if volumeLimitAlertPercent != nil {
+            withAnimation(.easeOut(duration: 0.14)) { volumeLimitAlertPercent = nil }
         }
     }
 
@@ -429,14 +482,23 @@ public struct IPodClassicDeckView: View {
                             store: store,
                             clock: store.clock,
                             darkUI: darkUI,
-                            showVolumeBar: showVolumeBar
+                            showVolumeBar: showVolumeBar,
+                            isLimitHit: volumeLimitAlertPercent != nil
                         )
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if let toast = transientToast {
+            if let limitPct = volumeLimitAlertPercent {
+                VStack {
+                    Spacer()
+                    IPodVolumeLimitBanner(limitPercent: limitPct, compact: false)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 32)
+                }
+                .transition(.opacity)
+            } else if let toast = transientToast {
                 Text(toast)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.white)
@@ -519,7 +581,8 @@ public struct IPodClassicDeckView: View {
                 clock: store.clock,
                 darkUI: darkUI,
                 showVolumeBar: showVolumeBar,
-                isScrubMode: isScrubMode
+                isScrubMode: isScrubMode,
+                isLimitHit: volumeLimitAlertPercent != nil
             )
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
@@ -540,7 +603,7 @@ public struct IPodClassicDeckView: View {
                         handleCenterPress()
                     } label: {
                         HStack(spacing: 4) {
-                            Text(item.title(isShuffled: store.isShuffled, queueCount: store.playQueue.count))
+                            Text(item.title(isShuffled: store.isShuffled, queueCount: store.playQueue.count, volumeLimit: store.ipodVolumeLimit))
                                 .font(.system(size: 10, weight: selected ? .bold : .medium))
                                 .foregroundColor(selected ? .white : (darkUI ? Color(hex: "#e2e8f0") : Color(hex: "#111827")))
                                 .lineLimit(1)
@@ -777,18 +840,29 @@ private struct IPodClassicProgressOrVolumeLeaf: View {
     let darkUI: Bool
     let showVolumeBar: Bool
     let isScrubMode: Bool
+    var isLimitHit: Bool = false
 
     var body: some View {
         if showVolumeBar {
             let muted = store.commandBus.isMuted
-            HStack(spacing: 6) {
-                Image(systemName: muted ? "speaker.slash.fill" : "speaker.fill")
-                    .font(.system(size: 8.5))
-                    .foregroundColor(darkUI ? Color(hex: "#94a3b8") : Color(hex: "#475569"))
-                IPodCrystalMeterBar(value: Double(muted ? 0 : store.volume), showScrubDiamond: false, isDark: darkUI, height: 8)
-                Image(systemName: "speaker.wave.3.fill")
-                    .font(.system(size: 8.5))
-                    .foregroundColor(darkUI ? Color(hex: "#94a3b8") : Color(hex: "#475569"))
+            let vol = Double(muted ? 0 : store.volume)
+            let pct = Int((vol * 100.0).rounded())
+            HStack(spacing: 5) {
+                Image(systemName: isLimitHit ? "ear.trianglebadge.exclamationmark" : (muted ? "speaker.slash.fill" : "speaker.fill"))
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundColor(isLimitHit ? Color(hex: "#f59e0b") : (darkUI ? Color(hex: "#94a3b8") : Color(hex: "#475569")))
+                IPodCrystalMeterBar(
+                    value: vol,
+                    showScrubDiamond: false,
+                    isDark: darkUI,
+                    height: 8,
+                    warningTint: isLimitHit,
+                    limitMark: store.ipodVolumeLimit.maxVolume.map(Double.init)
+                )
+                Text("\(pct)%")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(isLimitHit ? Color(hex: "#f59e0b") : (darkUI ? Color(hex: "#7dd3fc") : Color(hex: "#1d72e8")))
+                    .frame(minWidth: 26, alignment: .trailing)
             }
             .frame(height: 22)
         } else {
@@ -830,6 +904,7 @@ private struct IPodClassicSyncedLyricsLeaf: View {
     @ObservedObject var clock: PlaybackClockStore
     let darkUI: Bool
     let showVolumeBar: Bool
+    var isLimitHit: Bool = false
 
     var body: some View {
         let lines = store.parsedLyrics.lines
@@ -863,9 +938,15 @@ private struct IPodClassicSyncedLyricsLeaf: View {
             }
 
             if showVolumeBar {
-                IPodCrystalMeterBar(value: Double(store.commandBus.isMuted ? 0 : store.volume), isDark: darkUI, height: 6.5)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
+                IPodCrystalMeterBar(
+                    value: Double(store.commandBus.isMuted ? 0 : store.volume),
+                    isDark: darkUI,
+                    height: 6.5,
+                    warningTint: isLimitHit,
+                    limitMark: store.ipodVolumeLimit.maxVolume.map(Double.init)
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
             }
         }
     }
@@ -934,7 +1015,9 @@ public struct IPodClassicMiniView: View {
     @State private var plateImage: NSImage? = nil
     @StateObject private var wheelMotion = IPodWheelMotionController()
     @State private var showVol: Bool = false
+    @State private var limitAlertPct: Int? = nil
     @State private var volTask: Task<Void, Never>?
+    @State private var limitTask: Task<Void, Never>?
 
     private let layout = IPodClassicPlateLayout()
 
@@ -948,13 +1031,33 @@ public struct IPodClassicMiniView: View {
 
     private func handleMiniRotate(_ step: Int) {
         guard step != 0 else { return }
-        store.commandBus.adjustVolume(delta: Float(step) * 0.035)
+        let delta = Float(step) * 0.035
+        let res = applyIPodVolumeLimit(currentVolume: store.volume, delta: delta, option: store.ipodVolumeLimit)
+        if abs(res.targetVolume - store.volume) > 0.0005 {
+            store.commandBus.setVolume(res.targetVolume, commit: true)
+        }
         showVol = true
         volTask?.cancel()
         volTask = Task {
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run { showVol = false }
+        }
+        if res.hitLimit, let pct = res.limitPercent {
+            if limitAlertPct != pct {
+                withAnimation(.easeOut(duration: 0.12)) { limitAlertPct = pct }
+            }
+            limitTask?.cancel()
+            limitTask = Task {
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    withAnimation(.easeOut(duration: 0.2)) { limitAlertPct = nil }
+                }
+            }
+        } else if delta < 0 {
+            limitTask?.cancel()
+            limitAlertPct = nil
         }
     }
 
@@ -1019,11 +1122,21 @@ public struct IPodClassicMiniView: View {
         )
         .padding(8)
         .shadow(color: .black.opacity(0.32), radius: 10, y: 5)
-        .deckContextMenu(store: store)
+        .deckContextMenu(store: store) {
+            IPodVolumeLimitContextMenu(store: store) { _ in
+                limitTask?.cancel()
+                limitAlertPct = nil
+            }
+        }
         .onAppear { reload() }
         .onChange(of: store.ipodClassicFinish) { _, _ in reload() }
+        .onChange(of: store.ipodVolumeLimit) { _, _ in
+            limitTask?.cancel()
+            limitAlertPct = nil
+        }
         .onDisappear {
             volTask?.cancel()
+            limitTask?.cancel()
             wheelMotion.cancelAll()
         }
     }
@@ -1035,35 +1148,48 @@ public struct IPodClassicMiniView: View {
 
     private func miniScreen(size: CGSize) -> some View {
         let darkUI = !isDay
-        return VStack(spacing: 0) {
-            IPodOSStatusBar(title: "正在播放", isPlaying: store.playbackState == .playing, isDark: darkUI, compact: true)
-            HStack(spacing: 7) {
-                IPodReflectiveCoverView(artwork: store.currentArtworkImage, size: min(56, size.height * 0.48), reflectionHeight: 8, tilted3D: true, isDark: darkUI)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.currentTrack?.title ?? "TapeAmp")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(darkUI ? .white : Color(hex: "#0f172a"))
-                        .lineLimit(2)
-                    Text(store.currentTrack?.artist ?? "未在播放")
-                        .font(.system(size: 8.5))
-                        .foregroundColor(darkUI ? Color(hex: "#94a3b8") : Color(hex: "#475569"))
-                        .lineLimit(1)
+        return ZStack {
+            VStack(spacing: 0) {
+                IPodOSStatusBar(title: "正在播放", isPlaying: store.playbackState == .playing, isDark: darkUI, compact: true)
+                HStack(spacing: 7) {
+                    IPodReflectiveCoverView(artwork: store.currentArtworkImage, size: min(56, size.height * 0.48), reflectionHeight: 8, tilted3D: true, isDark: darkUI)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.currentTrack?.title ?? "TapeAmp")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(darkUI ? .white : Color(hex: "#0f172a"))
+                            .lineLimit(2)
+                        Text(store.currentTrack?.artist ?? "未在播放")
+                            .font(.system(size: 8.5))
+                            .foregroundColor(darkUI ? Color(hex: "#94a3b8") : Color(hex: "#475569"))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 6)
-            .frame(maxHeight: .infinity)
+                .padding(.horizontal, 6)
+                .frame(maxHeight: .infinity)
 
-            IPodClassicProgressOrVolumeLeaf(
-                store: store,
-                clock: store.clock,
-                darkUI: darkUI,
-                showVolumeBar: showVol,
-                isScrubMode: false
-            )
-            .padding(.horizontal, 6)
-            .padding(.bottom, 5)
+                IPodClassicProgressOrVolumeLeaf(
+                    store: store,
+                    clock: store.clock,
+                    darkUI: darkUI,
+                    showVolumeBar: showVol,
+                    isScrubMode: false,
+                    isLimitHit: limitAlertPct != nil
+                )
+                .padding(.horizontal, 6)
+                .padding(.bottom, 5)
+            }
+            .background(darkUI ? Color(hex: "#121620") : Color(hex: "#f8fafc"))
+
+            if let pct = limitAlertPct {
+                VStack {
+                    Spacer()
+                    IPodVolumeLimitBanner(limitPercent: pct, compact: true)
+                        .padding(.horizontal, 5)
+                        .padding(.bottom, 26)
+                }
+                .transition(.opacity)
+            }
         }
-        .background(darkUI ? Color(hex: "#121620") : Color(hex: "#f8fafc"))
     }
 }
