@@ -16,6 +16,7 @@ import TapeAmpLibrary
 
 public enum LibraryPresentationMode: Sendable, Equatable {
     case modernMainWindow
+    case hardwareStandalone
     case attachedHardwareWing
     case winampStandalone
 }
@@ -69,7 +70,19 @@ public struct LibraryWindowView: View {
     }
 
     private var palette: SkinPalette {
-        SkinPalette.resolve(
+        if presentation == .hardwareStandalone {
+            return SkinPalette.libraryWindowPalette(
+                skin: store.activeSkin,
+                colorScheme: effectiveColorScheme,
+                walkmanColorway: store.walkmanColorway,
+                cdPlayerStyle: store.cdPlayerStyle,
+                ipodClassicFinish: store.ipodClassicFinish,
+                ambientPrimary: store.ambientPrimaryColor,
+                ambientAccent: store.ambientAccentColor,
+                custom: store.customTheme
+            )
+        }
+        return SkinPalette.resolve(
             skin: store.activeSkin,
             colorScheme: effectiveColorScheme,
             walkmanColorway: store.walkmanColorway,
@@ -142,7 +155,7 @@ public struct LibraryWindowView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     sidebarView
-                        .frame(width: presentation == .attachedHardwareWing ? 168 : (presentation == .winampStandalone ? 192 : 218))
+                        .frame(width: presentation == .attachedHardwareWing ? 168 : (presentation == .winampStandalone ? 192 : (presentation == .hardwareStandalone ? 208 : 218)))
 
                     Rectangle()
                         .fill(palette.border)
@@ -186,12 +199,13 @@ public struct LibraryWindowView: View {
                     }
                 }
 
-                // Unified QQ-Music-Style Bottom Player Dock (ONLY in modern main window — zero duplicate dock next to Hardware or Winamp decks!)
-                if presentation == .modernMainWindow {
+                // Unified Bottom Mini Transport Dock (Modern main window + Hardware standalone Library window!)
+                if presentation == .modernMainWindow || presentation == .hardwareStandalone {
                     LayoutIsolationBarrier {
                         LibrarySlimStatusBar(
                             store: store,
                             palette: palette,
+                            presentation: presentation,
                             showSkinPopover: $showSkinPopover
                         )
                     }
@@ -259,7 +273,11 @@ public struct LibraryWindowView: View {
         if presentation == .winampStandalone {
             baseContent
                 .preferredColorScheme(.dark)
-                .modifier(TapeAmpGlobalModalsModifier(store: store))
+                .modifier(TapeAmpGlobalModalsModifier(store: store, dropIntoLibrary: true))
+        } else if presentation == .hardwareStandalone {
+            baseContent
+                .preferredColorScheme(palette.isLight ? .light : .dark)
+                .modifier(TapeAmpGlobalModalsModifier(store: store, dropIntoLibrary: true))
         } else {
             baseContent
         }
@@ -291,7 +309,7 @@ public struct LibraryWindowView: View {
                     session.selectAlbum(nil)
                 } else if session.selectedArtist != nil {
                     session.selectArtist(nil)
-                } else if presentation == .attachedHardwareWing && store.isHardwareLibraryExpanded {
+                } else if (presentation == .attachedHardwareWing || presentation == .hardwareStandalone) && store.isHardwareLibraryExpanded {
                     store.commandBus.closeLibrary()
                 }
             }
@@ -334,7 +352,7 @@ public struct LibraryWindowView: View {
     private var sidebarView: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                if presentation == .attachedHardwareWing {
+                if presentation == .attachedHardwareWing || presentation == .hardwareStandalone {
                     Circle()
                         .fill(palette.accent)
                         .frame(width: 6, height: 6)
@@ -343,25 +361,27 @@ public struct LibraryWindowView: View {
                 }
                 Text(sidebarHeaderTitle)
                     .font(.system(size: presentation == .winampStandalone ? 11 : 12, weight: .bold, design: presentation == .winampStandalone ? .monospaced : .default))
-                    .foregroundColor(presentation == .attachedHardwareWing || presentation == .winampStandalone ? palette.accent : palette.secondaryText.opacity(0.85))
+                    .foregroundColor(presentation == .attachedHardwareWing || presentation == .hardwareStandalone || presentation == .winampStandalone ? palette.accent : palette.secondaryText.opacity(0.85))
                     .lineLimit(1)
-                if presentation == .attachedHardwareWing {
+                if presentation == .attachedHardwareWing || presentation == .hardwareStandalone {
                     Spacer()
                 }
             }
             .padding(.horizontal, presentation == .attachedHardwareWing ? 12 : 16)
-            .padding(.top, presentation == .attachedHardwareWing ? 14 : 26)
+            .padding(.top, presentation == .attachedHardwareWing ? 12 : (presentation == .hardwareStandalone ? 34 : 26))
             .padding(.bottom, 10)
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
                     // Group 1: Unified Music Library
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("音乐库")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(palette.secondaryText.opacity(0.75))
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 3)
+                        if presentation == .modernMainWindow || presentation == .winampStandalone {
+                            Text("音乐库")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(palette.secondaryText.opacity(0.75))
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 3)
+                        }
 
                         sidebarRow("全部歌曲", icon: "music.note.list", dest: .allTracks, badge: "\(store.stats.totalTracks)")
                         sidebarRow("专辑", icon: "square.grid.2x2", dest: .albums, badge: "\(store.stats.totalAlbums)")
@@ -788,6 +808,29 @@ public struct LibraryWindowView: View {
                 }
                 .buttonStyle(.plain)
                 .help("切换极简迷你模式 (⌘⇧M)")
+            } else if presentation == .hardwareStandalone {
+                Button(action: {
+                    store.onFocusPlayerWindow?()
+                }) {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("返回播放机")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(palette.primaryText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(palette.cardSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(palette.border, lineWidth: 0.8)
+                    )
+                    .cornerRadius(7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭曲库并返回硬件播放机 (⌘1 / ⌘L)")
             } else if presentation == .attachedHardwareWing {
                 // Fold hardware library wing back cleanly into the compact hardware deck
                 Button(action: {
@@ -811,7 +854,7 @@ public struct LibraryWindowView: View {
             }
         }
         .padding(.horizontal, presentation == .attachedHardwareWing ? 16 : 24)
-        .padding(.top, presentation == .modernMainWindow ? 8 : 0)
+        .padding(.top, (presentation == .modernMainWindow || presentation == .hardwareStandalone) ? 8 : 0)
         .frame(height: presentation == .attachedHardwareWing ? 48 : 58)
         .overlay(Rectangle().fill(palette.border).frame(height: 1), alignment: .bottom)
     }
@@ -1196,18 +1239,25 @@ public struct LibraryWindowView: View {
 public struct LibrarySlimStatusBar: View {
     @ObservedObject var store: TapeAmpStore
     public let palette: SkinPalette
+    public let presentation: LibraryPresentationMode
     @Binding public var showSkinPopover: Bool
 
     @State private var isCoverHovered: Bool = false
 
-    public init(store: TapeAmpStore, palette: SkinPalette, showSkinPopover: Binding<Bool>) {
+    public init(
+        store: TapeAmpStore,
+        palette: SkinPalette,
+        presentation: LibraryPresentationMode = .modernMainWindow,
+        showSkinPopover: Binding<Bool>
+    ) {
         self.store = store
         self.palette = palette
+        self.presentation = presentation
         self._showSkinPopover = showSkinPopover
     }
 
     private var isModernSingleWindow: Bool {
-        store.activeSkin.isModernDeck || store.customTheme != nil
+        presentation == .modernMainWindow && (store.activeSkin.isModernDeck || store.customTheme != nil)
     }
 
     private var isCommentsOpen: Bool {
@@ -1303,17 +1353,19 @@ public struct LibrarySlimStatusBar: View {
                                 .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
                             }
 
-                            Button(action: handleCommentsTap) {
-                                Image(systemName: isCommentsOpen ? "bubble.left.fill" : "bubble.left")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(isCommentsOpen ? palette.accent : palette.secondaryText)
-                                    .frame(width: 22, height: 22)
-                                    .background(isCommentsOpen ? palette.accent.opacity(0.16) : Color.clear)
-                                    .cornerRadius(5)
-                                    .contentShape(Rectangle())
+                            if presentation == .modernMainWindow {
+                                Button(action: handleCommentsTap) {
+                                    Image(systemName: isCommentsOpen ? "bubble.left.fill" : "bubble.left")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(isCommentsOpen ? palette.accent : palette.secondaryText)
+                                        .frame(width: 22, height: 22)
+                                        .background(isCommentsOpen ? palette.accent.opacity(0.16) : Color.clear)
+                                        .cornerRadius(5)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("歌曲评论")
                             }
-                            .buttonStyle(.plain)
-                            .help("歌曲评论")
                         }
                     }
                 }
@@ -1398,22 +1450,36 @@ public struct LibrarySlimStatusBar: View {
                         secondaryText: palette.secondaryText
                     )
 
-                    let isQueueOpen = store.activeRightPanel == .queue
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            store.toggleQueuePanel()
+                    if presentation == .modernMainWindow {
+                        let isQueueOpen = store.activeRightPanel == .queue
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                store.toggleQueuePanel()
+                            }
+                        }) {
+                            Image(systemName: "list.bullet")
+                                .font(.system(size: 13.5, weight: isQueueOpen ? .bold : .medium))
+                                .foregroundColor(isQueueOpen ? palette.accent : palette.secondaryText)
+                                .frame(width: 28, height: 26)
+                                .background(isQueueOpen ? palette.accent.opacity(0.16) : Color.clear)
+                                .cornerRadius(6)
+                                .contentShape(Rectangle())
                         }
-                    }) {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 13.5, weight: isQueueOpen ? .bold : .medium))
-                            .foregroundColor(isQueueOpen ? palette.accent : palette.secondaryText)
-                            .frame(width: 28, height: 26)
-                            .background(isQueueOpen ? palette.accent.opacity(0.16) : Color.clear)
-                            .cornerRadius(6)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .help("播放列表与历史")
+                    } else {
+                        Button(action: { store.onFocusPlayerWindow?() }) {
+                            Image(systemName: "hifispeaker")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(palette.secondaryText)
+                                .frame(width: 28, height: 26)
+                                .background(palette.cardSurface)
+                                .cornerRadius(6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("返回硬件播放机 (⌘1)")
                     }
-                    .buttonStyle(.plain)
-                    .help("播放列表与历史")
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }

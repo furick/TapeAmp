@@ -153,13 +153,13 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    /// Compact Option 2A companion console dimensions (matches bare hardware chassis height 1:1 for full-height sub-screen density;
-    /// iPod Shuffle uses a graceful 446pt height so queue/lyrics show 6+ full rows beside the compact aluminum square).
+    /// Compact companion console dimensions (fixed width — Library opens in its own roomy macOS window!).
+    /// iPod Shuffle uses a graceful 446pt height so queue/lyrics show 6+ full rows beside the compact aluminum square.
     public var compactPeripheralSize: CGSize {
         if self == .ipodShuffle {
-            return CGSize(width: 316, height: 446)
+            return CGSize(width: 340, height: 446)
         }
-        return CGSize(width: 316, height: soloHardwareChassisSize.height)
+        return CGSize(width: 340, height: soloHardwareChassisSize.height)
     }
 
     /// Fixed left sub-screen column width inside the expanded Option 2A horizontal dual-column console.
@@ -866,6 +866,71 @@ public struct SkinPalette {
                 material: mat
             )
         }
+    }
+
+    /// High-legibility palette for the independent resizable Hardware Library window (`⌘L`).
+    /// Keeps monochrome chartreuse/FSTN LCD styling strictly on the handheld screen & compact queue,
+    /// giving large-library management a restrained, fatigue-free shell-inspired surface.
+    public static func libraryWindowPalette(
+        skin: SkinKind,
+        colorScheme: ColorScheme = .dark,
+        walkmanColorway: WalkmanColorway = .dayBlueSilver,
+        cdPlayerStyle: CDPlayerStyle = .cd100,
+        ipodClassicFinish: IPodClassicFinish = .silverDay,
+        ambientPrimary: Color,
+        ambientAccent: Color,
+        custom: CustomThemeSpec? = nil
+    ) -> SkinPalette {
+        if custom == nil {
+            switch skin {
+            case .gbDMG01:
+                let mat = HardwareMaterialProfile.resolve(skin: .gbDMG01)
+                return SkinPalette(
+                    windowBackground: Color(hex: "#F1EFE7"),
+                    sidebarBackground: Color(hex: "#E6E3D8"),
+                    cardSurface: Color.black.opacity(0.055),
+                    dockBackground: Color(hex: "#E2DFD3"),
+                    accent: Color(hex: "#2C5E22"),
+                    secondaryAccent: Color(hex: "#C92263"),
+                    primaryText: Color(hex: "#142214"),
+                    secondaryText: Color(hex: "#4F5D4F"),
+                    border: Color.black.opacity(0.10),
+                    useVibrancy: false,
+                    isLight: true,
+                    material: mat,
+                    isLCDMonochrome: false
+                )
+            case .gbPocketGreen:
+                let mat = HardwareMaterialProfile.resolve(skin: .gbPocketGreen)
+                return SkinPalette(
+                    windowBackground: Color(hex: "#EEF1ED"),
+                    sidebarBackground: Color(hex: "#E2E7E0"),
+                    cardSurface: Color.black.opacity(0.05),
+                    dockBackground: Color(hex: "#DCE2DA"),
+                    accent: Color(hex: "#1B5E32"),
+                    secondaryAccent: Color(hex: "#162418"),
+                    primaryText: Color(hex: "#142218"),
+                    secondaryText: Color(hex: "#4C5D50"),
+                    border: Color.black.opacity(0.10),
+                    useVibrancy: false,
+                    isLight: true,
+                    material: mat,
+                    isLCDMonochrome: false
+                )
+            default:
+                break
+            }
+        }
+        return resolve(
+            skin: skin,
+            colorScheme: colorScheme,
+            walkmanColorway: walkmanColorway,
+            cdPlayerStyle: cdPlayerStyle,
+            ipodClassicFinish: ipodClassicFinish,
+            ambientPrimary: ambientPrimary,
+            ambientAccent: ambientAccent,
+            custom: custom
+        )
     }
 }
 

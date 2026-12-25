@@ -78,11 +78,16 @@ public struct PlayQueueDrawerView: View {
     @ObservedObject var store: TapeAmpStore
     public let palette: SkinPalette
     public var compactHeader: Bool = false
+    @State private var isClearQueueConfirmPresented: Bool = false
 
     public init(store: TapeAmpStore, palette: SkinPalette, compactHeader: Bool = false) {
         self.store = store
         self.palette = palette
         self.compactHeader = compactHeader
+    }
+
+    private var paletteSignature: String {
+        "\(store.activeSkin.rawValue)|\(palette.isLight)|\(store.walkmanColorway.rawValue)|\(store.ipodClassicFinish.rawValue)|\(store.customTheme?.name ?? "")"
     }
 
     public var body: some View {
@@ -109,15 +114,75 @@ public struct PlayQueueDrawerView: View {
 
                 Spacer(minLength: 2)
 
-                if store.queueDrawerMode == .queue && !store.playQueue.isEmpty {
-                    Button("清空") {
-                        guard !store.isSkinTransitionInputGuarded else { return }
-                        store.playQueue = []
-                        store.queueIndex = -1
+                if store.queueDrawerMode == .queue {
+                    HStack(spacing: 8) {
+                        Menu {
+                            Button {
+                                store.pickAndQueueTemporaryLocalMedia(append: false)
+                            } label: {
+                                Label("添加音乐（临时播放）…", systemImage: "music.note.list")
+                            }
+                            if !store.playQueue.isEmpty {
+                                Button {
+                                    store.pickAndQueueTemporaryLocalMedia(append: true)
+                                } label: {
+                                    Label("追加到当前列表…", systemImage: "text.append")
+                                }
+                            }
+                            Divider()
+                            Button {
+                                store.pickAndImportLocalFolder()
+                            } label: {
+                                Label("导入目录到永久曲库… (⌘O)", systemImage: "folder.badge.plus")
+                            }
+                            Button {
+                                store.showAddRemoteSourceSheet = true
+                            } label: {
+                                Label("连接 NAS / 远程音源…", systemImage: "externaldrive.connected.to.line.below")
+                            }
+                            if store.stats.totalTracks > 0 {
+                                Divider()
+                                Button {
+                                    store.commandBus.openLibrary()
+                                } label: {
+                                    Label("打开完整曲库 (⌘L)", systemImage: "books.vertical")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text("添加")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundColor(palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent.opacity(0.14))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("添加本地音乐文件、文件夹或连接 NAS")
+
+                        if !store.playQueue.isEmpty {
+                            Button("清空") {
+                                guard !store.isSkinTransitionInputGuarded else { return }
+                                if store.playQueue.count > 15 {
+                                    isClearQueueConfirmPresented = true
+                                } else {
+                                    store.clearPlayQueueWithUndo()
+                                }
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .buttonStyle(.plain)
+                            .foregroundColor(palette.secondaryText)
+                        }
                     }
-                    .font(.system(size: 10.5, weight: .medium))
-                    .buttonStyle(.plain)
-                    .foregroundColor(palette.secondaryText)
                 } else if store.queueDrawerMode == .history && !store.playHistory.isEmpty {
                     Button("全部") {
                         store.showImmersiveView = false
@@ -142,21 +207,135 @@ public struct PlayQueueDrawerView: View {
                 historyListBody
             }
         }
+        .alert("清空当前播放队列？", isPresented: $isClearQueueConfirmPresented) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空", role: .destructive) {
+                store.clearPlayQueueWithUndo()
+            }
+        } message: {
+            Text("将清空队列中的 \(store.playQueue.count) 首歌曲，不会删除本地音频文件；清空后可一键撤销恢复。")
+        }
     }
 
     @ViewBuilder
     private var queueListBody: some View {
         if store.playQueue.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "music.note.list")
-                    .font(.system(size: 24))
-                    .foregroundColor(palette.secondaryText.opacity(0.45))
-                Text("播放队列为空")
-                    .font(.system(size: 12))
-                    .foregroundColor(palette.secondaryText)
+            VStack(spacing: 12) {
+                VStack(spacing: 6) {
+                    Image(systemName: "arrow.down.doc")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundColor(palette.isLCDMonochrome ? palette.primaryText.opacity(0.75) : palette.accent.opacity(0.9))
+
+                    Text("拖入音频文件或文件夹")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(palette.primaryText)
+
+                    Text("临时播放不改动曲库 · 红心自动永久收藏")
+                        .font(.system(size: 10))
+                        .foregroundColor(palette.secondaryText.opacity(0.84))
+                }
+
+                if !store.lastClearedPlayQueue.isEmpty {
+                    Button(action: { store.restoreLastClearedPlayQueue() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("撤销清空（恢复 \(store.lastClearedPlayQueue.count) 首）")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(palette.isLCDMonochrome ? palette.invertedHighlightText : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                VStack(spacing: 7) {
+                    Button(action: { store.pickAndQueueTemporaryLocalMedia(append: false) }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("添加音乐（文件 / 文件夹）")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundColor(
+                            store.lastClearedPlayQueue.isEmpty
+                                ? (palette.isLCDMonochrome ? palette.invertedHighlightText : .white)
+                                : palette.primaryText
+                        )
+                        .frame(maxWidth: 204)
+                        .padding(.vertical, 7.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .fill(
+                                    store.lastClearedPlayQueue.isEmpty
+                                        ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent)
+                                        : palette.cardSurface
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: store.lastClearedPlayQueue.isEmpty ? 0 : 0.8)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack(spacing: 6) {
+                        Button(action: { store.showAddRemoteSourceSheet = true }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "externaldrive.connected.to.line.below")
+                                    .font(.system(size: 10))
+                                Text("连接 NAS")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundColor(palette.primaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(palette.cardSurface))
+                            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(palette.border, lineWidth: 0.8))
+                            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        if store.stats.totalTracks > 0 {
+                            Button(action: { store.commandBus.openLibrary() }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "books.vertical")
+                                        .font(.system(size: 10))
+                                    Text("打开曲库")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundColor(palette.primaryText)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5.5)
+                                .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(palette.cardSurface))
+                                .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(palette.border, lineWidth: 0.8))
+                                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 22)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        palette.isLCDMonochrome ? palette.primaryText.opacity(0.28) : palette.border.opacity(1.35),
+                        style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])
+                    )
+                    .padding(10)
+            )
         } else {
+            let palSig = paletteSignature
             LayoutIsolationBarrier {
                 ScrollView {
                     LazyVStack(spacing: 3) {
@@ -172,6 +351,7 @@ public struct PlayQueueDrawerView: View {
                                 isCached: t.originType == .remote && store.isTrackPrefixCached(t),
                                 isCurrent: idx == store.queueIndex,
                                 isLCDMonochrome: palette.isLCDMonochrome,
+                                paletteSignature: palSig,
                                 accent: palette.accent,
                                 primaryText: palette.primaryText,
                                 secondaryText: palette.secondaryText,
@@ -184,6 +364,20 @@ public struct PlayQueueDrawerView: View {
                                 store.commandBus.playTrack(t, inQueue: store.playQueue)
                             }
                             .equatable()
+                            .contextMenu {
+                                Button(t.isFavorite ? "取消红心收藏" : "红心收藏（永久保留）") {
+                                    store.toggleFavorite(for: t)
+                                }
+                                Button("添加到歌单…") {
+                                    store.addToPlaylistTrackIDs = [t.id]
+                                }
+                                if t.originType == .local && !t.folderPath.isEmpty && !store.isLocalFolderWatched(t.folderPath) {
+                                    Divider()
+                                    Button("将所在目录加入永久曲库") {
+                                        store.promoteFolderToLibrary(t.folderPath)
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 6)
@@ -206,6 +400,7 @@ public struct PlayQueueDrawerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let palSig = paletteSignature
             LayoutIsolationBarrier {
                 ScrollView {
                     LazyVStack(spacing: 3) {
@@ -218,6 +413,7 @@ public struct PlayQueueDrawerView: View {
                                 localAudioPath: t.originType == .local ? t.filePath : nil,
                                 playedAtLabel: formatRelativePlayTime(entry.playedAt),
                                 isCurrent: store.currentTrack?.id == t.id,
+                                paletteSignature: palSig,
                                 accent: palette.accent,
                                 primaryText: palette.primaryText,
                                 secondaryText: palette.secondaryText
@@ -226,6 +422,20 @@ public struct PlayQueueDrawerView: View {
                                 store.commandBus.playTrack(t, inQueue: store.playHistory.map(\.track))
                             }
                             .equatable()
+                            .contextMenu {
+                                Button(t.isFavorite ? "取消红心收藏" : "红心收藏（永久保留）") {
+                                    store.toggleFavorite(for: t)
+                                }
+                                Button("添加到歌单…") {
+                                    store.addToPlaylistTrackIDs = [t.id]
+                                }
+                                if t.originType == .local && !t.folderPath.isEmpty && !store.isLocalFolderWatched(t.folderPath) {
+                                    Divider()
+                                    Button("将所在目录加入永久曲库") {
+                                        store.promoteFolderToLibrary(t.folderPath)
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 6)
@@ -247,6 +457,7 @@ private struct PlayQueueRowView: View, Equatable {
     let isCached: Bool
     let isCurrent: Bool
     let isLCDMonochrome: Bool
+    let paletteSignature: String
     let accent: Color
     let primaryText: Color
     let secondaryText: Color
@@ -265,6 +476,7 @@ private struct PlayQueueRowView: View, Equatable {
             && lhs.isCached == rhs.isCached
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isLCDMonochrome == rhs.isLCDMonochrome
+            && lhs.paletteSignature == rhs.paletteSignature
             && lhs.compactHeader == rhs.compactHeader
     }
 
@@ -322,6 +534,7 @@ private struct PlayQueueHistoryRowView: View, Equatable {
     let localAudioPath: String?
     let playedAtLabel: String
     let isCurrent: Bool
+    let paletteSignature: String
     let accent: Color
     let primaryText: Color
     let secondaryText: Color
@@ -334,6 +547,7 @@ private struct PlayQueueHistoryRowView: View, Equatable {
             && lhs.localAudioPath == rhs.localAudioPath
             && lhs.playedAtLabel == rhs.playedAtLabel
             && lhs.isCurrent == rhs.isCurrent
+            && lhs.paletteSignature == rhs.paletteSignature
     }
 
     var body: some View {
@@ -391,8 +605,8 @@ public struct SyncedLyricsView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Controls bar
-            if !immersive {
+            // Controls bar (hidden when no track is loaded to avoid empty-state visual noise!)
+            if !immersive && store.currentTrack != nil {
                 HStack(spacing: 6) {
                     if palette.material.isHardware {
                         HardwareTactileSegmentedControl(
@@ -447,28 +661,66 @@ public struct SyncedLyricsView: View {
             }
 
             if store.parsedLyrics.lines.isEmpty {
-                VStack(spacing: compactDualBay ? 4 : 8) {
+                VStack(spacing: compactDualBay ? 6 : 10) {
                     if !compactDualBay {
-                        Image(systemName: "music.note.list")
-                            .font(.system(size: 22))
+                        Image(systemName: store.currentTrack == nil ? "music.note" : "music.note.list")
+                            .font(.system(size: 24, weight: .light))
                             .foregroundColor(immersive ? .white.opacity(0.4) : palette.secondaryText.opacity(0.55))
                     }
-                    Text(store.currentTrack == nil ? "选择一首歌曲开始聆听" : "暂无歌词")
-                        .font(.system(size: compactDualBay ? 11.5 : 12.5, weight: .medium))
-                        .foregroundColor(immersive ? .white.opacity(0.65) : palette.secondaryText)
+                    Text(store.currentTrack == nil ? "尚未开始播放" : "暂无歌词")
+                        .font(.system(size: compactDualBay ? 11.5 : 12.5, weight: .semibold))
+                        .foregroundColor(immersive ? .white.opacity(0.72) : palette.primaryText)
                     if store.currentTrack != nil {
                         Button("在线匹配歌词") {
                             Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: false) }
                         }
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
                         .background(palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.cardSurface)
-                        .cornerRadius(5)
+                        .cornerRadius(6)
                         .buttonStyle(.plain)
+                    } else if !immersive {
+                        HStack(spacing: 7) {
+                            Button(action: { store.pickAndQueueTemporaryLocalMedia(append: false) }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 10.5))
+                                    Text("添加音乐")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundColor(palette.isLCDMonochrome ? palette.invertedHighlightText : .white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                        .fill(palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            if store.stats.totalTracks > 0 {
+                                Button(action: { store.commandBus.openLibrary() }) {
+                                    Text("打开曲库")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(palette.primaryText)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(palette.cardSurface))
+                                        .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(palette.border, lineWidth: 0.8))
+                                        .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        Text("或直接拖入音频文件 / 文件夹")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(palette.secondaryText.opacity(0.76))
                     }
                 }
+                .padding(.horizontal, 14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 LayoutIsolationBarrier {

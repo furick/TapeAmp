@@ -983,6 +983,14 @@ func runV2Tests() async {
         try await testSkinSwitchPlaybackContinuityGuard()
     }
 
+    await runTest("Hardware Skin Window Morphology & Palette Repaint Guard (Independent Library, Solo Hover Dock, Mini Strip & Queue Repaint)") {
+        try testHardwareWindowMorphologyAndPaletteRepaintGuard()
+    }
+
+    await runTest("Ad-Hoc Temporary Queue & Promote-on-Commit Guard (Zero Folder Pollution, Favorite/Playlist Persist & Restart Queue)") {
+        try testAdHocQueuePromoteOnCommitGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -2769,6 +2777,122 @@ func testSkinSwitchStatePreservationGuard() throws {
     let sessionSrc = try readSource("Sources/TapeAmpApp/SkinEngine/Core/LibrarySessionController.swift")
     try assertTrue(sessionSrc.contains("public func releaseCachedDataForLowMemory()"), "LibrarySessionController must provide low-memory cache release")
     try assertTrue(sessionSrc.contains("public var selectedRemotePath: String?"), "LibraryNavRoute must persist remote directory path in navigation history")
+}
+
+func testHardwareWindowMorphologyAndPaletteRepaintGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    let appSrc = try readSource("Sources/TapeAmpApp/FloatingWindowsAndApp.swift")
+    try assertTrue(appSrc.contains("private var hardwareLibraryWindow: NSWindow?"), "AppDelegate must host an independent resizable hardwareLibraryWindow (⌘L)")
+    try assertTrue(appSrc.contains("private var hardwareDeckHiddenForLibrary: Bool"), "AppDelegate must track Option B single-window Deck <-> Library morph state")
+    try assertTrue(appSrc.contains("openOrFocusHardwareLibraryWindow()"), "AppDelegate must expose openOrFocusHardwareLibraryWindow()")
+    try assertTrue(appSrc.contains("ModernMiniCapsuleView(store: store)"), "MiniPlayerContentView must unify non-Winamp mini mode into the compact horizontal Mini Capsule")
+
+    let libWinSrc = try readSource("Sources/TapeAmpApp/Views/LibraryWindowView.swift")
+    try assertTrue(libWinSrc.contains("if presentation == .modernMainWindow || presentation == .hardwareStandalone"), "LibraryWindowView must embed the 64pt Mini Transport Bar in .hardwareStandalone")
+    if let hdrRange = libWinSrc.range(of: "private var topHeaderView: some View"),
+       let branchRange = libWinSrc.range(of: "} else if presentation == .hardwareStandalone {", range: hdrRange.lowerBound..<libWinSrc.endIndex) {
+        let snippet = String(libWinSrc[branchRange.lowerBound...].prefix(900))
+        try assertTrue(!snippet.contains("SkinSwitcherPopoverView"), "Hardware standalone Library toolbar must NOT expose a redundant Skin Switcher")
+        try assertTrue(snippet.contains("返回播放机"), "Hardware standalone Library toolbar must provide a clear Return-to-Player action")
+    } else {
+        throw TestFailure(message: "Could not locate .hardwareStandalone toolbar branch in LibraryWindowView.swift")
+    }
+
+    let rootSrc = try readSource("Sources/TapeAmpApp/Views/PlayerDeckRootView.swift")
+    try assertTrue(rootSrc.contains("HardwareSoloHoverDock("), "PlayerDeckRootView must mount whole-chassis HardwareSoloHoverDock in Solo Bare Hardware mode")
+
+    let matSrc = try readSource("Sources/TapeAmpApp/Theme/HardwareMaterialKit.swift")
+    try assertTrue(matSrc.contains("public struct HardwareSoloHoverDock: View"), "HardwareMaterialKit must define HardwareSoloHoverDock")
+    try assertTrue(!matSrc.contains("lowerLibraryToolbar"), "HardwareDualBayPeripheralView must NOT weld a 3rd horizontal Library column onto the Companion console")
+    try assertTrue(matSrc.contains(".fixedSize(horizontal: true, vertical: false)"), "HardwareToggleSwitch must enforce fixed horizontal width so 曲库 never truncates to ...")
+    try assertTrue(matSrc.contains(".focusEffectDisabled()"), "Hardware top bezel buttons must disable default blue macOS focus ring")
+
+    let storeSrc = try readSource("Sources/TapeAmpApp/TapeAmpStore.swift")
+    try assertTrue(storeSrc.contains("@Published public var hardwareSubTab: HardwareSubTab = .queue"), "Companion console must default to .queue so empty launch surfaces actionable Drop Zone")
+    try assertTrue(storeSrc.contains("panel.canChooseFiles = true"), "Unified local import panel must allow picking both individual audio files and folders")
+
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(lyricsSrc.contains("lhs.paletteSignature == rhs.paletteSignature"), "PlayQueueRowView & PlayQueueHistoryRowView must include paletteSignature in Equatable == so dark->light skin switches repaint titles")
+    try assertTrue(lyricsSrc.contains("clearPlayQueueWithUndo()"), "PlayQueueDrawerView must route queue clear through clearPlayQueueWithUndo()")
+    try assertTrue(lyricsSrc.contains("restoreLastClearedPlayQueue()"), "PlayQueueDrawerView must offer 1-click restore after clearing the queue")
+    try assertTrue(lyricsSrc.contains("添加音乐（文件 / 文件夹）"), "PlayQueueDrawerView must expose unified file+folder Add Music CTA")
+    try assertTrue(lyricsSrc.contains("if !immersive && store.currentTrack != nil"), "SyncedLyricsView must hide irrelevant lyric offset toolbar when no track is loaded")
+
+    let skinSrc = try readSource("Sources/TapeAmpApp/Theme/SkinSystem.swift")
+    try assertTrue(skinSrc.contains("public static func libraryWindowPalette("), "SkinPalette must provide high-legibility libraryWindowPalette for monochrome LCD skins")
+}
+
+func testAdHocQueuePromoteOnCommitGuard() throws {
+    // 1. Runtime SQLite verification: Promote-on-Commit persists Favorite & Playlist without polluting watched_folders!
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("tapeamp_adhoc_test_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let db = try LibraryDatabase(path: tmpDir.appendingPathComponent("adhoc.sqlite").path)
+    let adHocTrack = TrackRecord(
+        id: "local:/tmp/Downloads/demo_hi_res.flac",
+        originType: .local,
+        sourceId: "adhoc",
+        sourceLabel: "临时播放",
+        filePath: "/tmp/Downloads/demo_hi_res.flac",
+        folderPath: "/tmp/Downloads",
+        title: "Temporary Hi-Res Track",
+        artist: "Test Artist",
+        album: "Downloads Session",
+        duration: 214.0,
+        sampleRate: 96000,
+        bitDepth: 24,
+        channels: 2,
+        format: "FLAC"
+    )
+
+    try assertTrue(!db.trackExists(id: adHocTrack.id), "Ad-hoc track must NOT exist in DB before user commits Favorite/Playlist")
+    try assertTrue(db.listWatchedFolders().isEmpty, "Watched folders must stay empty for ad-hoc temporary playback")
+
+    // User clicks Favorite (♥) -> Promote-on-Commit indexes ONLY this single track, zero watched_folders mutation
+    db.ensureTrackIndexedForCommit(adHocTrack)
+    let isFav = db.toggleFavorite(trackId: adHocTrack.id)
+    try assertTrue(isFav, "toggleFavorite after ensureTrackIndexedForCommit must succeed and return true")
+    try assertTrue(db.listWatchedFolders().isEmpty, "Promoting a single ad-hoc track must NEVER pollute watched_folders")
+
+    let fetched = db.fetchTrack(id: adHocTrack.id)
+    try assertEqual(fetched?.isFavorite, true, "Promoted ad-hoc track must persist isFavorite = true in SQLite")
+    try assertEqual(fetched?.sourceId, "adhoc", "Promoted ad-hoc track must carry sourceId = adhoc")
+
+    // Adding the promoted track to a custom playlist works cleanly
+    let pl = db.createPlaylist(name: "Late Night Picks")
+    db.addTracks([adHocTrack.id], toPlaylist: pl.id)
+    let plTracks = db.fetchPlaylistTracks(playlistId: pl.id)
+    try assertEqual(plTracks.count, 1, "Playlist must contain the promoted ad-hoc track")
+    try assertEqual(plTracks.first?.id, adHocTrack.id)
+
+    // 2. Source contract verification: Frontend vs. Library boundary + Queue session persistence
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    let storeSrc = try readSource("Sources/TapeAmpApp/TapeAmpStore.swift")
+    try assertTrue(storeSrc.contains("public func pickAndQueueTemporaryLocalMedia("), "TapeAmpStore must expose separate frontend temporary media picker")
+    try assertTrue(storeSrc.contains("public func queueTemporaryLocalURLs("), "TapeAmpStore must expose zero-pollution temporary URL queue loader")
+    try assertTrue(storeSrc.contains("public func ensureTracksPromotedForCommit("), "TapeAmpStore must expose Promote-on-Commit helper for playlists")
+    try assertTrue(storeSrc.contains("restorePersistedQueueIfAvailable()"), "TapeAmpStore must restore persisted queue session on launch")
+
+    let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
+    try assertTrue(sharedSrc.contains("松开以加入临时播放列表（不改动曲库）"), "Frontend drop overlay must explicitly state temporary queue without modifying library")
+    try assertTrue(sharedSrc.contains("松开以导入文件夹到永久曲库"), "Library window drop overlay must explicitly state permanent library import")
 }
 
 func testSkinSwitchPlaybackContinuityGuard() async throws {

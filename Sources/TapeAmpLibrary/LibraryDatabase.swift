@@ -878,6 +878,25 @@ public final class LibraryDatabase: @unchecked Sendable {
 
     // MARK: - User Interactions (Favorite, Rating, Play Count, Playlists, Smart Playlists)
 
+    /// Returns true if a track row already exists in the `tracks` table.
+    public func trackExists(id: String) -> Bool {
+        queue.sync {
+            queryScalarInt("SELECT COUNT(*) FROM tracks WHERE id = '\(escapeSQL(id))';") > 0
+        }
+    }
+
+    /// Promote-on-Commit: ensures a single ad-hoc / temporary track exists in `tracks` so favorites,
+    /// ratings, and playlist memberships persist permanently WITHOUT adding its parent folder to `watched_folders`.
+    public func ensureTrackIndexedForCommit(_ track: TrackRecord) {
+        guard !trackExists(id: track.id) else { return }
+        var promoted = track
+        if promoted.originType == .local {
+            promoted.sourceId = "adhoc"
+            promoted.sourceLabel = "单曲收藏"
+        }
+        upsertTracksBatch([promoted])
+    }
+
     public func toggleFavorite(trackId: String) -> Bool {
         queue.sync {
             let cur = queryScalarInt("SELECT is_favorite FROM tracks WHERE id = '\(escapeSQL(trackId))';")

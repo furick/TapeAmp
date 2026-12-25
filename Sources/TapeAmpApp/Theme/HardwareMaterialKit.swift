@@ -691,6 +691,7 @@ public struct HardwareTactileKeycap: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { isHovered = $0 }
     }
 }
@@ -711,6 +712,7 @@ public struct HardwareToggleSwitch: View {
                     .font(.system(size: 11, weight: isOn ? .bold : .semibold))
                     .foregroundColor(isOn ? material.keycapActiveText : material.keycapText)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Circle()
                     .fill(isOn ? material.toggleLedAccent : material.keycapText.opacity(0.24))
                     .frame(width: 5.5, height: 5.5)
@@ -740,6 +742,8 @@ public struct HardwareToggleSwitch: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .focusEffectDisabled()
         .onHover { isHovered = $0 }
     }
 }
@@ -814,6 +818,7 @@ public struct HardwareMicroCircleButton: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { isHovered = $0 }
         .help(helpText)
     }
@@ -939,8 +944,187 @@ public struct GameBoyCartridgeShape: Shape {
     }
 }
 
-/// Hover-revealed minimalist edge pull-tab overlay shown ONLY in Solo Bare Hardware mode.
-/// Invisible (`opacity = 0`) at rest so curved Discman / GBC bare silhouettes stay 100% pure with zero dead width!
+/// Whole-chassis hover-revealed top micro-dock shown ONLY in Solo Bare Hardware mode.
+/// 100% invisible (`opacity = 0`) at rest so bare hardware silhouettes stay pure;
+/// fades in smoothly whenever the pointer hovers anywhere over the chassis (with grace delay so moving to the pill never flickers).
+public struct HardwareSoloHoverDock: View {
+    @ObservedObject public var store: TapeAmpStore
+    public let palette: SkinPalette
+    public let chassisWidth: CGFloat
+    public let isChassisHovered: Bool
+
+    @State private var isDockHovered: Bool = false
+    @State private var showSkinPopover: Bool = false
+
+    private var mat: HardwareMaterialProfile { palette.material }
+    private var isCompactWidth: Bool { chassisWidth < 268 }
+    private var isVisible: Bool { isChassisHovered || isDockHovered || showSkinPopover }
+
+    public init(
+        store: TapeAmpStore,
+        palette: SkinPalette,
+        chassisWidth: CGFloat,
+        isChassisHovered: Bool
+    ) {
+        self.store = store
+        self.palette = palette
+        self.chassisWidth = chassisWidth
+        self.isChassisHovered = isChassisHovered
+    }
+
+    public var body: some View {
+        HStack(spacing: isCompactWidth ? 3 : 5) {
+            // Group 1: Expand Companion & Open Independent Library
+            dockActionPill(
+                icon: "sidebar.right",
+                label: isCompactWidth ? nil : "副屏",
+                isActive: false,
+                helpText: "展开伴随副屏（队列 / 歌词 / 热评）"
+            ) {
+                store.isHardwarePeripheralHidden = false
+            }
+
+            dockActionPill(
+                icon: "books.vertical",
+                label: isCompactWidth ? nil : "曲库",
+                isActive: store.isHardwareLibraryExpanded,
+                helpText: store.isHardwareLibraryExpanded ? "关闭独立曲库窗口 (⌘L)" : "打开独立曲库管理窗口 (⌘L)"
+            ) {
+                store.isHardwareLibraryExpanded.toggle()
+            }
+
+            dockDivider
+
+            // Group 2: Pin on Top, Compact Mini Strip, Skin Switcher
+            dockIconButton(
+                icon: store.isHardwareDeckPinnedOnTop ? "pin.fill" : "pin",
+                isActive: store.isHardwareDeckPinnedOnTop,
+                helpText: store.isHardwareDeckPinnedOnTop ? "取消机身置顶" : "将机身置顶悬浮在其他窗口上方"
+            ) {
+                store.isHardwareDeckPinnedOnTop.toggle()
+            }
+
+            dockIconButton(
+                icon: "rectangle.compress.vertical",
+                isActive: false,
+                helpText: "切换极简横向迷你条 (⌘⇧M)"
+            ) {
+                store.onToggleMiniPlayer?()
+            }
+
+            dockIconButton(
+                icon: "paintpalette",
+                isActive: showSkinPopover,
+                helpText: "切换皮肤外观 (⌘⇧T)"
+            ) {
+                showSkinPopover.toggle()
+            }
+            .popover(isPresented: $showSkinPopover, arrowEdge: .bottom) {
+                SkinSwitcherPopoverView(store: store, palette: palette) {
+                    showSkinPopover = false
+                }
+            }
+
+            dockDivider
+
+            // Group 3: Close Window (keeps audio playing in background)
+            dockIconButton(
+                icon: "xmark",
+                isActive: false,
+                helpText: "关闭窗口（后台继续播放）"
+            ) {
+                store.onCloseMainWindow?()
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(
+            Capsule(style: .continuous)
+                .fill(mat.isShellLight ? Color(hex: "#F5F4F0").opacity(0.95) : Color(hex: "#161922").opacity(0.94))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(mat.isShellLight ? Color.black.opacity(0.14) : Color.white.opacity(0.16), lineWidth: 0.9)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 10, x: 0, y: 4)
+        .opacity(isVisible ? 1.0 : 0.0)
+        .offset(y: isVisible ? 0 : -4)
+        .allowsHitTesting(isVisible)
+        .animation(.easeOut(duration: 0.16), value: isVisible)
+        .onHover { isDockHovered = $0 }
+        .onChange(of: store.librarySkinPopoverToggleToken) { _, _ in
+            if store.activeSkin.isSingleWindowHardware && store.isHardwarePeripheralHidden {
+                showSkinPopover.toggle()
+            }
+        }
+    }
+
+    private var dockDivider: some View {
+        Rectangle()
+            .fill(mat.isShellLight ? Color.black.opacity(0.14) : Color.white.opacity(0.16))
+            .frame(width: 1, height: 14)
+            .padding(.horizontal, 1)
+    }
+
+    private func dockActionPill(
+        icon: String,
+        label: String?,
+        isActive: Bool,
+        helpText: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let fg: Color = isActive
+            ? mat.ledAccent
+            : (mat.isShellLight ? Color(hex: "#1E242B") : Color.white.opacity(0.92))
+        let bg: Color = isActive
+            ? mat.ledAccent.opacity(0.16)
+            : (mat.isShellLight ? Color.black.opacity(0.06) : Color.white.opacity(0.09))
+        return Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                if let label {
+                    Text(label)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .fixedSize()
+                }
+            }
+            .foregroundColor(fg)
+            .padding(.horizontal, label == nil ? 0 : 7)
+            .frame(minWidth: 26, minHeight: 24)
+            .background(Capsule(style: .continuous).fill(bg))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+    }
+
+    private func dockIconButton(
+        icon: String,
+        isActive: Bool,
+        helpText: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let fg: Color = isActive
+            ? mat.ledAccent
+            : (mat.isShellLight ? Color(hex: "#272D35") : Color.white.opacity(0.88))
+        return Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(fg)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(isActive ? mat.ledAccent.opacity(0.16) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+    }
+}
+
+/// Legacy side-edge pull tab retained only for API compatibility.
 public struct HardwareSideEdgePullTab: View {
     public let material: HardwareMaterialProfile
     public let onExpandPeripheral: () -> Void
@@ -949,154 +1133,18 @@ public struct HardwareSideEdgePullTab: View {
 
     public var body: some View {
         Button(action: onExpandPeripheral) {
-            ZStack(alignment: .trailing) {
-                Color.clear
-                    .frame(width: 24, height: 112)
-
-                VStack(spacing: 4) {
-                    Circle()
-                        .fill(material.ledAccent)
-                        .frame(width: 4.5, height: 4.5)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(material.keycapActiveText)
-                }
-                .frame(width: 18, height: 48)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(material.shellBase.opacity(0.95))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(material.seamColor, lineWidth: 0.9)
-                )
-                .shadow(color: .black.opacity(0.26), radius: 5, x: 0, y: 2)
-                .opacity(isHovered ? 0.98 : 0.0)
-                .scaleEffect(isHovered ? 1.0 : 0.88)
-                .padding(.trailing, 2)
-            }
-            .contentShape(Rectangle())
+            Color.clear.frame(width: 1, height: 1)
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.16)) {
-                isHovered = hovering
-            }
-        }
-        .help("展开伴随副屏与曲库控制台 (⌘L)")
-    }
-}
-
-/// AppKit mouse catcher with `mouseDownCanMoveWindow = false` so dragging the corner resize grip inside a
-/// `BorderlessKeyableWindow` (`isMovableByWindowBackground = true`) never gets hijacked by window dragging.
-private final class NonWindowDraggableCornerResizeNSView: NSView {
-    var onDragDelta: ((CGFloat, CGFloat) -> Void)?
-    var onHoverChanged: ((Bool) -> Void)?
-
-    private var trackingAreaRef: NSTrackingArea?
-    private var lastScreenPoint: NSPoint?
-
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let old = trackingAreaRef {
-            removeTrackingArea(old)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .crosshair)
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onHoverChanged?(true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        onHoverChanged?(false)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        lastScreenPoint = NSEvent.mouseLocation
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        let cur = NSEvent.mouseLocation
-        if let prev = lastScreenPoint {
-            let dx = cur.x - prev.x
-            let dy = prev.y - cur.y // moving downward increases height
-            if abs(dx) > 0.25 || abs(dy) > 0.25 {
-                onDragDelta?(dx, dy)
-            }
-        }
-        lastScreenPoint = cur
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        lastScreenPoint = nil
-    }
-}
-
-private struct NonWindowDraggableCornerResizeOverlay: NSViewRepresentable {
-    let onDragDelta: (CGFloat, CGFloat) -> Void
-    let onHoverChanged: (Bool) -> Void
-
-    func makeNSView(context: Context) -> NonWindowDraggableCornerResizeNSView {
-        let v = NonWindowDraggableCornerResizeNSView()
-        v.onDragDelta = onDragDelta
-        v.onHoverChanged = onHoverChanged
-        return v
-    }
-
-    func updateNSView(_ nsView: NonWindowDraggableCornerResizeNSView, context: Context) {
-        nsView.onDragDelta = onDragDelta
-        nsView.onHoverChanged = onHoverChanged
-    }
-}
-
-/// Machined diagonal 3-groove corner resize handle for resizing the expanded Option 2A Library console smoothly.
-public struct HardwareCornerResizeHandle: View {
-    public let material: HardwareMaterialProfile
-    public let onDragDelta: (CGFloat, CGFloat) -> Void
-
-    @State private var isHovered = false
-
-    public var body: some View {
-        Canvas { ctx, size in
-            let col = material.keycapText.opacity(isHovered ? 0.78 : 0.40)
-            for idx in 0..<3 {
-                let offset = CGFloat(idx) * 4.2
-                var p = Path()
-                p.move(to: CGPoint(x: size.width - 3 - offset, y: size.height - 2))
-                p.addLine(to: CGPoint(x: size.width - 2, y: size.height - 3 - offset))
-                ctx.stroke(p, with: .color(col), style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
-            }
-        }
-        .frame(width: 20, height: 20)
-        .overlay(
-            NonWindowDraggableCornerResizeOverlay(
-                onDragDelta: onDragDelta,
-                onHoverChanged: { isHovered = $0 }
-            )
-        )
-        .help("拖拽右下角调整曲库控制台尺寸")
+        .allowsHitTesting(false)
     }
 }
 
 // ============================================================================
-// 5. Option 2A Unified Companion Console (Full-Height Sub-Screen + Horizontal
-//    Dual-Column Wide Library Expansion — Zero Vertical Compression!)
+// 5. Fixed-Width Companion Console (Queue / Lyrics / Comments Sub-Screen)
+//    - Fixed compact width (324pt) — zero horizontal button teleporting!
+//    - Full Library (`⌘L`) opens in its own roomy, resizable native macOS window!
+//    - Grouped, clearly labeled top bezel (`<= 4` control groups, `>= 24-26pt` targets).
 // ============================================================================
 
 public struct HardwareDualBayPeripheralView: View {
@@ -1105,16 +1153,11 @@ public struct HardwareDualBayPeripheralView: View {
     public let palette: SkinPalette
 
     @State private var showSkinPopover: Bool = false
-    @FocusState private var isLibrarySearchFocused: Bool
 
     private var mat: HardwareMaterialProfile { palette.material }
 
     private var commentsPluginID: String? {
         store.primaryCommentsPlugin?.id
-    }
-
-    private var currentVisibleLibraryTracks: [TrackRecord] {
-        session.visibleTracks
     }
 
     @MainActor
@@ -1125,98 +1168,57 @@ public struct HardwareDualBayPeripheralView: View {
     }
 
     public var body: some View {
-        let isLibOpen = store.isHardwareLibraryExpanded
-        let screenW = store.activeHardwareScreenWidth
-        let baseExpanded = store.activeSkin.expandedLibraryPeripheralSize(forScreenWidth: screenW)
-        let expandedTargetW = max(780, baseExpanded.width + store.hardwareLibraryExtraWidth)
-        let expandedTargetH = max(468, baseExpanded.height + store.hardwareLibraryExtraHeight)
         let compactSize = store.activeSkin.compactPeripheralSize
-        let targetW: CGFloat = isLibOpen ? expandedTargetW : compactSize.width
-        let targetH: CGFloat = isLibOpen ? expandedTargetH : compactSize.height
-        let subColW = store.activeSkin.hardwareSubScreenColumnWidth(forScreenWidth: screenW)
 
         VStack(spacing: 0) {
-            // 1. TOP BEZEL: Status LED + Standalone [曲库 ●] Toggle + Console Label (Expanded) + Circular Utility Micro-Icons
-            topUtilityBezel(isLibOpen: isLibOpen)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
+            // 1. TOP BEZEL: Fixed-origin grouped controls (never shifts horizontally!)
+            topUtilityBezel
+                .padding(.horizontal, 11)
+                .padding(.top, 9)
                 .padding(.bottom, 8)
 
-            // 2. FULL-HEIGHT HORIZONTAL DUAL-COLUMN BODY (Zero vertical compression on expand!)
-            HStack(alignment: .top, spacing: 10) {
-                // LEFT COLUMN: Persistent Full-Height Live Sub-Screen (`队列 / 歌词 / 热评`) + 3 Embossed Keycaps
-                VStack(spacing: 8) {
-                    HardwareRecessedScreenWell(material: mat, cornerRadius: 7) {
-                        upperSubScreenContent()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    HStack(spacing: 6) {
-                        HardwareTactileKeycap(
-                            title: "队列",
-                            isActive: store.hardwareSubTab == .queue,
-                            material: mat
-                        ) {
-                            store.hardwareSubTab = .queue
-                        }
-
-                        HardwareTactileKeycap(
-                            title: "歌词",
-                            isActive: store.hardwareSubTab == .lyrics,
-                            material: mat
-                        ) {
-                            store.hardwareSubTab = .lyrics
-                        }
-
-                        if let pid = commentsPluginID {
-                            HardwareTactileKeycap(
-                                title: "热评",
-                                isActive: store.hardwareSubTab == .comments,
-                                material: mat
-                            ) {
-                                store.hardwareSubTab = .comments
-                                store.loadCommentsForCurrentTrack(pluginId: pid)
-                            }
-                        }
-                    }
+            // 2. FULL-HEIGHT SUB-SCREEN (`队列 / 歌词 / 热评`) + 3 Embossed Keycaps
+            VStack(spacing: 8) {
+                HardwareRecessedScreenWell(material: mat, cornerRadius: 7) {
+                    upperSubScreenContent()
                 }
-                .frame(width: isLibOpen ? subColW : nil)
-                .frame(maxWidth: isLibOpen ? subColW : .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // RIGHT COLUMN: Wide Full-Height Library Bay (Unfolds horizontally beside 2pt CNC vertical seam!)
-                if isLibOpen {
-                    // Crisp machined 2pt vertical seam separating companion sub-screen and library workspace
-                    HStack(spacing: 0) {
-                        Rectangle().fill(Color.black.opacity(mat.isShellLight ? 0.16 : 0.45)).frame(width: 1)
-                        Rectangle().fill(mat.shellTopBevel.opacity(0.62)).frame(width: 1)
+                HStack(spacing: 6) {
+                    HardwareTactileKeycap(
+                        title: "队列",
+                        isActive: store.hardwareSubTab == .queue,
+                        material: mat
+                    ) {
+                        store.hardwareSubTab = .queue
                     }
-                    .padding(.vertical, 2)
 
-                    VStack(spacing: 7) {
-                        lowerLibraryToolbar
+                    HardwareTactileKeycap(
+                        title: "歌词",
+                        isActive: store.hardwareSubTab == .lyrics,
+                        material: mat
+                    ) {
+                        store.hardwareSubTab = .lyrics
+                    }
 
-                        HardwareRecessedScreenWell(material: mat, cornerRadius: 8) {
-                            LibraryWindowView(store: store, presentation: .attachedHardwareWing)
+                    if let pid = commentsPluginID {
+                        HardwareTactileKeycap(
+                            title: "热评",
+                            isActive: store.hardwareSubTab == .comments,
+                            material: mat
+                        ) {
+                            store.hardwareSubTab = .comments
+                            store.loadCommentsForCurrentTrack(pluginId: pid)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 11)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 0, maxWidth: targetW, minHeight: 0, maxHeight: targetH, alignment: .topLeading)
+        .frame(minWidth: 0, maxWidth: compactSize.width, minHeight: 0, maxHeight: compactSize.height, alignment: .topLeading)
         .background(HardwareSurfaceBackdrop(material: mat, cornerRadius: 15))
-        .overlay(alignment: .bottomTrailing) {
-            if isLibOpen {
-                HardwareCornerResizeHandle(material: mat) { dx, dy in
-                    store.onHardwareWindowResizeDelta?(dx, dy)
-                }
-                .padding(3)
-            }
-        }
         .shadow(color: .black.opacity(mat.isShellLight ? 0.22 : 0.42), radius: 16, x: 0, y: 9)
         .shadow(color: .black.opacity(0.14), radius: 4, x: 0, y: 2)
         .onChange(of: store.primaryCommentsPlugin?.id) { _, newID in
@@ -1224,58 +1226,30 @@ public struct HardwareDualBayPeripheralView: View {
                 store.hardwareSubTab = .lyrics
             }
         }
-        .onChange(of: store.searchFocusToken) { _, _ in
-            if store.activeSkin.isSingleWindowHardware {
-                if store.isHardwarePeripheralHidden {
-                    store.isHardwarePeripheralHidden = false
-                }
-                if !store.isHardwareLibraryExpanded {
-                    store.isHardwareLibraryExpanded = true
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    isLibrarySearchFocused = true
-                }
-            }
-        }
         .onChange(of: store.librarySkinPopoverToggleToken) { _, _ in
-            if store.activeSkin.isSingleWindowHardware {
+            if store.activeSkin.isSingleWindowHardware && !store.isHardwarePeripheralHidden {
                 showSkinPopover.toggle()
             }
         }
     }
 
-    // MARK: - Top Bezel (LED + [曲库 ●] Toggle + Console Subtitle + Micro Utility Circles)
+    // MARK: - Top Bezel (Fixed-Origin Grouped Controls — Zero Teleporting, Zero Twin Icons)
 
-    private func topUtilityBezel(isLibOpen: Bool) -> some View {
-        HStack(spacing: 6) {
-            // Physical Power / Playback Status LED
-            Circle()
-                .fill(store.playbackState == .playing ? mat.ledAccent : mat.ledAccent.opacity(0.45))
-                .frame(width: 6.5, height: 6.5)
-                .shadow(color: store.playbackState == .playing ? mat.ledAccent.opacity(0.85) : .clear, radius: 4)
-
-            // Standalone [曲库 ●] Hardware Toggle Button
+    private var topUtilityBezel: some View {
+        HStack(spacing: 5) {
+            // Group 1 (Left): Independent Library Window Toggle (`⌘L`) — single indicator LED inside switch
             HardwareToggleSwitch(
                 title: "曲库",
-                isOn: isLibOpen,
+                isOn: store.isHardwareLibraryExpanded,
                 material: mat
             ) {
                 store.isHardwareLibraryExpanded.toggle()
             }
-            .help(isLibOpen ? "收起右侧宽幅曲库工作台 (⌘L)" : "向右展开宽幅曲库工作台 (⌘L)")
-
-            if isLibOpen {
-                Text(SkinRegistry.shared.descriptor(for: store.activeSkin).consoleLabel(store: store))
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(1.1)
-                    .foregroundColor(mat.keycapText.opacity(0.68))
-                    .lineLimit(1)
-                    .padding(.leading, 4)
-            }
+            .help(store.isHardwareLibraryExpanded ? "关闭曲库返回播放机 (⌘L)" : "打开完整曲库管理 (⌘L)")
 
             Spacer(minLength: 4)
 
-            // Distinct small circular utility icon buttons (Heart, Desktop Lyrics, Skin, Mini, Collapse-to-Solo, |, Min, Close)
+            // Group 2 (Song & Lyrics · 2 items)
             HStack(spacing: 4) {
                 let isFav = store.currentTrack?.isFavorite == true
                 HardwareMicroCircleButton(
@@ -1283,7 +1257,7 @@ public struct HardwareDualBayPeripheralView: View {
                     isActive: isFav,
                     activeColor: Color(hex: "#E11D48"),
                     material: mat,
-                    diameter: 21,
+                    diameter: 24,
                     helpText: isFav ? "取消红心收藏" : "红心收藏当前歌曲"
                 ) {
                     if let cur = store.currentTrack {
@@ -1296,18 +1270,23 @@ public struct HardwareDualBayPeripheralView: View {
                     isActive: store.showDesktopLyrics,
                     activeColor: mat.ledAccent,
                     material: mat,
-                    diameter: 21,
+                    diameter: 24,
                     helpText: store.showDesktopLyrics ? "关闭桌面悬浮歌词" : "开启桌面悬浮歌词"
                 ) {
                     store.showDesktopLyrics.toggle()
                 }
+            }
 
+            bezelDivider
+
+            // Group 3 (Skin, More/Mini/Import Menu, Clear Collapse-to-Solo Pill · 3 items)
+            HStack(spacing: 4) {
                 HardwareMicroCircleButton(
                     systemName: "paintpalette",
                     isActive: showSkinPopover,
                     activeColor: mat.ledAccent,
                     material: mat,
-                    diameter: 21,
+                    diameter: 24,
                     helpText: "切换皮肤外观与同系列机型 (⌘⇧T)"
                 ) {
                     showSkinPopover.toggle()
@@ -1319,33 +1298,110 @@ public struct HardwareDualBayPeripheralView: View {
                     }
                 }
 
-                HardwareMicroCircleButton(
-                    systemName: "pip",
-                    material: mat,
-                    diameter: 21,
-                    helpText: "切换迷你模式 (⌘⇧M)"
-                ) {
-                    store.onToggleMiniPlayer?()
-                }
+                Menu {
+                    Button {
+                        store.onToggleMiniPlayer?()
+                    } label: {
+                        Label("极简横向迷你条 (⌘⇧M)", systemImage: "rectangle.compress.vertical")
+                    }
 
-                HardwareMicroCircleButton(
-                    systemName: "sidebar.right",
-                    material: mat,
-                    diameter: 21,
-                    helpText: "收起右侧伴随副屏，切入极简纯裸机态"
-                ) {
+                    Toggle(isOn: $store.isHardwareDeckPinnedOnTop) {
+                        Label("机身始终置顶", systemImage: "pin")
+                    }
+
+                    Divider()
+
+                    Button {
+                        store.pickAndQueueTemporaryLocalMedia(append: false)
+                    } label: {
+                        Label("添加音乐（临时播放）…", systemImage: "music.note.list")
+                    }
+
+                    Button {
+                        store.pickAndImportLocalFolder()
+                    } label: {
+                        Label("导入目录到永久曲库… (⌘O)", systemImage: "folder.badge.plus")
+                    }
+
+                    Button {
+                        store.showAddRemoteSourceSheet = true
+                    } label: {
+                        Label("添加 NAS / 网盘音源…", systemImage: "externaldrive.connected.to.line.below")
+                    }
+
+                    Divider()
+
+                    Button {
+                        store.showAudioSettingsSheet = true
+                    } label: {
+                        Label("均衡器与音频设置… (⌘,)", systemImage: "slider.horizontal.3")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(store.isHardwareDeckPinnedOnTop ? mat.ledAccent : mat.keycapText.opacity(0.86))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .focusEffectDisabled()
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(store.isHardwareDeckPinnedOnTop ? mat.keycapActiveBg : mat.keycapBg)
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [mat.shellTopBevel.opacity(0.8), mat.keycapBorder],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.9
+                        )
+                )
+                .shadow(color: Color.black.opacity(0.14), radius: 1.2, y: 0.9)
+                .help("迷你条、置顶、添加音乐与均衡器")
+
+                Button(action: {
                     store.isHardwarePeripheralHidden = true
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left.to.line")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("裸机")
+                            .font(.system(size: 10, weight: .semibold))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundColor(mat.keycapActiveText)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(mat.keycapBg)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(mat.keycapBorder, lineWidth: 0.9)
+                    )
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .focusEffectDisabled()
+                .help("收起伴随副屏，切入纯裸机态（鼠标移入机身顶部可随时还原）")
+            }
 
-                Rectangle()
-                    .fill(mat.seamColor)
-                    .frame(width: 1, height: 12)
-                    .padding(.horizontal, 1)
+            bezelDivider
 
+            // Group 4 (Window Controls · 2 items)
+            HStack(spacing: 3) {
                 HardwareMicroCircleButton(
                     systemName: "minus",
                     material: mat,
-                    diameter: 18,
+                    diameter: 20,
                     helpText: "最小化窗口"
                 ) {
                     store.onMinimizeMainWindow?()
@@ -1354,7 +1410,7 @@ public struct HardwareDualBayPeripheralView: View {
                 HardwareMicroCircleButton(
                     systemName: "xmark",
                     material: mat,
-                    diameter: 18,
+                    diameter: 20,
                     helpText: "关闭窗口（后台继续播放）"
                 ) {
                     store.onCloseMainWindow?()
@@ -1363,7 +1419,14 @@ public struct HardwareDualBayPeripheralView: View {
         }
     }
 
-    // MARK: - Persistent Full-Height Left Sub-Screen Content (NEVER Crushed!)
+    private var bezelDivider: some View {
+        Rectangle()
+            .fill(mat.seamColor)
+            .frame(width: 1, height: 13)
+            .padding(.horizontal, 1)
+    }
+
+    // MARK: - Persistent Full-Height Sub-Screen Content
 
     @ViewBuilder
     private func upperSubScreenContent() -> some View {
@@ -1379,107 +1442,5 @@ public struct HardwareDualBayPeripheralView: View {
                 SyncedLyricsView(store: store, palette: palette, immersive: false, compactDualBay: false)
             }
         }
-    }
-
-    // MARK: - Lower Library Bay Molded Search / Filter / Scrape Bar
-
-    private var lowerLibraryToolbar: some View {
-        HStack(spacing: 7) {
-            // Recessed Hardware Search Slot
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(mat.keycapText.opacity(0.75))
-                TextField("搜索歌曲、歌手、专辑…", text: $store.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(mat.keycapActiveText)
-                    .focused($isLibrarySearchFocused)
-                    .onChange(of: store.searchQuery) { _, _ in
-                        store.reloadTracksForCurrentDestination()
-                    }
-                if !store.searchQuery.isEmpty {
-                    Button(action: {
-                        store.searchQuery = ""
-                        store.reloadTracksForCurrentDestination()
-                    }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(mat.keycapText.opacity(0.65))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 25)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(mat.isShellLight ? Color.black.opacity(0.065) : Color.black.opacity(0.28))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(mat.seamColor, lineWidth: 0.8)
-            )
-
-            // Filter & Sort Hardware Keycap
-            Button(action: {
-                store.showFilterPopover.toggle()
-                showSkinPopover = false
-            }) {
-                HStack(spacing: 4) {
-                    if store.libraryFilter.hasActiveFilters {
-                        Circle().fill(mat.ledAccent).frame(width: 5, height: 5)
-                    }
-                    Text("筛选")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(mat.keycapActiveText)
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 25)
-                .background(RoundedRectangle(cornerRadius: 6).fill(mat.keycapBg))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(mat.keycapBorder, lineWidth: 0.9))
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .popover(isPresented: $store.showFilterPopover, arrowEdge: .bottom) {
-                LibraryFilterPopoverView(store: store, palette: palette)
-            }
-            .help("筛选与排序")
-
-            // Unified Scrape Hardware Keycap
-            Button(action: triggerHardwareLibraryScrape) {
-                HStack(spacing: 4) {
-                    Image(systemName: "tag")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("刮削")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundColor(mat.keycapActiveText)
-                .padding(.horizontal, 9)
-                .frame(height: 25)
-                .background(RoundedRectangle(cornerRadius: 6).fill(mat.keycapBg))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(mat.keycapBorder, lineWidth: 0.9))
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .disabled(currentVisibleLibraryTracks.isEmpty && store.selectedTrackIDs.isEmpty)
-            .help("编辑标签与在线刮削（已选曲目优先，未选处理当前列表）")
-
-            // Add Local Folder Micro Key
-            Button(action: { store.pickAndImportLocalFolder() }) {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(mat.keycapActiveText)
-                    .frame(width: 26, height: 25)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(mat.keycapBg))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(mat.keycapBorder, lineWidth: 0.9))
-            }
-            .buttonStyle(.plain)
-            .help("添加本地音乐目录")
-        }
-    }
-
-    private func triggerHardwareLibraryScrape() {
-        session.scrapeVisibleTracks()
     }
 }

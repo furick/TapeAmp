@@ -180,13 +180,15 @@ private struct HostingWindowFinder: NSViewRepresentable {
 
 public struct TapeAmpGlobalModalsModifier: ViewModifier {
     @ObservedObject var store: TapeAmpStore
+    public var dropIntoLibrary: Bool = false
     @ObservedObject private var registry = GlobalModalHostRegistry.shared
 
     @State private var hostID = UUID()
     @State private var isDropTargeted = false
 
-    public init(store: TapeAmpStore) {
+    public init(store: TapeAmpStore, dropIntoLibrary: Bool = false) {
         self.store = store
+        self.dropIntoLibrary = dropIntoLibrary
     }
 
     private var accentColor: Color {
@@ -250,10 +252,10 @@ public struct TapeAmpGlobalModalsModifier: ViewModifier {
                 .background(accentColor.opacity(0.10))
                 .overlay(
                     VStack(spacing: 8) {
-                        Image(systemName: "folder.badge.plus")
+                        Image(systemName: dropIntoLibrary ? "folder.badge.plus" : "music.note.list")
                             .font(.system(size: 36))
                             .foregroundColor(accentColor)
-                        Text("松开以添加音乐文件夹或立即播放")
+                        Text(dropIntoLibrary ? "松开以导入文件夹到永久曲库" : "松开以加入临时播放列表（不改动曲库）")
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 12)
@@ -282,7 +284,7 @@ public struct TapeAmpGlobalModalsModifier: ViewModifier {
             }
         }
         group.notify(queue: .main) {
-            store.handleDroppedURLs(collected)
+            store.handleDroppedURLs(collected, intoLibrary: dropIntoLibrary)
         }
         return true
     }

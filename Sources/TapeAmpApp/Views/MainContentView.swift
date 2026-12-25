@@ -458,6 +458,7 @@ public struct AddToPlaylistSheet: View {
             } else {
                 List(store.playlists) { pl in
                     Button(action: {
+                        store.ensureTracksPromotedForCommit(trackIDs: trackIDs)
                         store.database.addTracks(trackIDs, toPlaylist: pl.id)
                         store.refreshLibraryState()
                         store.clearTrackSelection()
@@ -484,6 +485,7 @@ public struct AddToPlaylistSheet: View {
                 Button("新建并加入") {
                     let n = quickName.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !n.isEmpty else { return }
+                    store.ensureTracksPromotedForCommit(trackIDs: trackIDs)
                     let pl = store.database.createPlaylist(name: n)
                     store.database.addTracks(trackIDs, toPlaylist: pl.id)
                     store.refreshLibraryState()

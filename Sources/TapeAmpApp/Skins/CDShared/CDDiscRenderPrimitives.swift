@@ -971,17 +971,19 @@ public struct CDDeckMicroControlDock: View {
                     .help("循环模式：\(bus.repeatMode.rawValue)")
                 }
 
-                // Favorite heart
-                Button(action: { bus.toggleFavorite() }) {
-                    Image(systemName: bus.isCurrentTrackFavorite ? "heart.fill" : "heart")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(bus.isCurrentTrackFavorite ? Color(hex: "#f43f5e") : material.keycapText.opacity(0.78))
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
+                // Favorite heart (only shown in Solo Bare Hardware mode to avoid duplicating the Companion top bezel!)
+                if store.isHardwarePeripheralHidden {
+                    Button(action: { bus.toggleFavorite() }) {
+                        Image(systemName: bus.isCurrentTrackFavorite ? "heart.fill" : "heart")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(bus.isCurrentTrackFavorite ? Color(hex: "#f43f5e") : material.keycapText.opacity(0.78))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(bus.currentTrack == nil)
+                    .help(bus.isCurrentTrackFavorite ? "取消红心收藏" : "红心收藏")
                 }
-                .buttonStyle(.plain)
-                .disabled(bus.currentTrack == nil)
-                .help(bus.isCurrentTrackFavorite ? "取消红心收藏" : "红心收藏")
 
                 // Compact EQ / DAC Icon Button
                 Button(action: { bus.openEQ() }) {
@@ -1012,12 +1014,14 @@ public struct CDDeckMicroControlDock: View {
                 .buttonStyle(.plain)
                 .help(bus.isEQEnabled ? "均衡器：\(store.activeEQShortLabel)（点击设置）" : "均衡器与高解析 DAC 设置")
 
-                // Desktop lyrics toggle ([词])
-                CDDesktopLyricsButton(
-                    store: store,
-                    accent: accentColor,
-                    secondaryText: material.keycapText
-                )
+                // Desktop lyrics toggle ([词]) — shown only in Solo mode to prevent duplication beside Companion bezel
+                if store.isHardwarePeripheralHidden {
+                    CDDesktopLyricsButton(
+                        store: store,
+                        accent: accentColor,
+                        secondaryText: material.keycapText
+                    )
+                }
 
                 Spacer(minLength: 4)
 

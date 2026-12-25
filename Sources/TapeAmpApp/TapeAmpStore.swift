@@ -146,8 +146,22 @@ public final class TapeAmpStore: ObservableObject {
             }
         }
     }
-    @Published public var playQueue: [TrackRecord] = []
-    @Published public var queueIndex: Int = -1
+    @Published public var playQueue: [TrackRecord] = [] {
+        didSet {
+            if !isRestoringPersistedQueue {
+                schedulePersistPlayQueue()
+            }
+        }
+    }
+    @Published public var queueIndex: Int = -1 {
+        didSet {
+            if !isRestoringPersistedQueue {
+                schedulePersistPlayQueue()
+            }
+        }
+    }
+    private var isRestoringPersistedQueue: Bool = false
+    private var persistQueueTask: Task<Void, Never>?
     @Published public var statusBanner: String?
 
     // Audio Device & DSP Published State
@@ -317,38 +331,30 @@ public final class TapeAmpStore: ObservableObject {
             UserDefaults.standard.set(libraryAppearance.rawValue, forKey: "com.tapeamp.libraryAppearance")
         }
     }
-    /// Controls the toggleable right-side Library bay on the Option 2A hardware companion console.
+    /// Controls the independent resizable macOS Library window (`⌘L`) for hardware skins.
     @Published public var isHardwareLibraryExpanded: Bool = false {
         didSet {
             guard isHardwareLibraryExpanded != oldValue else { return }
-            if isHardwareLibraryExpanded && isHardwarePeripheralHidden {
-                suppressNextHardwareLayoutCallback = true
-                isHardwarePeripheralHidden = false
-            }
             if activeSkin.isSingleWindowHardware {
                 isLibraryWindowVisible = isHardwareLibraryExpanded
             }
-            // Resize NSWindow atomically FIRST before hydrating library state so SwiftUI never overflows old frame!
+            if isHardwareLibraryExpanded {
+                prepareLibraryWindowForDisplay()
+            }
             if !suppressNextHardwareLayoutCallback {
                 onHardwareLibraryExpandedChanged?(isHardwareLibraryExpanded)
             } else {
                 suppressNextHardwareLayoutCallback = false
             }
-            if isHardwareLibraryExpanded {
-                prepareLibraryWindowForDisplay()
-            }
         }
     }
-    /// Active live sub-screen tab on the persistent left sub-screen (`[队列] [歌词] [热评]`).
-    @Published public var hardwareSubTab: HardwareSubTab = .lyrics
-    /// Optional collapse into pure Solo Bare Hardware floating directly on the desktop wallpaper.
+    /// Active live sub-screen tab on the companion console (`[队列] [歌词] [热评]`).
+    /// Defaults to `.queue` (VOX / Pine / TTPlayer pattern) so empty/first launch lands on the actionable Drop Zone.
+    @Published public var hardwareSubTab: HardwareSubTab = .queue
+    /// Collapse into pure Solo Bare Hardware floating directly on the desktop wallpaper.
     @Published public var isHardwarePeripheralHidden: Bool = false {
         didSet {
             guard isHardwarePeripheralHidden != oldValue else { return }
-            if isHardwarePeripheralHidden && isHardwareLibraryExpanded {
-                suppressNextHardwareLayoutCallback = true
-                isHardwareLibraryExpanded = false
-            }
             if !suppressNextHardwareLayoutCallback {
                 onHardwareDockLayoutChanged?()
             } else {
@@ -356,6 +362,17 @@ public final class TapeAmpStore: ObservableObject {
             }
         }
     }
+    /// Optional Always-on-Top pin for Solo / Hardware deck window (replaces redundant scaled-hardware Mini mode).
+    @Published public var isHardwareDeckPinnedOnTop: Bool = UserDefaults.standard.bool(forKey: "com.tapeamp.hwDeckPinnedOnTop") {
+        didSet {
+            guard isHardwareDeckPinnedOnTop != oldValue else { return }
+            UserDefaults.standard.set(isHardwareDeckPinnedOnTop, forKey: "com.tapeamp.hwDeckPinnedOnTop")
+            onHardwarePinnedOnTopChanged?(isHardwareDeckPinnedOnTop)
+        }
+    }
+    /// Snapshot of the last cleared play queue so accidental clears can be undone in one click.
+    @Published public var lastClearedPlayQueue: [TrackRecord] = []
+    private var lastClearedQueueIndex: Int = -1
     private var suppressNextHardwareLayoutCallback: Bool = false
     /// User-resized extra width/height on the expanded Option C Library peripheral (persisted across sessions).
     @Published public var hardwareLibraryExtraWidth: CGFloat = CGFloat(UserDefaults.standard.double(forKey: "com.tapeamp.hwLibExtraW.v2")) {
@@ -483,6 +500,7 @@ public final class TapeAmpStore: ObservableObject {
     public var onFocusPlayerWindow: (() -> Void)?
     public var onHardwareLibraryExpandedChanged: ((Bool) -> Void)?
     public var onHardwareDockLayoutChanged: (() -> Void)?
+    public var onHardwarePinnedOnTopChanged: ((Bool) -> Void)?
     public var onHardwareWindowResizeDelta: ((CGFloat, CGFloat) -> Void)?
     public var onMinimizeMainWindow: (() -> Void)?
     public var onCloseMainWindow: (() -> Void)?
@@ -717,6 +735,9 @@ public final class TapeAmpStore: ObservableObject {
         Task {
             await self.probeAllRemoteSources()
         }
+
+        // Restore last active play queue session (Foobar2000 / Winamp style — paused, zero auto-play)
+        restorePersistedQueueIfAvailable()
 
         // Re-sync volume whenever TapeAmp returns to foreground (e.g. after sleep/wake or Control Center changes)
         self.appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
@@ -1493,24 +1514,26 @@ public final class TapeAmpStore: ObservableObject {
         return true
     }
 
-    // MARK: - Local Folder Import & Drag-Drop
+    // MARK: - Permanent Library Import vs. Ad-Hoc Temporary Play Queue
 
     public func importLocalFolders(_ paths: [String]) async {
         let count = await scanner.scanLocalFolders(paths)
         watchedFolders = database.listWatchedFolders()
         scanner.startWatching(folders: watchedFolders)
         if count > 0 {
-            showTemporaryBanner("已导入 \(count) 首曲目")
+            showTemporaryBanner("已导入 \(count) 首曲目至永久曲库")
         }
         refreshLibraryState()
     }
 
+    /// Permanent Library Folder Import (used inside Library window & File menu).
     public func pickAndImportLocalFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "导入音乐文件夹"
+        panel.prompt = "导入到曲库"
+        panel.message = "选择本地音乐文件夹加入永久曲库监控"
         if panel.runModal() == .OK {
             let paths = panel.urls.map(\.path)
             guard !paths.isEmpty else { return }
@@ -1520,6 +1543,29 @@ public final class TapeAmpStore: ObservableObject {
                     self.destination = .localFolder(first)
                 }
             }
+        }
+    }
+
+    /// Frontend Ad-Hoc Media Picker: picks individual audio files OR folders into the temporary play queue
+    /// WITHOUT modifying permanent `watchedFolders` in Library.
+    public func pickAndQueueTemporaryLocalMedia(append: Bool = false) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = append ? "追加到列表" : "加入播放列表"
+        panel.message = "选择音频文件或文件夹加入临时播放列表（不改动曲库；红心收藏将自动保留）"
+        var allowed: [UTType] = [.folder, .audio]
+        for ext in ["flac", "ape", "wv", "dsf", "dff", "cue", "ogg", "opus", "alac", "m4a", "wav", "aiff", "aif", "mp3"] {
+            if let ut = UTType(filenameExtension: ext), !allowed.contains(ut) {
+                allowed.append(ut)
+            }
+        }
+        panel.allowedContentTypes = allowed
+        if panel.runModal() == .OK {
+            let urls = panel.urls
+            guard !urls.isEmpty else { return }
+            queueTemporaryLocalURLs(urls, append: append, autoPlay: !append || playQueue.isEmpty)
         }
     }
 
@@ -1536,9 +1582,32 @@ public final class TapeAmpStore: ObservableObject {
         showTemporaryBanner("已从曲库移除「\(folderName)」")
     }
 
-    public func handleDroppedURLs(_ urls: [URL]) {
+    /// Explicitly promotes a local folder from a temporary queue track into permanent watched Library folders.
+    public func promoteFolderToLibrary(_ folderPath: String) {
+        guard !folderPath.isEmpty else { return }
+        Task {
+            await self.importLocalFolders([folderPath])
+            self.destination = .localFolder(folderPath)
+        }
+    }
+
+    public func isLocalFolderWatched(_ folderPath: String) -> Bool {
+        watchedFolders.contains { watched in
+            folderPath == watched || folderPath.hasPrefix(watched.hasSuffix("/") ? watched : watched + "/")
+        }
+    }
+
+    public func handleDroppedURLs(_ urls: [URL], intoLibrary: Bool = false) {
+        guard !urls.isEmpty else { return }
+        if !intoLibrary {
+            queueTemporaryLocalURLs(urls, append: false, autoPlay: true)
+            return
+        }
+
+        // Dropped inside Library window: directories import permanently into watchedFolders;
+        // loose audio files play in temporary queue without polluting watchedFolders.
         var dirs: [String] = []
-        var singleFiles: [URL] = []
+        var looseFiles: [URL] = []
         let fm = FileManager.default
         for u in urls {
             var isDir: ObjCBool = false
@@ -1546,33 +1615,191 @@ public final class TapeAmpStore: ObservableObject {
                 if isDir.boolValue {
                     dirs.append(u.path)
                 } else if RemoteEntry.supportedAudioExtensions.contains(u.pathExtension.lowercased()) {
-                    singleFiles.append(u)
+                    looseFiles.append(u)
                 }
             }
         }
         if !dirs.isEmpty {
-            Task { await importLocalFolders(dirs) }
+            Task {
+                await self.importLocalFolders(dirs)
+                if let first = dirs.first {
+                    self.destination = .localFolder(first)
+                }
+            }
         }
-        if let first = singleFiles.first {
-            let meta = NativeTagReaderWriter.readLocal(path: first.path, includeArtwork: false)
-            let tempTrack = TrackRecord(
-                id: "local:\(first.path)",
-                filePath: first.path,
-                folderPath: first.deletingLastPathComponent().path,
-                title: meta.title,
-                artist: meta.artist,
-                album: meta.album,
-                duration: meta.duration,
-                sampleRate: meta.sampleRate > 0 ? meta.sampleRate : 44100,
-                bitDepth: meta.bitDepth > 0 ? meta.bitDepth : 16,
-                channels: meta.channels > 0 ? meta.channels : 2,
-                format: meta.formatName,
-                embeddedLyrics: meta.lyrics,
-                hasArtwork: true,
-                artworkKey: ArtworkCache.makeKey(for: first.path)
-            )
-            playTrack(tempTrack, inQueue: [tempTrack])
+        if !looseFiles.isEmpty {
+            queueTemporaryLocalURLs(looseFiles, append: false, autoPlay: dirs.isEmpty)
         }
+    }
+
+    /// Synchronous directory & audio file collector safe to call from `Task.detached` without Swift 6 async-iterator warnings.
+    private nonisolated static func collectAudioFilePaths(from urls: [URL]) -> [String] {
+        let fm = FileManager.default
+        var audioPaths: [String] = []
+        var seenPaths: Set<String> = []
+
+        func appendIfAudio(_ path: String) {
+            let ext = (path as NSString).pathExtension.lowercased()
+            guard RemoteEntry.supportedAudioExtensions.contains(ext), ext != "cue" else { return }
+            if seenPaths.insert(path).inserted {
+                audioPaths.append(path)
+            }
+        }
+
+        for u in urls {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                var folderFiles: [String] = []
+                if let enumerator = fm.enumerator(
+                    at: u,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) {
+                    while let fileURL = enumerator.nextObject() as? URL {
+                        if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                            folderFiles.append(fileURL.path)
+                        }
+                    }
+                }
+                folderFiles.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+                for p in folderFiles { appendIfAudio(p) }
+            } else {
+                appendIfAudio(u.path)
+            }
+        }
+        return audioPaths
+    }
+
+    /// Recursively loads local audio files & folders strictly into the active temporary play queue
+    /// (zero writes to `watchedFolders` or `tracks`; reuses existing DB metadata/favorites if already indexed).
+    public func queueTemporaryLocalURLs(_ urls: [URL], append: Bool = false, autoPlay: Bool = true) {
+        let db = self.database
+        Task.detached(priority: .userInitiated) {
+            let audioPaths = Self.collectAudioFilePaths(from: urls)
+            guard !audioPaths.isEmpty else { return }
+
+            let loaded: [TrackRecord] = audioPaths.map { path in
+                let trackID = "local:\(path)"
+                if let existing = db.fetchTrack(id: trackID) {
+                    return existing
+                }
+                let meta = NativeTagReaderWriter.readLocal(path: path, includeArtwork: false)
+                return TrackRecord(
+                    id: trackID,
+                    originType: .local,
+                    sourceId: "adhoc",
+                    sourceLabel: "临时播放",
+                    filePath: path,
+                    folderPath: (path as NSString).deletingLastPathComponent,
+                    title: meta.title,
+                    artist: meta.artist,
+                    album: meta.album,
+                    duration: meta.duration,
+                    sampleRate: meta.sampleRate > 0 ? meta.sampleRate : 44100,
+                    bitDepth: meta.bitDepth > 0 ? meta.bitDepth : 16,
+                    channels: meta.channels > 0 ? meta.channels : 2,
+                    format: meta.formatName,
+                    embeddedLyrics: meta.lyrics,
+                    hasArtwork: true,
+                    artworkKey: ArtworkCache.makeKey(for: path)
+                )
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self, !loaded.isEmpty else { return }
+                if append && !self.playQueue.isEmpty {
+                    let existingIDs = Set(self.playQueue.map(\.id))
+                    let fresh = loaded.filter { !existingIDs.contains($0.id) }
+                    if !fresh.isEmpty {
+                        self.playQueue.append(contentsOf: fresh)
+                        self.showTemporaryBanner("已追加 \(fresh.count) 首至临时播放列表")
+                    }
+                    if autoPlay, self.currentTrack == nil, let first = loaded.first {
+                        self.playTrack(first, inQueue: self.playQueue)
+                    }
+                } else {
+                    if autoPlay, let first = loaded.first {
+                        self.playTrack(first, inQueue: loaded)
+                    } else {
+                        self.playQueue = loaded
+                        self.queueIndex = 0
+                    }
+                    self.showTemporaryBanner("已加入临时播放列表（\(loaded.count) 首 · 不改动曲库）")
+                }
+            }
+        }
+    }
+
+    // MARK: - Lightweight Play Queue Session Persistence (Foobar2000 / Winamp Model)
+
+    private struct PersistedQueueSession: Codable {
+        var version: Int = 1
+        var queueIndex: Int
+        var tracks: [TrackRecord]
+    }
+
+    private static var persistedQueueFileURL: URL {
+        let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = appSup.appendingPathComponent("TapeAmp", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("last_queue.json")
+    }
+
+    private func schedulePersistPlayQueue() {
+        persistQueueTask?.cancel()
+        let snapshotTracks = Array(playQueue.prefix(2000)).map { t -> TrackRecord in
+            var copy = t
+            copy.embeddedLyrics = "" // Keep persisted queue JSON featherweight
+            return copy
+        }
+        let snapshotIndex = queueIndex
+        let destURL = Self.persistedQueueFileURL
+        persistQueueTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            if snapshotTracks.isEmpty {
+                try? FileManager.default.removeItem(at: destURL)
+                return
+            }
+            let payload = PersistedQueueSession(version: 1, queueIndex: snapshotIndex, tracks: snapshotTracks)
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: destURL, options: .atomic)
+            }
+        }
+    }
+
+    private func restorePersistedQueueIfAvailable() {
+        let url = Self.persistedQueueFileURL
+        guard let data = try? Data(contentsOf: url),
+              let session = try? JSONDecoder().decode(PersistedQueueSession.self, from: data),
+              !session.tracks.isEmpty else {
+            return
+        }
+        let fm = FileManager.default
+        var restored: [TrackRecord] = []
+        restored.reserveCapacity(session.tracks.count)
+        for t in session.tracks {
+            if t.originType == .local && !fm.fileExists(atPath: t.filePath) {
+                continue
+            }
+            if let fresh = database.fetchTrack(id: t.id) {
+                restored.append(fresh)
+            } else {
+                restored.append(t)
+            }
+        }
+        guard !restored.isEmpty else { return }
+        isRestoringPersistedQueue = true
+        self.playQueue = restored
+        let safeIdx = max(0, min(session.queueIndex, restored.count - 1))
+        self.queueIndex = safeIdx
+        let track = restored[safeIdx]
+        self.currentTrack = track
+        loadArtworkForCurrentTrack(track)
+        loadLyrics(for: track)
+        isRestoringPersistedQueue = false
     }
 
     // MARK: - Playback Queue & Walkman Tape Coordination
@@ -2022,7 +2249,21 @@ public final class TapeAmpStore: ObservableObject {
         }
     }
 
+    /// Promote-on-Commit: guarantees any ad-hoc / temporary track IDs being favorited or added to a playlist
+    /// are indexed as single tracks (`sourceId = "adhoc"`) in SQLite without polluting `watchedFolders`.
+    public func ensureTracksPromotedForCommit(trackIDs: [String]) {
+        for tid in trackIDs where !database.trackExists(id: tid) {
+            if let t = playQueue.first(where: { $0.id == tid })
+                ?? (currentTrack?.id == tid ? currentTrack : nil) {
+                database.ensureTrackIndexedForCommit(t)
+            }
+        }
+    }
+
     public func toggleFavorite(for track: TrackRecord) {
+        // Promote-on-Commit: if this track came from an ad-hoc temporary queue, persist ONLY this single track
+        // in SQLite so its Favorite never vanishes, while keeping permanent `watchedFolders` 100% clean.
+        database.ensureTrackIndexedForCommit(track)
         let newFav = database.toggleFavorite(trackId: track.id)
         if currentTrack?.id == track.id {
             currentTrack?.isFavorite = newFav
@@ -2051,6 +2292,7 @@ public final class TapeAmpStore: ObservableObject {
     }
 
     public func setRating(for track: TrackRecord, rating: Int) {
+        database.ensureTrackIndexedForCommit(track)
         database.setRating(trackId: track.id, rating: rating)
         if currentTrack?.id == track.id {
             currentTrack?.rating = rating
@@ -2761,6 +3003,24 @@ public final class TapeAmpStore: ObservableObject {
     public func isTrackPrefixCached(_ track: TrackRecord) -> Bool {
         guard track.originType == .remote else { return true }
         return streamCache.hasCachedPrefix(sourceId: track.id, minChunks: 1)
+    }
+
+    public func clearPlayQueueWithUndo() {
+        guard !playQueue.isEmpty else { return }
+        lastClearedPlayQueue = playQueue
+        lastClearedQueueIndex = queueIndex
+        playQueue = []
+        queueIndex = -1
+        showTemporaryBanner("已清空播放队列（可在空列表撤销恢复）")
+    }
+
+    public func restoreLastClearedPlayQueue() {
+        guard !lastClearedPlayQueue.isEmpty else { return }
+        playQueue = lastClearedPlayQueue
+        queueIndex = min(lastClearedQueueIndex, max(-1, playQueue.count - 1))
+        lastClearedPlayQueue = []
+        lastClearedQueueIndex = -1
+        showTemporaryBanner("已恢复播放队列（\(playQueue.count) 首）")
     }
 
     public func showTemporaryBanner(_ msg: String) {

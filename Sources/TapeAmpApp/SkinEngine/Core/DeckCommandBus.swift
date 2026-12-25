@@ -156,29 +156,20 @@ public struct DeckCommandBus {
 
     public func openSkinSwitcher() {
         store.showFilterPopover = false
-        if store.activeSkin.isSingleWindowHardware {
-            if store.isHardwarePeripheralHidden {
-                store.isHardwarePeripheralHidden = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    store.librarySkinPopoverToggleToken &+= 1
-                }
-            } else {
-                store.librarySkinPopoverToggleToken &+= 1
-            }
-        } else if store.activeSkin.isModernDeck {
+        if store.activeSkin.isSingleWindowHardware || store.activeSkin.isModernDeck {
             store.librarySkinPopoverToggleToken &+= 1
         } else {
             store.showSkinPopover.toggle()
         }
     }
 
-    // MARK: - Hardware Companion & Library (Single Source of Truth)
+    // MARK: - Hardware Companion & Independent Library (Single Source of Truth)
 
     /// True when the Library view is visibly presented for the active skin.
-    /// For hardware skins, requires BOTH companion visible AND library bay expanded.
+    /// For hardware skins, reflects the independent resizable macOS Library window (`⌘L`).
     public var isLibraryVisible: Bool {
         if store.activeSkin.isSingleWindowHardware {
-            return !store.isHardwarePeripheralHidden && store.isHardwareLibraryExpanded
+            return store.isHardwareLibraryExpanded
         }
         if store.activeSkin == .winampClassic {
             return store.isLibraryWindowVisible
@@ -188,12 +179,7 @@ public struct DeckCommandBus {
 
     public func toggleLibrary() {
         if store.activeSkin.isSingleWindowHardware {
-            if store.isHardwarePeripheralHidden {
-                store.isHardwarePeripheralHidden = false
-                store.isHardwareLibraryExpanded = true
-            } else {
-                store.isHardwareLibraryExpanded.toggle()
-            }
+            store.isHardwareLibraryExpanded.toggle()
         } else {
             store.onToggleLibraryWindow?()
         }
@@ -201,11 +187,10 @@ public struct DeckCommandBus {
 
     public func openLibrary() {
         if store.activeSkin.isSingleWindowHardware {
-            if store.isHardwarePeripheralHidden {
-                store.isHardwarePeripheralHidden = false
-            }
             if !store.isHardwareLibraryExpanded {
                 store.isHardwareLibraryExpanded = true
+            } else {
+                store.onOpenLibraryWindow?()
             }
         } else {
             store.onOpenLibraryWindow?()
@@ -233,6 +218,14 @@ public struct DeckCommandBus {
     public func showCompanion() {
         guard store.isHardwarePeripheralHidden else { return }
         store.isHardwarePeripheralHidden = false
+    }
+
+    public var isPinnedOnTop: Bool {
+        store.isHardwareDeckPinnedOnTop
+    }
+
+    public func togglePinnedOnTop() {
+        store.isHardwareDeckPinnedOnTop.toggle()
     }
 
     public func selectHardwareSubTab(_ tab: HardwareSubTab, revealCompanion: Bool = true) {

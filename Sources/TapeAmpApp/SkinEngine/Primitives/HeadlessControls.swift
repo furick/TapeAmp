@@ -557,14 +557,31 @@ public struct DeckContextMenuModifier<ExtraMenu: View>: ViewModifier {
     public func body(content: Content) -> some View {
         let bus = DeckCommandBus(store: store)
         content.contextMenu {
-            Button(bus.isLibraryVisible ? "收起曲库 (⌘L)" : "打开曲库 (⌘L)") {
+            Button(bus.isLibraryVisible ? "关闭独立曲库 (⌘L)" : "打开独立曲库 (⌘L)") {
                 bus.toggleLibrary()
             }
 
             if store.activeSkin.isSingleWindowHardware {
-                Button(bus.isCompanionHidden ? "展开右侧外设" : "收起右侧外设") {
+                Button(bus.isCompanionHidden ? "展开伴随副屏" : "收起副屏（纯裸机态）") {
                     bus.toggleCompanion()
                 }
+                Button(bus.isPinnedOnTop ? "取消机身置顶" : "机身始终置顶") {
+                    bus.togglePinnedOnTop()
+                }
+            }
+
+            Divider()
+
+            Button("添加音乐（临时播放）…") {
+                store.pickAndQueueTemporaryLocalMedia(append: false)
+            }
+
+            Button("导入目录到永久曲库… (⌘O)") {
+                store.pickAndImportLocalFolder()
+            }
+
+            Button("添加 NAS / 远程音源…") {
+                store.showAddRemoteSourceSheet = true
             }
 
             Divider()
@@ -578,7 +595,7 @@ public struct DeckContextMenuModifier<ExtraMenu: View>: ViewModifier {
                 bus.openSkinSwitcher()
             }
 
-            Button("迷你模式 (⌘⇧M)") {
+            Button("极简横向迷你条 (⌘⇧M)") {
                 bus.toggleMiniPlayer()
             }
 
