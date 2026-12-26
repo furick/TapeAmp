@@ -125,41 +125,8 @@ public struct PlaylistMosaicArtworkView: View {
 // ============================================================================
 
 // ============================================================================
-// 1. Unified Song-Page Tag & Scrape Button + Album Cover Wall
+// 1. Album Cover Wall
 // ============================================================================
-
-struct SongPageScrapeButton: View {
-    @ObservedObject var store: TapeAmpStore
-    let tracks: [TrackRecord]
-    var maxBatch: Int = 200
-
-    var body: some View {
-        Button(action: triggerScrape) {
-            Label("标签与刮削", systemImage: "tag")
-                .font(.system(size: 11.5))
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(tracks.isEmpty && store.selectedTrackIDs.isEmpty)
-        .fixedSize()
-        .help("编辑标签与在线刮削（已选曲目优先，未选则处理当前页面歌曲）")
-    }
-
-    private func triggerScrape() {
-        if !store.selectedTrackIDs.isEmpty {
-            let inView = tracks.filter { store.selectedTrackIDs.contains($0.id) }
-            if !inView.isEmpty {
-                store.openBatchTagStudio(for: inView)
-                return
-            }
-            store.openBatchTagStudio(trackIDs: Array(store.selectedTrackIDs))
-            return
-        }
-        let batch = Array(tracks.prefix(maxBatch))
-        guard !batch.isEmpty else { return }
-        store.openBatchTagStudio(for: batch)
-    }
-}
 
 public struct AlbumWallView: View {
     @ObservedObject var store: TapeAmpStore
@@ -569,8 +536,6 @@ public struct AlbumWallView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(albumTracks.isEmpty)
-
-                SongPageScrapeButton(store: store, tracks: albumTracks)
             }
             .padding(.horizontal, 24)
             .padding(.top, 12)
@@ -747,7 +712,7 @@ private struct AlbumCardItemView: View {
             Button("播放专辑", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -832,7 +797,7 @@ private struct CassetteCaseAlbumCardView: View {
             Button("装入磁带播放", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -919,7 +884,7 @@ private struct CassetteSpineAlbumCardView: View {
             Button("装入磁带播放", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -992,7 +957,7 @@ private struct CassetteListAlbumRowView: View {
             Button("装入磁带播放", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -1110,7 +1075,7 @@ private struct CDDiscAlbumCardView: View {
             Button("放入光盘播放", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -1233,7 +1198,11 @@ public struct ArtistBrowserView: View {
                                                         palette: palette,
                                                         onSelect: { session.selectArtist(artist) },
                                                         onPlay: { session.playArtist(artist) },
-                                                        onShuffle: { session.playArtist(artist, shuffled: true) }
+                                                        onShuffle: { session.playArtist(artist, shuffled: true) },
+                                                        onEditMetadata: {
+                                                            let items = store.database.fetchTracks(forArtist: artist.name)
+                                                            store.openTagEditor(for: items)
+                                                        }
                                                     )
                                                     .id(artist.id)
                                                 }
@@ -1256,7 +1225,11 @@ public struct ArtistBrowserView: View {
                                                 palette: palette,
                                                 onSelect: { session.selectArtist(artist) },
                                                 onPlay: { session.playArtist(artist) },
-                                                onShuffle: { session.playArtist(artist, shuffled: true) }
+                                                onShuffle: { session.playArtist(artist, shuffled: true) },
+                                                onEditMetadata: {
+                                                    let items = store.database.fetchTracks(forArtist: artist.name)
+                                                    store.openTagEditor(for: items)
+                                                }
                                             )
                                             .id(artist.id)
                                         }
@@ -1321,7 +1294,11 @@ public struct ArtistBrowserView: View {
                                                         compact: compact,
                                                         onSelect: { session.selectArtist(artist) },
                                                         onPlay: { session.playArtist(artist) },
-                                                        onShuffle: { session.playArtist(artist, shuffled: true) }
+                                                        onShuffle: { session.playArtist(artist, shuffled: true) },
+                                                        onEditMetadata: {
+                                                            let items = store.database.fetchTracks(forArtist: artist.name)
+                                                            store.openTagEditor(for: items)
+                                                        }
                                                     )
                                                     .id(artist.id)
                                                 }
@@ -1334,7 +1311,11 @@ public struct ArtistBrowserView: View {
                                                     compact: compact,
                                                     onSelect: { session.selectArtist(artist) },
                                                     onPlay: { session.playArtist(artist) },
-                                                    onShuffle: { session.playArtist(artist, shuffled: true) }
+                                                    onShuffle: { session.playArtist(artist, shuffled: true) },
+                                                    onEditMetadata: {
+                                                        let items = store.database.fetchTracks(forArtist: artist.name)
+                                                        store.openTagEditor(for: items)
+                                                    }
                                                 )
                                                 .id(artist.id)
                                             }
@@ -1648,10 +1629,6 @@ public struct ArtistBrowserView: View {
                         .controlSize(.small)
                         .fixedSize()
                         .disabled(allArtistTracks.isEmpty)
-
-                        if !compact && store.activeRightPanel == nil {
-                            SongPageScrapeButton(store: store, tracks: allArtistTracks)
-                        }
                     }
                     .padding(.top, 3)
                 }
@@ -1911,10 +1888,6 @@ public struct ArtistBrowserView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(albumTracks.isEmpty)
-
-                if !compact {
-                    SongPageScrapeButton(store: store, tracks: albumTracks)
-                }
             }
             .padding(.horizontal, hPad)
             .padding(.top, 12)
@@ -2045,6 +2018,7 @@ private struct ArtistIndexGridCardView: View {
     let onSelect: () -> Void
     let onPlay: () -> Void
     let onShuffle: () -> Void
+    let onEditMetadata: () -> Void
 
     @State private var isHovered = false
 
@@ -2129,6 +2103,8 @@ private struct ArtistIndexGridCardView: View {
             Button("查看艺术家主页", action: onSelect)
             Button("播放全部曲目", action: onPlay)
             Button("随机播放", action: onShuffle)
+            Divider()
+            Button("编辑元信息…", action: onEditMetadata)
         }
     }
 }
@@ -2141,6 +2117,7 @@ private struct ArtistIndexListRowView: View {
     let onSelect: () -> Void
     let onPlay: () -> Void
     let onShuffle: () -> Void
+    let onEditMetadata: () -> Void
 
     @State private var isHovered = false
 
@@ -2226,6 +2203,8 @@ private struct ArtistIndexListRowView: View {
             Button("查看艺术家主页", action: onSelect)
             Button("播放全部曲目", action: onPlay)
             Button("随机播放", action: onShuffle)
+            Divider()
+            Button("编辑元信息…", action: onEditMetadata)
         }
     }
 }
@@ -2351,7 +2330,7 @@ private struct ArtistAlbumGridCardView: View {
             Button("查看专辑详情", action: onOpenAlbum)
             Button("播放此专辑", action: onPlayAlbum)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -2467,7 +2446,7 @@ private struct ArtistAlbumListRowView: View {
             Button("查看专辑详情", action: onOpenAlbum)
             Button("播放此专辑", action: onPlayAlbum)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 }
@@ -2553,8 +2532,6 @@ public struct PlaylistDetailView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(tracks.isEmpty)
-
-                        SongPageScrapeButton(store: store, tracks: tracks)
 
                         if let pl = playlist {
                             Button("重命名") {
@@ -3223,7 +3200,7 @@ private struct TrackRowItemView: View {
             Button(track.isFavorite ? "取消红心" : "加入红心收藏", action: onToggleFavorite)
             Divider()
             Button("添加到歌单...", action: onAddToPlaylist)
-            Button("编辑标签 / 在线刮削...", action: onOpenBatchStudio)
+            Button("编辑元信息…", action: onOpenBatchStudio)
             if track.originType == .local {
                 Divider()
                 Button("在访达中显示原始文件") {
@@ -3336,8 +3313,6 @@ public struct PlayHistoryView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(palette.accent)
                     .controlSize(.small)
-
-                    SongPageScrapeButton(store: store, tracks: queueTracks)
 
                     Button(action: { session.requestClearHistory() }) {
                         Label("清空历史", systemImage: "trash")
@@ -3627,7 +3602,7 @@ private struct PlayHistoryRowItemView: View {
             Button(track.isFavorite ? "取消红心" : "加入红心收藏", action: onToggleFavorite)
             Divider()
             Button("添加到歌单...", action: onAddToPlaylist)
-            Button("编辑标签 / 在线刮削...", action: onOpenBatchStudio)
+            Button("编辑元信息…", action: onOpenBatchStudio)
             if track.originType == .local {
                 Divider()
                 Button("在访达中显示原始文件") {
@@ -3702,8 +3677,6 @@ public struct LocalFolderBrowserView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-
-                    SongPageScrapeButton(store: store, tracks: displayTracks)
                 }
             }
             .padding(.horizontal, 14)

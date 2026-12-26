@@ -78,25 +78,34 @@
       }
       if (!list.length) return { candidates: [] };
 
-      const candidates = list.slice(0, 4).map((s, idx) => {
+      const mode = String(args.mode || "all");
+      const maxCount = mode === "cover" ? 6 : (mode === "lyrics" ? 5 : 4);
+      const maxLyricsFetch = mode === "lyrics" ? 5 : (mode === "all" ? 2 : 0);
+
+      const candidates = list.slice(0, maxCount).map((s, idx) => {
         const name = decodeEntities(s.name || s.title || "");
-        const singers = (s.singer || []).map(x => decodeEntities(x.name || "")).filter(Boolean).join(" / ");
+        const singerList = (s.singer || []).map(x => decodeEntities(x.name || "")).filter(Boolean);
+        const singers = singerList.join(" / ");
+        const albumArtist = singerList.length > 0 ? singerList[0] : "";
         const alb = s.album || {};
         const albumName = decodeEntities(alb.name || "");
         const albMid = String(alb.mid || "");
         const pub = String(s.time_public || alb.time_public || "");
         const yr = parseInt(pub.slice(0, 4), 10) || 0;
         const trackNo = Number(s.index_album || 0);
+        const discNo = Number(s.index_cd || 0) > 0 ? Number(s.index_cd) : 0;
         const durSec = Number(s.interval || 0);
         const coverURL = albMid ? ("https://y.gtimg.cn/music/photo_new/T002R800x800M000" + albMid + ".jpg") : null;
-        const synced = idx < 2 ? fetchQQLyrics(String(s.mid || "")) : null;
+        const synced = idx < maxLyricsFetch ? fetchQQLyrics(String(s.mid || "")) : null;
 
         return {
           title: name,
           artist: singers,
           album: albumName,
+          albumArtist: albumArtist,
           year: (yr >= 1920 && yr <= 2100) ? yr : 0,
           trackNumber: trackNo,
+          discNumber: discNo,
           duration: durSec,
           coverURL: coverURL,
           syncedLyrics: synced,

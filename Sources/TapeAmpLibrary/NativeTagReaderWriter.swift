@@ -12,6 +12,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
     public var year: Int
     public var trackNumber: Int
     public var discNumber: Int
+    public var comment: String
     public var lyrics: String
     public var replayGainTrackDB: Double?
     public var replayGainAlbumDB: Double?
@@ -19,6 +20,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
     public var artworkData: Data?
     public var artworkMimeType: String
     public var hasEmbeddedArtwork: Bool
+    public var removeArtwork: Bool
     public var encodingRepaired: Bool
 
     // Optional fast header-parsed audio specs (avoids opening FFmpeg during remote Range scans!)
@@ -38,6 +40,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
         year: Int = 0,
         trackNumber: Int = 0,
         discNumber: Int = 1,
+        comment: String = "",
         lyrics: String = "",
         replayGainTrackDB: Double? = nil,
         replayGainAlbumDB: Double? = nil,
@@ -45,6 +48,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
         artworkData: Data? = nil,
         artworkMimeType: String = "image/jpeg",
         hasEmbeddedArtwork: Bool = false,
+        removeArtwork: Bool = false,
         encodingRepaired: Bool = false,
         sampleRate: Int = 0,
         bitDepth: Int = 0,
@@ -61,6 +65,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
         self.year = year
         self.trackNumber = trackNumber
         self.discNumber = discNumber
+        self.comment = comment
         self.lyrics = lyrics
         self.replayGainTrackDB = replayGainTrackDB
         self.replayGainAlbumDB = replayGainAlbumDB
@@ -68,6 +73,7 @@ public struct AudioTagMetadata: Sendable, Equatable {
         self.artworkData = artworkData
         self.artworkMimeType = artworkMimeType
         self.hasEmbeddedArtwork = hasEmbeddedArtwork || (artworkData != nil)
+        self.removeArtwork = removeArtwork
         self.encodingRepaired = encodingRepaired
         self.sampleRate = sampleRate
         self.bitDepth = bitDepth
@@ -215,6 +221,54 @@ public enum NativeTagReaderWriter {
         )
         applyFilenameFallback(&meta, filename: filename, ext: ext, filePath: pathHint)
         return meta
+    }
+
+    /// Reads ONLY embedded tags/lyrics/artwork stored directly inside the audio file itself.
+    /// Does NOT merge sidecar `.lrc` / `cover.jpg` files and does NOT apply filename fallbacks.
+    public static func readEmbeddedMetadataOnly(path: String, includeArtwork: Bool = true) -> AudioTagMetadata {
+        let url = URL(fileURLWithPath: path)
+        let ext = url.pathExtension.lowercased()
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+        guard let fh = FileHandle(forReadingAtPath: path) else {
+            return AudioTagMetadata(formatName: normalizeFormatName(ext: ext, codec: ""))
+        }
+        defer { try? fh.close() }
+
+        if ext == "wav" {
+            return parseWAVViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
+        }
+        if ext == "m4a" || ext == "alac" || ext == "mp4" {
+            return parseMP4ViaFileHandle(fh: fh, fileSize: fileSize, ext: ext, includeArtwork: includeArtwork)
+        }
+
+        let headLen = min(Int(fileSize), includeArtwork ? 2 * 1024 * 1024 : 256 * 1024)
+        let headData = (try? fh.read(upToCount: headLen)) ?? Data()
+        var tailData = Data()
+        if fileSize > 32 * 1024 && (ext == "ape" || ext == "mp3" || ext == "dsf") {
+            let tailLen = min(Int(fileSize), includeArtwork ? 512 * 1024 : 64 * 1024)
+            try? fh.seek(toOffset: UInt64(max(0, fileSize - Int64(tailLen))))
+            tailData = (try? fh.read(upToCount: tailLen)) ?? Data()
+        }
+
+        return parseHeaderAndTail(
+            headData: headData,
+            tailData: tailData,
+            fileSize: fileSize,
+            filename: url.lastPathComponent,
+            ext: ext,
+            includeArtwork: includeArtwork
+        )
+    }
+
+    /// Extracts ONLY embedded cover art from a local audio file (never falls back to folder `cover.jpg`).
+    public static func extractEmbeddedArtworkData(localPath: String) -> Data? {
+        readEmbeddedMetadataOnly(path: localPath, includeArtwork: true).artworkData
+    }
+
+    /// Returns the sidecar `.lrc` file URL next to a local audio track if one exists on disk.
+    public static func sidecarLyricsURL(forAudioFilePath path: String) -> URL? {
+        let lrcURL = URL(fileURLWithPath: path).deletingPathExtension().appendingPathExtension("lrc")
+        return FileManager.default.fileExists(atPath: lrcURL.path) ? lrcURL : nil
     }
 
     /// Ultra-fast cover-only extractor for local files (used lazily by ArtworkCache).
@@ -550,6 +604,7 @@ public enum NativeTagReaderWriter {
             case "IGNR": if meta.genre.isEmpty { meta.genre = decoded }
             case "ICRD": if meta.year == 0, let y = Int(decoded.prefix(4)) { meta.year = y }
             case "ITRK", "IPRT": if meta.trackNumber == 0, let n = Int(decoded.split(separator: "/").first ?? "") { meta.trackNumber = n }
+            case "ICMT": if meta.comment.isEmpty { meta.comment = decoded }
             default: break
             }
 
@@ -604,6 +659,10 @@ public enum NativeTagReaderWriter {
                 let (lyr, repaired) = decodeID3USLT(payload)
                 if repaired { meta.encodingRepaired = true }
                 if !lyr.isEmpty { meta.lyrics = lyr }
+            } else if frameId == "COMM" {
+                let (cmt, repaired) = decodeID3USLT(payload)
+                if repaired { meta.encodingRepaired = true }
+                if !cmt.isEmpty && meta.comment.isEmpty { meta.comment = cmt }
             } else if frameId == "APIC" {
                 meta.hasEmbeddedArtwork = true
                 if includeArtwork && meta.artworkData == nil, let (img, mime) = decodeID3APIC(payload) {
@@ -718,11 +777,13 @@ public enum NativeTagReaderWriter {
         let a = EncodingFixer.decodeRawBytes(v1.subdata(in: 33..<63))
         let al = EncodingFixer.decodeRawBytes(v1.subdata(in: 63..<93))
         let yr = EncodingFixer.decodeRawBytes(v1.subdata(in: 93..<97))
-        if t.wasRepaired || a.wasRepaired || al.wasRepaired { meta.encodingRepaired = true }
+        let cm = EncodingFixer.decodeRawBytes(v1.subdata(in: 97..<125))
+        if t.wasRepaired || a.wasRepaired || al.wasRepaired || cm.wasRepaired { meta.encodingRepaired = true }
         if meta.title.isEmpty { meta.title = t.text }
         if meta.artist.isEmpty { meta.artist = a.text }
         if meta.album.isEmpty { meta.album = al.text }
         if meta.year == 0, let y = Int(yr.text) { meta.year = y }
+        if meta.comment.isEmpty && !cm.text.isEmpty { meta.comment = cm.text }
     }
 
     // MARK: - 4. APEv2 Parser (Monkey's Audio .ape)
@@ -809,6 +870,7 @@ public enum NativeTagReaderWriter {
                     case "a967656e": meta.genre = text       // ©gen
                     case "a9646179": if let y = Int(text.prefix(4)) { meta.year = y } // ©day
                     case "a96c7972": meta.lyrics = text      // ©lyr
+                    case "a9636d74": meta.comment = text     // ©cmt
                     default: break
                     }
                 }
@@ -878,7 +940,7 @@ public enum NativeTagReaderWriter {
             let len = (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
             offset += 4
             guard offset + UInt64(len) <= UInt64(fileSize) else { throw TagWriteError.ioFailed("FLAC 元数据块损坏") }
-            if type != 4 && type != 1 && !(type == 6 && metadata.artworkData != nil) {
+            if type != 4 && type != 1 && !(type == 6 && (metadata.removeArtwork || metadata.artworkData != nil)) {
                 if let body = try inFH.read(upToCount: len) {
                     preservedBlocks.append((type, body))
                 }
@@ -890,7 +952,7 @@ public enum NativeTagReaderWriter {
         let audioFramesOffset = offset
         var newBlocks = preservedBlocks
         newBlocks.append((4, buildVorbisCommentBlock(metadata)))
-        if let art = metadata.artworkData, !art.isEmpty {
+        if !metadata.removeArtwork, let art = metadata.artworkData, !art.isEmpty {
             newBlocks.append((6, buildFLACPictureBlock(data: art, mime: metadata.artworkMimeType)))
         }
         newBlocks.append((1, Data(count: 4096)))
@@ -1342,8 +1404,9 @@ public enum NativeTagReaderWriter {
             ilstBody.append(makeAtom(Array("disk".utf8), body: makeDataBox(typeIndicator: 0, payload: payload)))
         }
         appendText(&ilstBody, [0xA9, 0x6C, 0x79, 0x72], meta.lyrics)       // ©lyr
+        appendText(&ilstBody, [0xA9, 0x63, 0x6D, 0x74], meta.comment)      // ©cmt
         appendText(&ilstBody, [0xA9, 0x74, 0x6F, 0x6F], "TapeAmp TagEngine 1.0") // ©too
-        if let art = meta.artworkData, !art.isEmpty {
+        if !meta.removeArtwork, let art = meta.artworkData, !art.isEmpty {
             let isPNG = art.count >= 4 && art[0] == 0x89 && art[1] == 0x50 && art[2] == 0x4E && art[3] == 0x47
             ilstBody.append(makeAtom(Array("covr".utf8), body: makeDataBox(typeIndicator: isPNG ? 14 : 13, payload: art)))
         }
@@ -1394,6 +1457,7 @@ public enum NativeTagReaderWriter {
         if meta.year > 0 { entries.append(("DATE", "\(meta.year)")) }
         if meta.trackNumber > 0 { entries.append(("TRACKNUMBER", "\(meta.trackNumber)")) }
         if meta.discNumber > 0 { entries.append(("DISCNUMBER", "\(meta.discNumber)")) }
+        if !meta.comment.isEmpty { entries.append(("COMMENT", meta.comment)) }
         if !meta.lyrics.isEmpty { entries.append(("LYRICS", meta.lyrics)) }
         if let rgT = meta.replayGainTrackDB { entries.append(("REPLAYGAIN_TRACK_GAIN", String(format: "%.2f dB", rgT))) }
         if let rgA = meta.replayGainAlbumDB { entries.append(("REPLAYGAIN_ALBUM_GAIN", String(format: "%.2f dB", rgA))) }
@@ -1458,7 +1522,18 @@ public enum NativeTagReaderWriter {
             frames.append(body)
         }
 
-        if let art = meta.artworkData, !art.isEmpty {
+        if !meta.comment.isEmpty {
+            var body = Data([0x01]) // UTF-16 with BOM
+            body.append(Data("eng".utf8))
+            body.append(contentsOf: [0xFF, 0xFE, 0x00, 0x00]) // empty short content description
+            if let utf16 = meta.comment.data(using: .utf16) { body.append(utf16) }
+            frames.append(Data("COMM".utf8))
+            appendU32BE(&frames, UInt32(body.count))
+            frames.append(contentsOf: [0, 0])
+            frames.append(body)
+        }
+
+        if !meta.removeArtwork, let art = meta.artworkData, !art.isEmpty {
             var body = Data([0x00]) // Latin-1 mime + empty desc
             body.append(Data(meta.artworkMimeType.utf8))
             body.append(0x00)
@@ -1495,8 +1570,10 @@ public enum NativeTagReaderWriter {
         addText("Genre", meta.genre)
         if meta.year > 0 { addText("Year", "\(meta.year)") }
         if meta.trackNumber > 0 { addText("Track", "\(meta.trackNumber)") }
+        if meta.discNumber > 0 { addText("Disc", "\(meta.discNumber)") }
+        if !meta.comment.isEmpty { addText("Comment", meta.comment) }
         if !meta.lyrics.isEmpty { addText("UNSYNCEDLYRICS", meta.lyrics) }
-        if let art = meta.artworkData, !art.isEmpty {
+        if !meta.removeArtwork, let art = meta.artworkData, !art.isEmpty {
             var cover = Data("cover.jpg".utf8)
             cover.append(0)
             cover.append(art)
@@ -1542,6 +1619,10 @@ public enum NativeTagReaderWriter {
             if let n = Int(trimmed.split(separator: "/").first ?? "") { meta.trackNumber = n }
         case "DISCNUMBER", "DISC":
             if let n = Int(trimmed.split(separator: "/").first ?? "") { meta.discNumber = n }
+        case "COMMENT":
+            meta.comment = trimmed
+        case "DESCRIPTION":
+            if meta.comment.isEmpty { meta.comment = trimmed }
         case "LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS", "LYRICS-XXX", "SYNCEDLYRICS":
             if meta.lyrics.isEmpty || trimmed.contains("[0") { meta.lyrics = trimmed }
         case "REPLAYGAIN_TRACK_GAIN":
@@ -1759,7 +1840,7 @@ public enum NativeTagReaderWriter {
         sidecarArtworkURL(near: audioURL) != nil
     }
 
-    private static func sidecarArtworkURL(near audioURL: URL) -> URL? {
+    public static func sidecarArtworkURL(near audioURL: URL) -> URL? {
         let dir = audioURL.deletingLastPathComponent()
         let fm = FileManager.default
         let candidates = ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "Cover.jpg", "Folder.jpg"]

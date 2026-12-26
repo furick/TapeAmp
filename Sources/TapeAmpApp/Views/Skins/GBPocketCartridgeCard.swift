@@ -76,7 +76,7 @@ public struct GBPocketCartridgeCard: View {
             Button("插入卡带播放", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrapeAlbum)
+            Button("编辑元信息…", action: onScrapeAlbum)
         }
     }
 

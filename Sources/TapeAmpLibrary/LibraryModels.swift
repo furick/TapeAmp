@@ -20,6 +20,7 @@ public struct TrackRecord: Identifiable, Codable, Sendable, Equatable, Hashable 
     public var year: Int
     public var trackNumber: Int
     public var discNumber: Int
+    public var comment: String
     public var duration: Double
     public var sampleRate: Int
     public var bitDepth: Int
@@ -60,6 +61,7 @@ public struct TrackRecord: Identifiable, Codable, Sendable, Equatable, Hashable 
         year: Int = 0,
         trackNumber: Int = 0,
         discNumber: Int = 1,
+        comment: String = "",
         duration: Double = 0,
         sampleRate: Int = 44100,
         bitDepth: Int = 16,
@@ -99,6 +101,7 @@ public struct TrackRecord: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.year = year
         self.trackNumber = trackNumber
         self.discNumber = discNumber
+        self.comment = comment
         self.duration = duration
         self.sampleRate = sampleRate
         self.bitDepth = bitDepth

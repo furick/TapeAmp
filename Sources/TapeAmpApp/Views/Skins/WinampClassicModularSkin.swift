@@ -2225,9 +2225,9 @@ public struct WinampMainModuleView: View {
                             clutterButton("A", active: dockState.isAlwaysOnTop, help: "A · 切换 Winamp 窗口置顶") {
                                 dock.toggleAlwaysOnTop()
                             }
-                            clutterButton("I", active: false, help: "I · 查看/编辑当前歌曲标签与在线刮削") {
+                            clutterButton("I", active: false, help: "I · 编辑当前歌曲元信息 (⌘I)") {
                                 if let cur = bus.currentTrack {
-                                    store.openBatchTagStudio(for: [cur])
+                                    store.openTagEditor(for: [cur])
                                 }
                             }
                             clutterButton("D", active: bus.showDesktopLyrics, help: "D · 开关桌面悬浮歌词 [词]") {
@@ -2907,8 +2907,8 @@ public struct WinampPlaylistModuleView: View {
                                             Button("加入歌单...") {
                                                 store.addToPlaylistTrackIDs = [t.id]
                                             }
-                                            Button("批量标签与刮削...") {
-                                                store.openBatchTagStudio(for: [t])
+                                            Button("编辑元信息…") {
+                                                store.openTagEditor(for: [t])
                                             }
                                             if t.originType == .local {
                                                 Divider()

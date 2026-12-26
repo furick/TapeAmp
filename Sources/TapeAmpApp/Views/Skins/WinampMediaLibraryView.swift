@@ -298,9 +298,9 @@ public struct WinampMediaLibraryView: View {
                                             Button("增量扫描此目录") {
                                                 Task { await store.importLocalFolders([folderPath]) }
                                             }
-                                            Button("批量刮削此目录标签") {
+                                            Button("编辑此目录元信息…") {
                                                 let folderTracks = store.database.fetchTracks(inFolder: folderPath, recursive: true)
-                                                store.openBatchTagStudio(for: Array(folderTracks.prefix(100)))
+                                                store.openTagEditor(for: Array(folderTracks.prefix(500)))
                                             }
                                             Divider()
                                             Button("从曲库移除此目录", role: .destructive) {
@@ -549,17 +549,6 @@ public struct WinampMediaLibraryView: View {
                 }
             }
             .help("仅显示本地音乐文件")
-
-            // [SCRAPE] — Batch Tag Studio on selected tracks or current list prefix 200
-            WinampClassicActionKey(
-                title: "SCRAPE",
-                isDisabled: session.visibleTracks.isEmpty && store.selectedTrackIDs.isEmpty,
-                height: 22,
-                horizontalPadding: 9,
-                help: "批量编辑标签与在线刮削（已选曲目优先）"
-            ) {
-                session.scrapeVisibleTracks()
-            }
         }
     }
 
@@ -1225,16 +1214,6 @@ public struct WinampMediaLibraryView: View {
                 ) {
                     session.addVisibleTracksToPlaylist()
                 }
-
-                WinampClassicActionKey(
-                    title: "SCRAPE TAGS",
-                    isDisabled: list.isEmpty && store.selectedTrackIDs.isEmpty,
-                    height: 22,
-                    horizontalPadding: 9,
-                    help: "批量编辑标签与在线刮削"
-                ) {
-                    session.scrapeVisibleTracks()
-                }
             }
 
             // Middle Recessed Black CRT LCD Readout
@@ -1664,7 +1643,7 @@ private struct WinampMLTrackTable: View {
                         onRemoveFromPlaylist(pid)
                     }
                 }
-                Button("编辑标签 / 在线刮削...", action: onOpenBatchStudio)
+                Button("编辑元信息…", action: onOpenBatchStudio)
                 if track.originType == .local {
                     Divider()
                     Button("在访达中显示") {
@@ -1770,7 +1749,7 @@ private struct WinampMLAlbumCard: View {
             Button("立即播放专辑", action: onPlay)
             Button("查看专辑曲目", action: onOpen)
             Divider()
-            Button("编辑标签 / 在线刮削...", action: onScrape)
+            Button("编辑元信息…", action: onScrape)
         }
     }
 }

@@ -87,7 +87,8 @@ public final class LibraryDatabase: @unchecked Sendable {
                 added_at REAL NOT NULL,
                 encoding_repaired INTEGER NOT NULL DEFAULT 0,
                 remote_extra_id TEXT,
-                remote_direct_url TEXT
+                remote_direct_url TEXT,
+                comment TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_artist, album);
             CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
@@ -141,6 +142,11 @@ public final class LibraryDatabase: @unchecked Sendable {
             );
             CREATE INDEX IF NOT EXISTS idx_play_history_time ON play_history(played_at DESC, id DESC);
             """)
+
+            // Idempotent migration for existing databases upgrading to v2.4 (adds `comment` column)
+            if !tableHasColumn(table: "tracks", column: "comment") {
+                try exec("ALTER TABLE tracks ADD COLUMN comment TEXT NOT NULL DEFAULT '';")
+            }
 
             // Seed built-in smart playlists if table empty
             let count = queryScalarInt("SELECT COUNT(*) FROM smart_playlists;")
@@ -223,9 +229,9 @@ public final class LibraryDatabase: @unchecked Sendable {
                 duration, sample_rate, bit_depth, channels, bitrate, format, file_size, modified_at,
                 cue_start_frame, cue_end_frame, embedded_lyrics, rg_track_db, rg_album_db, rg_peak,
                 has_artwork, artwork_key, is_favorite, rating, play_count, last_played_at, added_at,
-                encoding_repaired, remote_extra_id, remote_direct_url
+                encoding_repaired, remote_extra_id, remote_direct_url, comment
             ) VALUES (
-                ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
             )
             ON CONFLICT(id) DO UPDATE SET
                 title=excluded.title, artist=excluded.artist, album=excluded.album,
@@ -238,7 +244,8 @@ public final class LibraryDatabase: @unchecked Sendable {
                 rg_album_db=excluded.rg_album_db, rg_peak=excluded.rg_peak,
                 has_artwork=excluded.has_artwork, artwork_key=excluded.artwork_key,
                 encoding_repaired=excluded.encoding_repaired,
-                remote_extra_id=excluded.remote_extra_id, remote_direct_url=excluded.remote_direct_url;
+                remote_extra_id=excluded.remote_extra_id, remote_direct_url=excluded.remote_direct_url,
+                comment=excluded.comment;
             """
             let delFTSSQL = "DELETE FROM tracks_fts WHERE track_id = ?;"
             let insFTSSQL = "INSERT INTO tracks_fts (track_id, title, artist, album, folder_path, format) VALUES (?,?,?,?,?,?);"
@@ -299,6 +306,7 @@ public final class LibraryDatabase: @unchecked Sendable {
                 sqlite3_bind_int(upsertStmt, 36, t.encodingRepaired ? 1 : 0)
                 bindOptionalText(upsertStmt, 37, t.remoteExtraId)
                 bindOptionalText(upsertStmt, 38, t.remoteDirectURL)
+                bindText(upsertStmt, 39, t.comment)
                 sqlite3_step(upsertStmt)
 
                 sqlite3_reset(delFTSStmt)
@@ -343,7 +351,7 @@ public final class LibraryDatabase: @unchecked Sendable {
     duration, sample_rate, bit_depth, channels, bitrate, format, file_size, modified_at,
     cue_start_frame, cue_end_frame, '' AS embedded_lyrics, rg_track_db, rg_album_db, rg_peak,
     has_artwork, artwork_key, is_favorite, rating, play_count, last_played_at, added_at,
-    encoding_repaired, remote_extra_id, remote_direct_url
+    encoding_repaired, remote_extra_id, remote_direct_url, comment
     """
 
     private static let lightweightTrackColumnsT = """
@@ -352,7 +360,7 @@ public final class LibraryDatabase: @unchecked Sendable {
     t.duration, t.sample_rate, t.bit_depth, t.channels, t.bitrate, t.format, t.file_size, t.modified_at,
     t.cue_start_frame, t.cue_end_frame, '' AS embedded_lyrics, t.rg_track_db, t.rg_album_db, t.rg_peak,
     t.has_artwork, t.artwork_key, t.is_favorite, t.rating, t.play_count, t.last_played_at, t.added_at,
-    t.encoding_repaired, t.remote_extra_id, t.remote_direct_url
+    t.encoding_repaired, t.remote_extra_id, t.remote_direct_url, t.comment
     """
 
     public struct LibraryRefreshSnapshot: Sendable {
@@ -983,8 +991,8 @@ public final class LibraryDatabase: @unchecked Sendable {
             var out: [PlayHistoryEntry] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let track = rowToTrack(stmt)
-                let hid = sqlite3_column_int64(stmt, 38)
-                let playedAt = sqlite3_column_double(stmt, 39)
+                let hid = sqlite3_column_int64(stmt, 39)
+                let playedAt = sqlite3_column_double(stmt, 40)
                 out.append(PlayHistoryEntry(id: hid, track: track, playedAt: playedAt))
             }
             return out
@@ -1304,6 +1312,7 @@ public final class LibraryDatabase: @unchecked Sendable {
             year: Int(sqlite3_column_int(stmt, 11)),
             trackNumber: Int(sqlite3_column_int(stmt, 12)),
             discNumber: Int(sqlite3_column_int(stmt, 13)),
+            comment: columnText(stmt, 38) ?? "",
             duration: sqlite3_column_double(stmt, 14),
             sampleRate: Int(sqlite3_column_int(stmt, 15)),
             bitDepth: Int(sqlite3_column_int(stmt, 16)),
@@ -1329,6 +1338,18 @@ public final class LibraryDatabase: @unchecked Sendable {
             remoteExtraId: columnText(stmt, 36),
             remoteDirectURL: columnText(stmt, 37)
         )
+    }
+
+    private func tableHasColumn(table: String, column: String) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let name = columnText(stmt, 1), name.caseInsensitiveCompare(column) == .orderedSame {
+                return true
+            }
+        }
+        return false
     }
 
     private func queryScalarInt(_ sql: String) -> Int {

@@ -1446,25 +1446,6 @@ public struct HardwareDualBayPeripheralView: View {
             }
             .help("筛选与排序")
 
-            // Unified Scrape Hardware Keycap
-            Button(action: triggerHardwareLibraryScrape) {
-                HStack(spacing: 4) {
-                    Image(systemName: "tag")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("刮削")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundColor(mat.keycapActiveText)
-                .padding(.horizontal, 9)
-                .frame(height: 25)
-                .background(RoundedRectangle(cornerRadius: 6).fill(mat.keycapBg))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(mat.keycapBorder, lineWidth: 0.9))
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .disabled(currentVisibleLibraryTracks.isEmpty && store.selectedTrackIDs.isEmpty)
-            .help("编辑标签与在线刮削（已选曲目优先，未选处理当前列表）")
-
             // Add Local Folder Micro Key
             Button(action: { store.pickAndImportLocalFolder() }) {
                 Image(systemName: "folder.badge.plus")
@@ -1477,9 +1458,5 @@ public struct HardwareDualBayPeripheralView: View {
             .buttonStyle(.plain)
             .help("添加本地音乐目录")
         }
-    }
-
-    private func triggerHardwareLibraryScrape() {
-        session.scrapeVisibleTracks()
     }
 }
