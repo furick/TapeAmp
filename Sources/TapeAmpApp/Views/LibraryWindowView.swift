@@ -447,9 +447,9 @@ public struct LibraryWindowView: View {
                                     Button("增量扫描此目录") {
                                         Task { await store.importLocalFolders([folderPath]) }
                                     }
-                                    Button("批量刮削此目录标签") {
+                                    Button("编辑此目录元信息…") {
                                         let folderTracks = store.database.fetchTracks(inFolder: folderPath, recursive: true)
-                                        store.openBatchTagStudio(for: Array(folderTracks.prefix(100)))
+                                        store.openTagEditor(for: Array(folderTracks.prefix(500)))
                                     }
                                     Divider()
                                     Button("从曲库移除此目录", role: .destructive) {
@@ -1002,10 +1002,6 @@ public struct LibraryWindowView: View {
                     }
                     .buttonStyle(.plain)
                 }
-
-                if presentation != .attachedHardwareWing && store.destination == .allTracks && !currentVisibleTracks.isEmpty {
-                    SongPageScrapeButton(store: store, tracks: currentVisibleTracks)
-                }
             }
         }
         .padding(.horizontal, presentation == .attachedHardwareWing ? 12 : 24)
@@ -1087,8 +1083,6 @@ public struct LibraryWindowView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(palette.accent)
                         .controlSize(.small)
-
-                        SongPageScrapeButton(store: store, tracks: favTracks)
                     }
                 }
                 .padding(.horizontal, compactTables ? 16 : 24)
@@ -1182,7 +1176,7 @@ public struct LibraryWindowView: View {
                 .background(palette.accent)
                 .cornerRadius(6)
 
-            Text("批量播放、归入歌单或在线刮削标签")
+            Text("批量播放、归入歌单或编辑元信息")
                 .font(.system(size: 12))
                 .foregroundColor(.white.opacity(0.78))
                 .lineLimit(1)
@@ -1203,7 +1197,7 @@ public struct LibraryWindowView: View {
             .tint(.white)
             .controlSize(.small)
 
-            Button("批量刮削标签") {
+            Button("编辑元信息…") {
                 session.scrapeVisibleTracks()
             }
             .buttonStyle(.borderedProminent)

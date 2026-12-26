@@ -493,6 +493,7 @@ public final class TapeAmpStore: ObservableObject {
     // Window Controller Hooks
     public var onToggleDesktopLyrics: ((Bool) -> Void)?
     public var onToggleDesktopLyricsLock: ((Bool) -> Void)?
+    public var onOpenTagEditor: (([TrackRecord]) -> Void)?
     public var onUpdateMenuBarLyric: ((String?) -> Void)?
     public var onToggleMiniPlayer: (() -> Void)?
     public var onOpenLibraryWindow: (() -> Void)?
@@ -1435,7 +1436,16 @@ public final class TapeAmpStore: ObservableObject {
         }
     }
 
-    /// Hydrates full TrackRecords WITH embedded_lyrics off the main thread before opening Batch Tag Studio.
+    /// Opens the standalone MusicTag PC metadata editor window (hydrating full lyrics off the main thread).
+    public func openTagEditor(for selected: [TrackRecord]) {
+        openBatchTagStudio(for: selected)
+    }
+
+    public func openTagEditor(trackIDs: [String]) {
+        openBatchTagStudio(trackIDs: trackIDs)
+    }
+
+    /// Hydrates full TrackRecords WITH embedded_lyrics off the main thread before opening the Tag Editor window.
     public func openBatchTagStudio(for selected: [TrackRecord]) {
         guard !selected.isEmpty else { return }
         let ids = selected.map(\.id)
@@ -1444,12 +1454,17 @@ public final class TapeAmpStore: ObservableObject {
             let hydrated = db.fetchTracksWithLyrics(ids: ids)
             let finalTracks = hydrated.isEmpty ? selected : hydrated
             await MainActor.run { [weak self] in
-                self?.batchStudioTracks = finalTracks
+                guard let self else { return }
+                if let openWindow = self.onOpenTagEditor {
+                    openWindow(finalTracks)
+                } else {
+                    self.batchStudioTracks = finalTracks
+                }
             }
         }
     }
 
-    /// Opens Batch Tag Studio directly from selected track IDs (works reliably across Albums, Artists, Folders & All Tracks).
+    /// Opens the Tag Editor directly from selected track IDs (works reliably across Albums, Artists, Folders & All Tracks).
     public func openBatchTagStudio(trackIDs: [String]) {
         guard !trackIDs.isEmpty else { return }
         let db = self.database
@@ -1457,13 +1472,26 @@ public final class TapeAmpStore: ObservableObject {
             let hydrated = db.fetchTracksWithLyrics(ids: trackIDs)
             guard !hydrated.isEmpty else { return }
             await MainActor.run { [weak self] in
-                self?.batchStudioTracks = hydrated
+                guard let self else { return }
+                if let openWindow = self.onOpenTagEditor {
+                    openWindow(hydrated)
+                } else {
+                    self.batchStudioTracks = hydrated
+                }
             }
         }
     }
 
-    /// Refreshes library tables, detail pages, and active playback UI (artwork + lyrics + Now Playing) after tag edits.
+    /// Refreshes library tables, queue entries, and active playback UI (artwork + lyrics + Now Playing) after tag edits.
     public func didCommitTagEdits(_ updatedTracks: [TrackRecord]) {
+        if !updatedTracks.isEmpty {
+            let updatedByID = Dictionary(uniqueKeysWithValues: updatedTracks.map { ($0.id, $0) })
+            for idx in playQueue.indices {
+                if let fresh = updatedByID[playQueue[idx].id] {
+                    playQueue[idx] = fresh
+                }
+            }
+        }
         refreshLibraryState()
         guard let cur = currentTrack,
               let fresh = updatedTracks.first(where: { $0.id == cur.id }) else {
@@ -2766,6 +2794,9 @@ public final class TapeAmpStore: ObservableObject {
                     self.cachedNowPlayingArtworkData = encoded
                     self.syncNowPlaying()
                 }
+            } else {
+                self.cachedNowPlayingArtworkData = nil
+                self.syncNowPlaying()
             }
             let pal = await artworkCache.loadPalette(
                 key: track.artworkKey,

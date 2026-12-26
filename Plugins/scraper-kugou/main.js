@@ -61,9 +61,14 @@
       }
       if (!lists.length) return { candidates: [] };
 
-      const candidates = lists.slice(0, 4).map((item, idx) => {
+      const mode = String(args.mode || "all");
+      const maxCount = mode === "cover" ? 6 : (mode === "lyrics" ? 5 : 4);
+      const maxLyricsFetch = mode === "lyrics" ? 5 : (mode === "all" ? 2 : 0);
+
+      const candidates = lists.slice(0, maxCount).map((item, idx) => {
         const name = stripTags(item.SongName || item.OriSongName || "");
         const singer = stripTags(item.SingerName || "").replace(/、/g, " / ");
+        const albumArtist = singer.split(" / ")[0] || "";
         const album = stripTags(item.AlbumName || "");
         const durSec = Number(item.Duration || 0);
         const pub = String(item.PublishDate || "");
@@ -73,12 +78,13 @@
         if (rawImg) {
           coverURL = String(rawImg).replace("{size}", "800").replace(/^http:\/\//i, "https://");
         }
-        const synced = idx < 2 ? fetchKuGouLyrics((name + " " + singer).trim(), durSec, String(item.FileHash || "")) : null;
+        const synced = idx < maxLyricsFetch ? fetchKuGouLyrics((name + " " + singer).trim(), durSec, String(item.FileHash || "")) : null;
 
         return {
           title: name,
           artist: singer,
           album: album,
+          albumArtist: albumArtist,
           year: (yr >= 1920 && yr <= 2100) ? yr : 0,
           duration: durSec,
           coverURL: coverURL,

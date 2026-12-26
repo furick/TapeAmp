@@ -9,11 +9,14 @@ public struct OnlineMetadataCandidate: Identifiable, Sendable, Equatable {
     public let title: String
     public let artist: String
     public let album: String
+    public let albumArtist: String
     public let year: Int
     public let genre: String
     public let trackNumber: Int
+    public let discNumber: Int
     public let duration: Double
     public let coverURL: URL?
+    public let coverDimensionHint: String
     public let syncedLyrics: String?
     public let plainLyrics: String?
     public let confidence: Double // 0.0 ... 1.0
@@ -25,11 +28,14 @@ public struct OnlineMetadataCandidate: Identifiable, Sendable, Equatable {
         title: String,
         artist: String,
         album: String = "",
+        albumArtist: String = "",
         year: Int = 0,
         genre: String = "",
         trackNumber: Int = 0,
+        discNumber: Int = 0,
         duration: Double = 0,
         coverURL: URL? = nil,
+        coverDimensionHint: String = "",
         syncedLyrics: String? = nil,
         plainLyrics: String? = nil,
         confidence: Double = 0.8
@@ -40,11 +46,14 @@ public struct OnlineMetadataCandidate: Identifiable, Sendable, Equatable {
         self.title = title
         self.artist = artist
         self.album = album
+        self.albumArtist = albumArtist
         self.year = year
         self.genre = genre
         self.trackNumber = trackNumber
+        self.discNumber = discNumber
         self.duration = duration
         self.coverURL = coverURL
+        self.coverDimensionHint = coverDimensionHint
         self.syncedLyrics = syncedLyrics
         self.plainLyrics = plainLyrics
         self.confidence = confidence
@@ -55,12 +64,29 @@ public struct OnlineMetadataCandidate: Identifiable, Sendable, Equatable {
         if let p = plainLyrics, !p.isEmpty { return p }
         return nil
     }
+
+    public var hasSyncedLyrics: Bool {
+        guard let s = syncedLyrics, !s.isEmpty else { return false }
+        return LyricsTransformTool.hasSyncedTimestamps(s)
+    }
+
+    public var hasBilingualLyrics: Bool {
+        guard let lyr = bestLyrics, !lyr.isEmpty else { return false }
+        return LyricsTransformTool.hasBilingualLines(lyr)
+    }
 }
 
 public protocol OnlineMetadataScraperProvider: Sendable {
     var providerId: String { get }
     var providerName: String { get }
     func search(title: String, artist: String, album: String, duration: Double) async -> [OnlineMetadataCandidate]
+    func search(title: String, artist: String, album: String, duration: Double, mode: ScrapeScope) async -> [OnlineMetadataCandidate]
+}
+
+public extension OnlineMetadataScraperProvider {
+    func search(title: String, artist: String, album: String, duration: Double, mode: ScrapeScope) async -> [OnlineMetadataCandidate] {
+        await search(title: title, artist: artist, album: album, duration: duration)
+    }
 }
 
 /// MusicTag-style user-configurable scraper source toggle & priority order entry.
@@ -76,7 +102,7 @@ public struct ScraperSourcePreference: Identifiable, Codable, Sendable, Equatabl
     }
 }
 
-/// Diff proposal for a single track inside Batch Tag Studio.
+/// Diff proposal for a single track inside TapeAmp's MusicTag PC-style Tag Editor.
 public struct BatchTagProposal: Identifiable, Sendable {
     public var id: String { track.id }
     public let track: TrackRecord
@@ -87,9 +113,20 @@ public struct BatchTagProposal: Identifiable, Sendable {
     public var proposedGenre: String
     public var proposedYear: Int
     public var proposedTrackNumber: Int
+    public var proposedDiscNumber: Int
+    public var proposedComment: String
     public var proposedLyrics: String
     public var proposedCoverURL: URL?
     public var proposedArtworkData: Data?
+    public var removeArtwork: Bool
+    public var baselineComment: String
+    public var baselineLyrics: String
+    public var hasEmbeddedArtworkOnDisk: Bool
+    public var hasEmbeddedLyricsOnDisk: Bool
+    public var sidecarLyricsPath: String?
+    public var sidecarLyricsPreview: String?
+    public var sidecarLyricsAction: SidecarLyricsAction
+    public var sidecarArtworkPath: String?
     public var candidates: [OnlineMetadataCandidate]
     public var selectedCandidateId: String?
     public var isChecked: Bool
@@ -104,9 +141,20 @@ public struct BatchTagProposal: Identifiable, Sendable {
         self.proposedGenre = track.genre
         self.proposedYear = track.year
         self.proposedTrackNumber = track.trackNumber
+        self.proposedDiscNumber = track.discNumber
+        self.proposedComment = track.comment
         self.proposedLyrics = track.embeddedLyrics
         self.proposedCoverURL = nil
         self.proposedArtworkData = nil
+        self.removeArtwork = false
+        self.baselineComment = track.comment
+        self.baselineLyrics = track.embeddedLyrics
+        self.hasEmbeddedArtworkOnDisk = track.hasArtwork
+        self.hasEmbeddedLyricsOnDisk = !track.embeddedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.sidecarLyricsPath = nil
+        self.sidecarLyricsPreview = nil
+        self.sidecarLyricsAction = .keep
+        self.sidecarArtworkPath = nil
         self.candidates = []
         self.selectedCandidateId = nil
         self.isChecked = true
@@ -126,9 +174,27 @@ public struct BatchTagProposal: Identifiable, Sendable {
         proposedGenre != track.genre ||
         proposedYear != track.year ||
         proposedTrackNumber != track.trackNumber ||
-        proposedLyrics != track.embeddedLyrics ||
+        proposedDiscNumber != track.discNumber ||
+        proposedComment != baselineComment ||
+        proposedLyrics != baselineLyrics ||
+        removeArtwork ||
         proposedCoverURL != nil ||
-        proposedArtworkData != nil
+        proposedArtworkData != nil ||
+        sidecarLyricsAction != .keep
+    }
+
+    public var effectivelyHasArtwork: Bool {
+        if proposedArtworkData != nil || proposedCoverURL != nil { return true }
+        if removeArtwork { return false }
+        return hasEmbeddedArtworkOnDisk || sidecarArtworkPath != nil
+    }
+
+    public var effectivelyHasLyrics: Bool {
+        if !proposedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if sidecarLyricsAction == .keep, let sc = sidecarLyricsPreview, !sc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
     }
 
     /// Detects whether an existing track title looks like a raw unparsed filename fallback
@@ -162,9 +228,144 @@ public struct BatchTagProposal: Identifiable, Sendable {
         proposedGenre = track.genre
         proposedYear = track.year
         proposedTrackNumber = track.trackNumber
-        proposedLyrics = track.embeddedLyrics
+        proposedDiscNumber = track.discNumber
+        proposedComment = baselineComment
+        proposedLyrics = baselineLyrics
         proposedCoverURL = nil
         proposedArtworkData = nil
+        removeArtwork = false
+        sidecarLyricsAction = .keep
+        statusNote = ""
+    }
+
+    public mutating func clearLyrics(sidecarAction: SidecarLyricsAction? = nil) {
+        proposedLyrics = ""
+        if let sidecarAction, sidecarLyricsPath != nil {
+            sidecarLyricsAction = sidecarAction
+        }
+        statusNote = "已清空歌词（保存后生效）"
+    }
+
+    public mutating func clearArtwork() {
+        proposedCoverURL = nil
+        proposedArtworkData = nil
+        removeArtwork = true
+        statusNote = "已标记删除内嵌封面（保存后生效）"
+    }
+
+    public mutating func clearAllTextTags() {
+        proposedTitle = ""
+        proposedArtist = ""
+        proposedAlbum = ""
+        proposedAlbumArtist = ""
+        proposedGenre = ""
+        proposedYear = 0
+        proposedTrackNumber = 0
+        proposedDiscNumber = 0
+        proposedComment = ""
+        statusNote = "已清空全部文本标签（保存后生效）"
+    }
+
+    /// Incremental per-field candidate application respecting `ScrapeFieldPolicyMatrix` and `ScrapeScope`.
+    /// Never wipes unrelated fields edited or matched earlier (e.g., matching cover after editing lyrics preserves both!).
+    public mutating func applyCandidate(
+        _ cand: OnlineMetadataCandidate,
+        policy: ScrapeFieldPolicyMatrix,
+        scope: ScrapeScope = .all,
+        artworkMissingOnDisk: Bool = false
+    ) {
+        selectedCandidateId = cand.id
+        var changedFields: [String] = []
+
+        func shouldApply(_ field: TagFieldKey, currentlyMissing: Bool) -> Bool {
+            switch policy.effectivePolicy(for: field, scope: scope) {
+            case .skip: return false
+            case .overwrite: return true
+            case .fillIfEmpty: return currentlyMissing
+            }
+        }
+
+        let titleMissing = Self.looksLikeFilenameFallback(proposedTitle, filePath: track.filePath)
+        if !cand.title.isEmpty && shouldApply(.title, currentlyMissing: titleMissing) && proposedTitle != cand.title {
+            proposedTitle = cand.title
+            changedFields.append("标题")
+        }
+
+        let artistMissing = Self.artistNeedsRepair(proposedArtist)
+        if !cand.artist.isEmpty && shouldApply(.artist, currentlyMissing: artistMissing) && proposedArtist != cand.artist {
+            proposedArtist = cand.artist
+            changedFields.append("艺术家")
+        }
+
+        let candidateAA = cand.albumArtist.isEmpty
+            ? (cand.artist.components(separatedBy: " / ").first ?? cand.artist)
+            : cand.albumArtist
+        let aaMissing = proposedAlbumArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || Self.artistNeedsRepair(proposedAlbumArtist)
+        if !candidateAA.isEmpty && shouldApply(.albumArtist, currentlyMissing: aaMissing) && proposedAlbumArtist != candidateAA {
+            proposedAlbumArtist = candidateAA
+            changedFields.append("专辑艺术家")
+        }
+
+        let albumMissing = proposedAlbum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || proposedAlbum == "未知专辑"
+        if !cand.album.isEmpty && shouldApply(.album, currentlyMissing: albumMissing) && proposedAlbum != cand.album {
+            proposedAlbum = cand.album
+            changedFields.append("专辑")
+        }
+
+        if !cand.genre.isEmpty && shouldApply(.genre, currentlyMissing: proposedGenre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) && proposedGenre != cand.genre {
+            proposedGenre = cand.genre
+            changedFields.append("流派")
+        }
+
+        if cand.year > 0 && shouldApply(.year, currentlyMissing: proposedYear == 0) && proposedYear != cand.year {
+            proposedYear = cand.year
+            changedFields.append("年份")
+        }
+
+        if cand.trackNumber > 0 && shouldApply(.trackNumber, currentlyMissing: proposedTrackNumber == 0) && proposedTrackNumber != cand.trackNumber {
+            proposedTrackNumber = cand.trackNumber
+            changedFields.append("音轨号")
+        }
+
+        if cand.discNumber > 0 && shouldApply(.discNumber, currentlyMissing: proposedDiscNumber <= 0) && proposedDiscNumber != cand.discNumber {
+            proposedDiscNumber = cand.discNumber
+            changedFields.append("碟号")
+        }
+
+        let coverMissing = removeArtwork || (!hasEmbeddedArtworkOnDisk && proposedCoverURL == nil && proposedArtworkData == nil) || artworkMissingOnDisk
+        if let cov = cand.coverURL, shouldApply(.artwork, currentlyMissing: coverMissing) {
+            if proposedCoverURL != cov || removeArtwork {
+                proposedCoverURL = cov
+                proposedArtworkData = nil
+                removeArtwork = false
+                changedFields.append("封面")
+            }
+        }
+
+        let currentTitleForInst = proposedTitle.isEmpty ? track.title : proposedTitle
+        let skipInst = policy.skipInstrumentalLyrics && LyricsTransformTool.isInstrumentalTitle(currentTitleForInst)
+        if !skipInst, var lyr = cand.bestLyrics, !lyr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !policy.preferBilingualLyrics {
+                lyr = LyricsTransformTool.stripTranslationLines(lyr)
+            }
+            let lyricsMissing = proposedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if shouldApply(.lyrics, currentlyMissing: lyricsMissing) && proposedLyrics != lyr {
+                proposedLyrics = lyr
+                changedFields.append("歌词")
+            }
+        }
+
+        let pct = Int(cand.confidence * 100)
+        if !changedFields.isEmpty {
+            statusNote = "已更新\(changedFields.joined(separator: "·"))（\(cand.sourceName) \(pct)%）"
+        } else if skipInst && scope == .lyricsOnly {
+            statusNote = "检测到纯音乐/伴奏，已跳过歌词"
+        } else if hasChanges {
+            statusNote = "已匹配 \(cand.sourceName) (\(pct)%) · 按当前规则保留已有修改"
+        } else {
+            statusNote = "已匹配 \(cand.sourceName) (\(pct)%) · 按当前规则无需覆盖"
+        }
     }
 
     public mutating func applyCandidate(
@@ -173,49 +374,8 @@ public struct BatchTagProposal: Identifiable, Sendable {
         artworkMissingOnDisk: Bool = false
     ) {
         resetToTrackBaseline()
-        selectedCandidateId = cand.id
-
-        let titleMissing = Self.looksLikeFilenameFallback(track.title, filePath: track.filePath)
-        let artistMissing = Self.artistNeedsRepair(track.artist)
-        let albumMissing = track.album.isEmpty || track.album == "未知专辑"
-        let coverMissing = !track.hasArtwork || artworkMissingOnDisk
-
-        if (!missingFieldsOnly || titleMissing) && !cand.title.isEmpty {
-            proposedTitle = cand.title
-        }
-        if (!missingFieldsOnly || artistMissing) && !cand.artist.isEmpty {
-            proposedArtist = cand.artist
-            if !missingFieldsOnly || track.albumArtist.isEmpty || Self.artistNeedsRepair(track.albumArtist) {
-                proposedAlbumArtist = cand.artist.components(separatedBy: " / ").first ?? cand.artist
-            }
-        }
-        if (!missingFieldsOnly || albumMissing) && !cand.album.isEmpty {
-            proposedAlbum = cand.album
-        }
-        if (!missingFieldsOnly || track.genre.isEmpty) && !cand.genre.isEmpty {
-            proposedGenre = cand.genre
-        }
-        if (!missingFieldsOnly || track.year == 0) && cand.year > 0 {
-            proposedYear = cand.year
-        }
-        if (!missingFieldsOnly || track.trackNumber == 0) && cand.trackNumber > 0 {
-            proposedTrackNumber = cand.trackNumber
-        }
-        if let lyr = cand.bestLyrics, (!missingFieldsOnly || track.embeddedLyrics.isEmpty) {
-            proposedLyrics = lyr
-        }
-        if let cov = cand.coverURL, (!missingFieldsOnly || coverMissing) {
-            proposedCoverURL = cov
-        }
-
-        let pct = Int(cand.confidence * 100)
-        if hasChanges {
-            statusNote = "已匹配: \(cand.sourceName) (\(pct)%)"
-        } else if missingFieldsOnly {
-            statusNote = "已匹配 \(cand.sourceName) (\(pct)%) · 原标签已完整（取消「仅补全缺失字段」可覆盖）"
-        } else {
-            statusNote = "已匹配 \(cand.sourceName) (\(pct)%) · 内容与原标签一致"
-        }
+        let matrix: ScrapeFieldPolicyMatrix = missingFieldsOnly ? .fillMissing : .overwriteAll
+        applyCandidate(cand, policy: matrix, scope: .all, artworkMissingOnDisk: artworkMissingOnDisk)
     }
 }
 
@@ -239,9 +399,11 @@ public final class BatchTagEngine: @unchecked Sendable {
     private let session: URLSession
     private let userDefaults: UserDefaults
     private let prefsStorageKey = "com.tapeamp.scraperSourcePrefs.v1"
+    private let policyMatrixStorageKey = "com.tapeamp.scrapeFieldPolicyMatrix.v1"
     private let lock = NSLock()
     private var pluginScrapers: [OnlineMetadataScraperProvider] = []
     private var savedPreferences: [ScraperSourcePreference] = []
+    private var savedPolicyMatrix: ScrapeFieldPolicyMatrix = .fillMissing
 
     public init(
         database: LibraryDatabase,
@@ -256,6 +418,54 @@ public final class BatchTagEngine: @unchecked Sendable {
         if let data = userDefaults.data(forKey: prefsStorageKey),
            let decoded = try? JSONDecoder().decode([ScraperSourcePreference].self, from: data) {
             self.savedPreferences = decoded
+        }
+        if let data = userDefaults.data(forKey: policyMatrixStorageKey),
+           let decoded = try? JSONDecoder().decode(ScrapeFieldPolicyMatrix.self, from: data) {
+            self.savedPolicyMatrix = decoded
+        }
+    }
+
+    public func currentPolicyMatrix() -> ScrapeFieldPolicyMatrix {
+        lock.withLock { savedPolicyMatrix }
+    }
+
+    public func updatePolicyMatrix(_ matrix: ScrapeFieldPolicyMatrix) {
+        lock.withLock { savedPolicyMatrix = matrix }
+        if let data = try? JSONEncoder().encode(matrix) {
+            userDefaults.set(data, forKey: policyMatrixStorageKey)
+        }
+    }
+
+    /// Hydrates full `BatchTagProposal` items with true embedded lyrics/comment/artwork provenance
+    /// and sidecar `.lrc` / `cover.jpg` presence (header-only reads, zero full audio loading).
+    public func hydrateProposals(for tracks: [TrackRecord]) -> [BatchTagProposal] {
+        let fullById = Dictionary(
+            uniqueKeysWithValues: database.fetchTracksWithLyrics(ids: tracks.map(\.id)).map { ($0.id, $0) }
+        )
+        return tracks.map { rawTrack in
+            let hydratedTrack = fullById[rawTrack.id] ?? rawTrack
+            var prop = BatchTagProposal(track: hydratedTrack)
+
+            if hydratedTrack.originType == .local && hydratedTrack.cueStartFrame == 0 &&
+               FileManager.default.fileExists(atPath: hydratedTrack.filePath) {
+                let embedded = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: hydratedTrack.filePath, includeArtwork: false)
+                prop.hasEmbeddedArtworkOnDisk = embedded.hasEmbeddedArtwork
+                prop.hasEmbeddedLyricsOnDisk = !embedded.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                prop.baselineLyrics = embedded.lyrics
+                prop.proposedLyrics = embedded.lyrics
+                if !embedded.comment.isEmpty || hydratedTrack.comment.isEmpty {
+                    prop.baselineComment = embedded.comment
+                    prop.proposedComment = embedded.comment
+                }
+                if let lrcURL = NativeTagReaderWriter.sidecarLyricsURL(forAudioFilePath: hydratedTrack.filePath) {
+                    prop.sidecarLyricsPath = lrcURL.path
+                    prop.sidecarLyricsPreview = try? EncodingFixer.decodeTextFile(at: lrcURL)
+                }
+                if let artURL = NativeTagReaderWriter.sidecarArtworkURL(near: URL(fileURLWithPath: hydratedTrack.filePath)) {
+                    prop.sidecarArtworkPath = artURL.path
+                }
+            }
+            return prop
         }
     }
 
@@ -313,30 +523,40 @@ public final class BatchTagEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - 1. Filename -> Tag Template Extraction
+    // MARK: - 1. Filename -> Tag Template Extraction & Batch Find/Replace
 
+    /// Extracts tag values from a filename using either `{artist} - {title}` OR MusicTag PC `%artist% - %title%` syntax.
     public static func extractTags(fromFilename filename: String, template: String) -> [String: String] {
         let base = (filename as NSString).deletingPathExtension
-        let supportedPlaceholders = ["artist", "title", "album", "track", "year", "genre", "albumartist"]
+        let supportedPlaceholders = ["artist", "title", "album", "track", "disc", "year", "genre", "albumartist", "comment"]
+
+        var normalizedTemplate = template
+        for token in supportedPlaceholders {
+            normalizedTemplate = normalizedTemplate.replacingOccurrences(
+                of: "%\(token)%",
+                with: "{\(token)}",
+                options: .caseInsensitive
+            )
+        }
 
         var regexPattern = "^"
         var groupNames: [String] = []
-        var cursor = template.startIndex
+        var cursor = normalizedTemplate.startIndex
 
-        while cursor < template.endIndex {
-            if template[cursor] == "{",
-               let close = template[cursor...].firstIndex(of: "}") {
-                let token = String(template[template.index(after: cursor)..<close]).lowercased()
+        while cursor < normalizedTemplate.endIndex {
+            if normalizedTemplate[cursor] == "{",
+               let close = normalizedTemplate[cursor...].firstIndex(of: "}") {
+                let token = String(normalizedTemplate[normalizedTemplate.index(after: cursor)..<close]).lowercased()
                 if supportedPlaceholders.contains(token) {
                     groupNames.append(token)
-                    regexPattern += (token == "track" || token == "year") ? #"(\d+)"# : #"(.+?)"#
-                    cursor = template.index(after: close)
+                    regexPattern += (token == "track" || token == "disc" || token == "year") ? #"(\d+)"# : #"(.+?)"#
+                    cursor = normalizedTemplate.index(after: close)
                     continue
                 }
             }
-            let ch = String(template[cursor])
+            let ch = String(normalizedTemplate[cursor])
             regexPattern += NSRegularExpression.escapedPattern(for: ch)
-            cursor = template.index(after: cursor)
+            cursor = normalizedTemplate.index(after: cursor)
         }
         regexPattern += "$"
 
@@ -356,6 +576,59 @@ public final class BatchTagEngine: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// Applies batch find & replace across targeted proposals for either one field or all text fields.
+    @discardableResult
+    public static func applyFindReplace(
+        to proposals: inout [BatchTagProposal],
+        targetIDs: Set<String>,
+        field: TagFieldKey?,
+        find: String,
+        replace: String,
+        caseSensitive: Bool = false,
+        useRegex: Bool = false
+    ) -> Int {
+        guard !find.isEmpty else { return 0 }
+        var options: String.CompareOptions = []
+        if !caseSensitive { options.insert(.caseInsensitive) }
+        if useRegex { options.insert(.regularExpression) }
+
+        let fieldsToEdit: [TagFieldKey] = field.map { [$0] } ?? [.title, .artist, .album, .albumArtist, .genre, .comment]
+        var touchedTracks = 0
+
+        for idx in proposals.indices where targetIDs.contains(proposals[idx].id) {
+            var changed = false
+            for f in fieldsToEdit {
+                switch f {
+                case .title:
+                    let v = proposals[idx].proposedTitle.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedTitle { proposals[idx].proposedTitle = v; changed = true }
+                case .artist:
+                    let v = proposals[idx].proposedArtist.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedArtist { proposals[idx].proposedArtist = v; changed = true }
+                case .album:
+                    let v = proposals[idx].proposedAlbum.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedAlbum { proposals[idx].proposedAlbum = v; changed = true }
+                case .albumArtist:
+                    let v = proposals[idx].proposedAlbumArtist.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedAlbumArtist { proposals[idx].proposedAlbumArtist = v; changed = true }
+                case .genre:
+                    let v = proposals[idx].proposedGenre.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedGenre { proposals[idx].proposedGenre = v; changed = true }
+                case .comment:
+                    let v = proposals[idx].proposedComment.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedComment { proposals[idx].proposedComment = v; changed = true }
+                case .lyrics:
+                    let v = proposals[idx].proposedLyrics.replacingOccurrences(of: find, with: replace, options: options)
+                    if v != proposals[idx].proposedLyrics { proposals[idx].proposedLyrics = v; changed = true }
+                default:
+                    break
+                }
+            }
+            if changed { touchedTracks += 1 }
+        }
+        return touchedTracks
     }
 
     /// Generates an in-place renamed filename from track metadata (never changes directory!).
@@ -378,50 +651,77 @@ public final class BatchTagEngine: @unchecked Sendable {
         return s.components(separatedBy: bad).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: - 2. Multi-Source Online Search (Priority-Aware Plugins + iTunes + LRCLIB)
+    // MARK: - 2. Multi-Source Online Search (Priority-Aware Plugins + iTunes + LRCLIB + Split Scopes)
 
-    public func searchOnline(for track: TrackRecord, onlySourceIds: Set<String>? = nil) async -> [OnlineMetadataCandidate] {
+    public func searchOnline(
+        for track: TrackRecord,
+        onlySourceIds: Set<String>? = nil,
+        scope: ScrapeScope = .all
+    ) async -> [OnlineMetadataCandidate] {
         await searchOnline(
+            customQuery: nil,
             rawTitle: track.title,
             rawArtist: track.artist,
             rawAlbum: track.album,
             duration: track.duration,
             filePath: track.filePath,
-            onlySourceIds: onlySourceIds
+            onlySourceIds: onlySourceIds,
+            scope: scope
         )
     }
 
-    public func searchOnline(for proposal: BatchTagProposal, onlySourceIds: Set<String>? = nil) async -> [OnlineMetadataCandidate] {
+    public func searchOnline(
+        for proposal: BatchTagProposal,
+        customQuery: String? = nil,
+        onlySourceIds: Set<String>? = nil,
+        scope: ScrapeScope = .all
+    ) async -> [OnlineMetadataCandidate] {
         await searchOnline(
+            customQuery: customQuery,
             rawTitle: proposal.proposedTitle,
             rawArtist: proposal.proposedArtist,
             rawAlbum: proposal.proposedAlbum,
             duration: proposal.track.duration,
             filePath: proposal.track.filePath,
-            onlySourceIds: onlySourceIds
+            onlySourceIds: onlySourceIds,
+            scope: scope
         )
     }
 
-    private func searchOnline(
+    public func searchOnline(
+        customQuery: String?,
         rawTitle: String,
         rawArtist: String,
         rawAlbum: String,
         duration: Double,
         filePath: String,
-        onlySourceIds: Set<String>?
+        onlySourceIds: Set<String>?,
+        scope: ScrapeScope = .all
     ) async -> [OnlineMetadataCandidate] {
-        let cleaned = Self.cleanSearchQuery(title: rawTitle, artist: rawArtist, filePath: filePath)
-        let title = cleaned.title
-        let artist = cleaned.artist
+        let title: String
+        let artist: String
+        if let q = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            title = q
+            artist = ""
+        } else {
+            let cleaned = Self.cleanSearchQuery(title: rawTitle, artist: rawArtist, filePath: filePath)
+            title = cleaned.title
+            artist = cleaned.artist
+        }
         let album = (rawAlbum == "未知专辑") ? "" : rawAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return [] }
 
         let prefs = currentSourcePreferences()
-        let activeOrder: [ScraperSourcePreference]
+        var activeOrder: [ScraperSourcePreference]
         if let filterIDs = onlySourceIds, !filterIDs.isEmpty {
             activeOrder = prefs.filter { filterIDs.contains($0.id) }
         } else {
             activeOrder = prefs.filter(\.isEnabled)
+        }
+        if scope == .coverOnly || scope == .metadataOnly {
+            activeOrder.removeAll { $0.id == Self.builtInLRCLIBID }
+        } else if scope == .lyricsOnly {
+            activeOrder.removeAll { $0.id == Self.builtInITunesID }
         }
         guard !activeOrder.isEmpty else { return [] }
 
@@ -434,7 +734,6 @@ public final class BatchTagEngine: @unchecked Sendable {
             Dictionary(uniqueKeysWithValues: pluginScrapers.map { ($0.providerId, $0) })
         }
 
-        // Execute all active sources concurrently
         var resultsBySource: [String: [OnlineMetadataCandidate]] = [:]
         await withTaskGroup(of: (String, [OnlineMetadataCandidate]).self) { group in
             for pref in activeOrder {
@@ -451,8 +750,7 @@ public final class BatchTagEngine: @unchecked Sendable {
                     }
                 } else if let pluginScraper = scrapersByID[sid] {
                     group.addTask {
-                        let rawHits = await pluginScraper.search(title: title, artist: artist, album: album, duration: duration)
-                        // Re-score plugin hits uniformly in Swift so CJK normalization & studio-album preference apply evenly!
+                        let rawHits = await pluginScraper.search(title: title, artist: artist, album: album, duration: duration, mode: scope)
                         let scored = rawHits.enumerated().map { idx, c -> OnlineMetadataCandidate in
                             let base = Self.matchConfidence(
                                 targetTitle: title, targetArtist: artist, targetDuration: duration,
@@ -460,6 +758,7 @@ public final class BatchTagEngine: @unchecked Sendable {
                             )
                             let rankBonus = idx == 0 ? 0.02 : (idx == 1 ? 0.01 : 0.0)
                             let finalScore = max(0.05, min(0.99, base + rankBonus))
+                            let dimHint = c.coverDimensionHint.isEmpty ? Self.inferCoverDimensionHint(c.coverURL) : c.coverDimensionHint
                             return OnlineMetadataCandidate(
                                 id: c.id,
                                 sourceId: sid,
@@ -467,11 +766,14 @@ public final class BatchTagEngine: @unchecked Sendable {
                                 title: c.title,
                                 artist: c.artist,
                                 album: c.album,
+                                albumArtist: c.albumArtist,
                                 year: c.year,
                                 genre: c.genre,
                                 trackNumber: c.trackNumber,
+                                discNumber: c.discNumber,
                                 duration: c.duration,
                                 coverURL: c.coverURL,
+                                coverDimensionHint: dimHint,
                                 syncedLyrics: c.syncedLyrics,
                                 plainLyrics: c.plainLyrics,
                                 confidence: finalScore
@@ -489,7 +791,46 @@ public final class BatchTagEngine: @unchecked Sendable {
             }
         }
 
-        // Cross-source enrichment pools (from enabled sibling sources in user priority order)
+        if scope == .coverOnly {
+            var seenURLs: Set<String> = []
+            var coverHits: [OnlineMetadataCandidate] = []
+            for pref in activeOrder {
+                guard let hits = resultsBySource[pref.id] else { continue }
+                for item in hits {
+                    guard let cov = item.coverURL, seenURLs.insert(cov.absoluteString).inserted else { continue }
+                    coverHits.append(item)
+                }
+            }
+            return coverHits.sorted { lhs, rhs in
+                let lRank = priorityRank[lhs.sourceId] ?? 99
+                let rRank = priorityRank[rhs.sourceId] ?? 99
+                let lTotal = lhs.confidence + max(0.0, 0.04 - Double(lRank) * 0.01)
+                let rTotal = rhs.confidence + max(0.0, 0.04 - Double(rRank) * 0.01)
+                if abs(lTotal - rTotal) > 0.001 { return lTotal > rTotal }
+                return lRank < rRank
+            }
+        }
+
+        if scope == .lyricsOnly {
+            var lyricsHits: [OnlineMetadataCandidate] = []
+            for pref in activeOrder {
+                guard let hits = resultsBySource[pref.id] else { continue }
+                for item in hits where item.bestLyrics != nil {
+                    lyricsHits.append(item)
+                }
+            }
+            return lyricsHits.sorted { lhs, rhs in
+                let lSyncBonus = lhs.hasSyncedLyrics ? 0.06 : 0.0
+                let rSyncBonus = rhs.hasSyncedLyrics ? 0.06 : 0.0
+                let lRank = priorityRank[lhs.sourceId] ?? 99
+                let rRank = priorityRank[rhs.sourceId] ?? 99
+                let lTotal = lhs.confidence + lSyncBonus + max(0.0, 0.04 - Double(lRank) * 0.01)
+                let rTotal = rhs.confidence + rSyncBonus + max(0.0, 0.04 - Double(rRank) * 0.01)
+                if abs(lTotal - rTotal) > 0.001 { return lTotal > rTotal }
+                return lRank < rRank
+            }
+        }
+
         let itunesTop = resultsBySource[Self.builtInITunesID]?.first
         let bestLyricsCandidate: OnlineMetadataCandidate? = {
             for pref in activeOrder {
@@ -512,7 +853,6 @@ public final class BatchTagEngine: @unchecked Sendable {
         for pref in activeOrder {
             guard let hits = resultsBySource[pref.id] else { continue }
             if pref.id == Self.builtInLRCLIBID {
-                // Keep standalone LRCLIB as fallback option (only top 1 if rich sources exist)
                 if combined.isEmpty {
                     combined.append(contentsOf: hits)
                 } else if let top = hits.first {
@@ -536,10 +876,10 @@ public final class BatchTagEngine: @unchecked Sendable {
                 if year == 0, let it = itunesTop, it.year > 0, Self.isLikelySameTrack(item, it) {
                     year = it.year
                 }
-                if cover == nil, let bc = bestCoverCandidate, Self.isLikelySameTrack(item, bc) {
+                if scope == .all && cover == nil, let bc = bestCoverCandidate, Self.isLikelySameTrack(item, bc) {
                     cover = bc.coverURL
                 }
-                if synced == nil, let bl = bestLyricsCandidate, Self.isLikelySameTrack(item, bl) {
+                if scope == .all && synced == nil, let bl = bestLyricsCandidate, Self.isLikelySameTrack(item, bl) {
                     synced = bl.syncedLyrics
                     plain = plain ?? bl.plainLyrics
                     if bl.sourceId != item.sourceId && !extraLabels.contains(bl.sourceName) {
@@ -555,11 +895,14 @@ public final class BatchTagEngine: @unchecked Sendable {
                     title: item.title,
                     artist: item.artist,
                     album: item.album,
+                    albumArtist: item.albumArtist,
                     year: year,
                     genre: genre,
                     trackNumber: item.trackNumber,
+                    discNumber: item.discNumber,
                     duration: item.duration,
                     coverURL: cover,
+                    coverDimensionHint: Self.inferCoverDimensionHint(cover),
                     syncedLyrics: synced,
                     plainLyrics: plain,
                     confidence: item.confidence
@@ -567,7 +910,6 @@ public final class BatchTagEngine: @unchecked Sendable {
             }
         }
 
-        // Rank combining confidence + user-configured source priority + metadata richness
         return combined.sorted { lhs, rhs in
             let lRank = priorityRank[lhs.sourceId] ?? 99
             let rRank = priorityRank[rhs.sourceId] ?? 99
@@ -584,32 +926,58 @@ public final class BatchTagEngine: @unchecked Sendable {
         }
     }
 
+    private static func inferCoverDimensionHint(_ url: URL?) -> String {
+        guard let s = url?.absoluteString else { return "" }
+        if s.contains("1000x1000") || s.contains("1000y1000") { return "1000×1000" }
+        if s.contains("800x800") || s.contains("/800/") { return "800×800" }
+        if s.contains("600x600") { return "600×600" }
+        if s.contains("500x500") { return "500×500" }
+        return ""
+    }
+
     public func autoMatchSingle(
         _ proposal: BatchTagProposal,
         missingFieldsOnly: Bool,
         onlySourceIds: Set<String>? = nil
     ) async -> BatchTagProposal {
+        let matrix: ScrapeFieldPolicyMatrix = missingFieldsOnly ? .fillMissing : .overwriteAll
+        return await matchSingle(proposal, scope: .all, policy: matrix, onlySourceIds: onlySourceIds)
+    }
+
+    public func matchSingle(
+        _ proposal: BatchTagProposal,
+        scope: ScrapeScope,
+        policy: ScrapeFieldPolicyMatrix,
+        onlySourceIds: Set<String>? = nil
+    ) async -> BatchTagProposal {
         var updated = proposal
-        let cands = await searchOnline(for: proposal, onlySourceIds: onlySourceIds)
+        let cands = await searchOnline(for: proposal, onlySourceIds: onlySourceIds, scope: scope)
         updated.candidates = cands
-        let artMissing = !proposal.track.hasArtwork || artworkCache.hasKnownMissing(key: proposal.track.artworkKey)
+        let artMissing = !proposal.hasEmbeddedArtworkOnDisk || artworkCache.hasKnownMissing(key: proposal.track.artworkKey)
         if let best = cands.first {
-            updated.applyCandidate(best, missingFieldsOnly: missingFieldsOnly, artworkMissingOnDisk: artMissing)
+            updated.applyCandidate(best, policy: policy, scope: scope, artworkMissingOnDisk: artMissing)
         } else {
-            updated.statusNote = "未找到匹配结果，可切换音源或微调标题/歌手后重搜"
+            updated.statusNote = "未找到匹配结果，可切换音源或微调关键词后重搜"
         }
         return updated
     }
 
-    /// Batch auto-match across checked proposals with polite concurrency (3 parallel).
-    public func batchAutoMatch(
+    /// Batch auto-match using the per-field `ScrapeFieldPolicyMatrix` and explicit `ScrapeScope`.
+    public func batchMatch(
         proposals: [BatchTagProposal],
-        missingFieldsOnly: Bool,
+        targetIDs: Set<String>? = nil,
+        scope: ScrapeScope,
+        policy: ScrapeFieldPolicyMatrix,
         onlySourceIds: Set<String>? = nil,
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> [BatchTagProposal] {
         var updated = proposals
-        let targetIndices = updated.indices.filter { updated[$0].isChecked }
+        let targetIndices: [Int]
+        if let ids = targetIDs, !ids.isEmpty {
+            targetIndices = updated.indices.filter { ids.contains(updated[$0].id) }
+        } else {
+            targetIndices = updated.indices.filter { updated[$0].isChecked }
+        }
         let total = targetIndices.count
         guard total > 0 else { return updated }
         var done = 0
@@ -622,7 +990,7 @@ public final class BatchTagEngine: @unchecked Sendable {
                 nextPos += 1
                 let prop = updated[idx]
                 group.addTask {
-                    let cands = await self.searchOnline(for: prop, onlySourceIds: onlySourceIds)
+                    let cands = await self.searchOnline(for: prop, onlySourceIds: onlySourceIds, scope: scope)
                     return (idx, cands)
                 }
             }
@@ -630,11 +998,11 @@ public final class BatchTagEngine: @unchecked Sendable {
             for _ in 0..<min(3, total) { enqueue() }
             for await (idx, cands) in group {
                 updated[idx].candidates = cands
-                let artMissing = !updated[idx].track.hasArtwork || artworkCache.hasKnownMissing(key: updated[idx].track.artworkKey)
+                let artMissing = !updated[idx].hasEmbeddedArtworkOnDisk || artworkCache.hasKnownMissing(key: updated[idx].track.artworkKey)
                 if let best = cands.first {
-                    updated[idx].applyCandidate(best, missingFieldsOnly: missingFieldsOnly, artworkMissingOnDisk: artMissing)
+                    updated[idx].applyCandidate(best, policy: policy, scope: scope, artworkMissingOnDisk: artMissing)
                 } else {
-                    updated[idx].statusNote = "未找到匹配结果，可切换音源或微调标题/歌手后重搜"
+                    updated[idx].statusNote = "未找到匹配结果，可切换音源或微调关键词后重搜"
                 }
                 done += 1
                 onProgress?(done, total)
@@ -642,6 +1010,23 @@ public final class BatchTagEngine: @unchecked Sendable {
             }
         }
         return updated
+    }
+
+    public func batchAutoMatch(
+        proposals: [BatchTagProposal],
+        missingFieldsOnly: Bool,
+        onlySourceIds: Set<String>? = nil,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> [BatchTagProposal] {
+        let matrix: ScrapeFieldPolicyMatrix = missingFieldsOnly ? .fillMissing : .overwriteAll
+        return await batchMatch(
+            proposals: proposals,
+            targetIDs: nil,
+            scope: .all,
+            policy: matrix,
+            onlySourceIds: onlySourceIds,
+            onProgress: onProgress
+        )
     }
 
     // MARK: - 3. Safe Batch Commit (DB Only OR Verified Atomic File Write-Back + Optional Sidecars)
@@ -664,8 +1049,8 @@ public final class BatchTagEngine: @unchecked Sendable {
         var updatedRecords: [TrackRecord] = []
 
         for prop in proposals where prop.isChecked && prop.hasChanges {
-            var newCoverData = prop.proposedArtworkData
-            if newCoverData == nil, let url = prop.proposedCoverURL {
+            var newCoverData: Data? = prop.removeArtwork ? nil : prop.proposedArtworkData
+            if !prop.removeArtwork && newCoverData == nil, let url = prop.proposedCoverURL {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 15
                 req.setValue("TapeAmp/1.0 (macOS Lossless Player)", forHTTPHeaderField: "User-Agent")
@@ -685,8 +1070,8 @@ public final class BatchTagEngine: @unchecked Sendable {
             if writeToAudioFiles && prop.track.originType == .local && prop.track.cueStartFrame == 0 {
                 var fileArtworkData = newCoverData
                 let ext = (prop.track.filePath as NSString).pathExtension.lowercased()
-                if fileArtworkData == nil && ext != "flac" && prop.track.hasArtwork {
-                    fileArtworkData = NativeTagReaderWriter.extractArtworkData(localPath: prop.track.filePath)
+                if !prop.removeArtwork && fileArtworkData == nil && ext != "flac" && prop.hasEmbeddedArtworkOnDisk {
+                    fileArtworkData = NativeTagReaderWriter.extractEmbeddedArtworkData(localPath: prop.track.filePath)
                 }
 
                 let tagMeta = AudioTagMetadata(
@@ -697,13 +1082,15 @@ public final class BatchTagEngine: @unchecked Sendable {
                     genre: prop.proposedGenre,
                     year: prop.proposedYear,
                     trackNumber: prop.proposedTrackNumber,
-                    discNumber: prop.track.discNumber,
+                    discNumber: prop.proposedDiscNumber,
+                    comment: prop.proposedComment,
                     lyrics: prop.proposedLyrics,
                     replayGainTrackDB: prop.track.replayGainTrackDB,
                     replayGainAlbumDB: prop.track.replayGainAlbumDB,
                     replayGainPeak: prop.track.replayGainPeak,
                     artworkData: fileArtworkData,
-                    artworkMimeType: "image/jpeg"
+                    artworkMimeType: "image/jpeg",
+                    removeArtwork: prop.removeArtwork
                 )
                 do {
                     try NativeTagReaderWriter.writeTagsSafely(toFilePath: prop.track.filePath, metadata: tagMeta)
@@ -713,16 +1100,29 @@ public final class BatchTagEngine: @unchecked Sendable {
                 }
             }
 
-            // Optional MusicTag-style sidecar exports (useful for NAS / Navidrome / external players)
+            // Explicit non-destructive sidecar `.lrc` / `cover.jpg` actions
             if prop.track.originType == .local {
                 let audioURL = URL(fileURLWithPath: prop.track.filePath)
                 if exportSidecarCover, let cov = newCoverData {
                     let coverOut = audioURL.deletingLastPathComponent().appendingPathComponent("cover.jpg")
                     try? cov.write(to: coverOut, options: .atomic)
                 }
-                if exportSidecarLyrics, !prop.proposedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let lrcOut = audioURL.deletingPathExtension().appendingPathExtension("lrc")
+
+                switch prop.sidecarLyricsAction {
+                case .keep:
+                    if exportSidecarLyrics, !prop.proposedLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let lrcOut = audioURL.deletingPathExtension().appendingPathExtension("lrc")
+                        try? prop.proposedLyrics.write(to: lrcOut, atomically: true, encoding: .utf8)
+                    }
+                case .overwrite:
+                    let lrcOut = prop.sidecarLyricsPath.map(URL.init(fileURLWithPath:))
+                        ?? audioURL.deletingPathExtension().appendingPathExtension("lrc")
                     try? prop.proposedLyrics.write(to: lrcOut, atomically: true, encoding: .utf8)
+                case .moveToTrash:
+                    if let lrcPath = prop.sidecarLyricsPath, FileManager.default.fileExists(atPath: lrcPath) {
+                        var trashed: NSURL?
+                        try? FileManager.default.trashItem(at: URL(fileURLWithPath: lrcPath), resultingItemURL: &trashed)
+                    }
                 }
             }
 
@@ -734,6 +1134,8 @@ public final class BatchTagEngine: @unchecked Sendable {
             rec.genre = prop.proposedGenre
             rec.year = prop.proposedYear
             rec.trackNumber = prop.proposedTrackNumber
+            rec.discNumber = prop.proposedDiscNumber
+            rec.comment = prop.proposedComment
             rec.embeddedLyrics = prop.proposedLyrics
 
             if writeToAudioFiles && prop.track.originType == .local {
@@ -743,7 +1145,16 @@ public final class BatchTagEngine: @unchecked Sendable {
                 }
             }
 
-            if let newCoverData {
+            if prop.removeArtwork {
+                artworkCache.invalidate(key: prop.track.artworkKey)
+                let newKey = ArtworkCache.makeKey(for: "\(rec.id)_cleared_\(Int(Date().timeIntervalSince1970))")
+                rec.artworkKey = newKey
+                if prop.track.originType == .local {
+                    rec.hasArtwork = NativeTagReaderWriter.hasSidecarArtwork(near: URL(fileURLWithPath: prop.track.filePath))
+                } else {
+                    rec.hasArtwork = false
+                }
+            } else if let newCoverData {
                 artworkCache.invalidate(key: prop.track.artworkKey)
                 let newKey = ArtworkCache.makeKey(for: "\(rec.id)_\(Int(Date().timeIntervalSince1970))")
                 artworkCache.storeRawArtwork(newCoverData, forKey: newKey)
@@ -828,6 +1239,7 @@ public final class BatchTagEngine: @unchecked Sendable {
             let al = item["collectionName"] as? String ?? ""
             let g = item["primaryGenreName"] as? String ?? ""
             let trk = item["trackNumber"] as? Int ?? 0
+            let disc = item["discNumber"] as? Int ?? 0
             let rel = item["releaseDate"] as? String ?? ""
             let yr = Int(rel.prefix(4)) ?? 0
             let dur = ((item["trackTimeMillis"] as? Double) ?? 0) / 1000.0
@@ -843,11 +1255,14 @@ public final class BatchTagEngine: @unchecked Sendable {
                 title: t,
                 artist: a,
                 album: al,
+                albumArtist: a,
                 year: yr,
                 genre: g,
                 trackNumber: trk,
+                discNumber: disc,
                 duration: dur,
                 coverURL: URL(string: artHD),
+                coverDimensionHint: artHD.isEmpty ? "" : "1000×1000",
                 confidence: score
             )
         }.sorted { $0.confidence > $1.confidence }

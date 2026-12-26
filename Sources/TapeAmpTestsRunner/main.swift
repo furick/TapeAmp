@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Darwin
+import SQLite3
 import ImageIO
 import CoreGraphics
 import UniformTypeIdentifiers
@@ -989,6 +990,26 @@ func runV2Tests() async {
 
     await runTest("Ad-Hoc Temporary Queue & Promote-on-Commit Guard (Zero Folder Pollution, Favorite/Playlist Persist & Restart Queue)") {
         try testAdHocQueuePromoteOnCommitGuard()
+    }
+
+    await runTest("MusicTag PC Multi-Format Comment/Disc Write, Explicit Cover & Lyrics Deletion + DB Comment Migration") {
+        try testMusicTagMultiFormatCommentArtworkAndLyricsDeletion()
+    }
+
+    await runTest("MusicTag PC Sidecar .lrc Provenance, Non-Destructive Default & Explicit Overwrite/Trash Actions") {
+        try await testMusicTagSidecarLrcAwarenessAndExplicitActions()
+    }
+
+    await runTest("MusicTag PC Per-Field Policy Matrix, Split Scopes, Multi-Select <keep>, Lyrics Tools & %token% Extract") {
+        try testMusicTagPolicyMatrixSplitScopesAndMultiSelectKeep()
+    }
+
+    await runTest("MusicTag PC Split-Album Consistency Diagnosis & One-Click Merge into Unified AlbumSummary") {
+        try testMusicTagSplitAlbumDiagnosisAndOneClickMerge()
+    }
+
+    await runTest("MusicTag PC UI Entry Cleanup (Zero Permanent Scrape Buttons) & Independent TagEditorWindowController Guard") {
+        try testMusicTagUIEntryCleanupAndWindowControllerGuard()
     }
 
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
@@ -3031,6 +3052,417 @@ func testSkinSwitchPlaybackContinuityGuard() async throws {
     try assertTrue(!ids.contains("trackB"), "Playback must remain on trackA and never jump to trackB during skin transitions")
     if engine.resolveOutputDevice() != nil {
         try assertTrue(reachedA >= 0.0, "trackA status updates must be recorded cleanly")
+    }
+}
+
+func makeSyntheticMinimalFLAC(at path: String) throws {
+    var data = Data("fLaC".utf8)
+    // Last metadata block (0x80 | 0 = STREAMINFO), length = 34
+    data.append(contentsOf: [0x80, 0x00, 0x00, 34])
+    var streamInfo = Data(count: 34)
+    // 44100 Hz (0x0AC44), 2 ch (ch-1=1), 16-bit (bps-1=15), totalSamples = 44100
+    streamInfo[10] = 0x0A
+    streamInfo[11] = 0xC4
+    streamInfo[12] = 0x42
+    streamInfo[13] = 0xF0
+    streamInfo[15] = 0x00
+    streamInfo[16] = 0xAC
+    streamInfo[17] = 0x44
+    data.append(streamInfo)
+    // Deterministic synthetic FLAC frame payload (SHA-256 verified during atomic write!)
+    var frames = Data(count: 512)
+    for i in 0..<512 { frames[i] = UInt8((i * 37 + 11) & 0xFF) }
+    data.append(frames)
+    try data.write(to: URL(fileURLWithPath: path))
+}
+
+func makeSyntheticMinimalMP3(at path: String) throws {
+    var payload = Data([0xFF, 0xFB, 0x90, 0x64])
+    for i in 0..<508 { payload.append(UInt8((i * 19 + 7) & 0xFF)) }
+    try payload.write(to: URL(fileURLWithPath: path))
+}
+
+func makeSyntheticMinimalAPE(at path: String) throws {
+    var payload = Data("MAC ".utf8)
+    for i in 0..<508 { payload.append(UInt8((i * 29 + 3) & 0xFF)) }
+    try payload.write(to: URL(fileURLWithPath: path))
+}
+
+func makeSyntheticMinimalM4A(at path: String) throws {
+    func atom(_ type: String, _ body: Data) -> Data {
+        var d = Data()
+        var len = UInt32(8 + body.count).bigEndian
+        withUnsafeBytes(of: &len) { d.append(contentsOf: $0) }
+        d.append(contentsOf: type.utf8.prefix(4))
+        d.append(body)
+        return d
+    }
+    let ftyp = atom("ftyp", Data("M4A \0\0\0\0M4A mp42isom".utf8))
+    var stcoBody = Data(count: 12) // version/flags(4) + count=1(4) + offset(4)
+    stcoBody[7] = 1
+    let stbl = atom("stbl", atom("stco", stcoBody))
+    let trak = atom("trak", atom("mdia", atom("minf", stbl)))
+    let mvhd = atom("mvhd", Data(count: 32))
+    let moov = atom("moov", mvhd + trak)
+    var mdatBody = Data(count: 512)
+    for i in 0..<512 { mdatBody[i] = UInt8((i * 43 + 5) & 0xFF) }
+    let mdat = atom("mdat", mdatBody)
+    try (ftyp + moov + mdat).write(to: URL(fileURLWithPath: path))
+}
+
+func testMusicTagMultiFormatCommentArtworkAndLyricsDeletion() throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_mt_formats_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let coverPNG = try makeSyntheticCoverPNG(.fourSidedWhiteArt)
+    let wavPath = dir.appendingPathComponent("sample.wav").path
+    let flacPath = dir.appendingPathComponent("sample.flac").path
+    let mp3Path = dir.appendingPathComponent("sample.mp3").path
+    let m4aPath = dir.appendingPathComponent("sample.m4a").path
+    let apePath = dir.appendingPathComponent("sample.ape").path
+
+    try makeSyntheticWAV(at: wavPath, durationSeconds: 0.4)
+    try makeSyntheticMinimalFLAC(at: flacPath)
+    try makeSyntheticMinimalMP3(at: mp3Path)
+    try makeSyntheticMinimalM4A(at: m4aPath)
+    try makeSyntheticMinimalAPE(at: apePath)
+
+    let allPaths = [
+        ("WAV", wavPath),
+        ("FLAC", flacPath),
+        ("MP3", mp3Path),
+        ("M4A", m4aPath),
+        ("APE", apePath)
+    ]
+
+    for (label, path) in allPaths {
+        // 1. Write full tags including comment, discNumber, lyrics, and embedded cover PNG
+        let meta = AudioTagMetadata(
+            title: "星晴 (\(label))",
+            artist: "周杰伦",
+            album: "Jay",
+            albumArtist: "周杰伦",
+            genre: "华语流行",
+            year: 2000,
+            trackNumber: 3,
+            discNumber: 2,
+            comment: "TapeAmp 注释测试-\(label)",
+            lyrics: "[00:05.00]手牵手一步两步三步四步望着天",
+            artworkData: coverPNG,
+            artworkMimeType: "image/png"
+        )
+        try NativeTagReaderWriter.writeTagsSafely(toFilePath: path, metadata: meta)
+
+        let readBack = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: path, includeArtwork: true)
+        try assertEqual(readBack.title, "星晴 (\(label))", "\(label) title round-trip")
+        try assertEqual(readBack.artist, "周杰伦", "\(label) artist round-trip")
+        try assertEqual(readBack.album, "Jay", "\(label) album round-trip")
+        try assertEqual(readBack.albumArtist, "周杰伦", "\(label) albumArtist round-trip")
+        try assertEqual(readBack.year, 2000, "\(label) year round-trip")
+        try assertEqual(readBack.trackNumber, 3, "\(label) trackNumber round-trip")
+        try assertEqual(readBack.discNumber, 2, "\(label) discNumber round-trip")
+        try assertEqual(readBack.comment, "TapeAmp 注释测试-\(label)", "\(label) comment round-trip")
+        try assertEqual(readBack.lyrics, "[00:05.00]手牵手一步两步三步四步望着天", "\(label) lyrics round-trip")
+        try assertTrue(readBack.hasEmbeddedArtwork && (readBack.artworkData?.count ?? 0) > 32, "\(label) embedded artwork must exist after write")
+
+        // 2. Explicitly DELETE embedded artwork (`removeArtwork = true`) AND clear wrong lyrics (`lyrics = ""`)
+        var cleared = readBack
+        cleared.lyrics = ""
+        cleared.artworkData = nil
+        cleared.removeArtwork = true
+        try NativeTagReaderWriter.writeTagsSafely(toFilePath: path, metadata: cleared)
+
+        let afterClear = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: path, includeArtwork: true)
+        try assertEqual(afterClear.title, "星晴 (\(label))", "\(label) title preserved after cover/lyrics clear")
+        try assertEqual(afterClear.comment, "TapeAmp 注释测试-\(label)", "\(label) comment preserved after cover/lyrics clear")
+        try assertEqual(afterClear.lyrics, "", "\(label) embedded lyrics must be empty after explicit clear")
+        try assertTrue(!afterClear.hasEmbeddedArtwork && afterClear.artworkData == nil, "\(label) embedded artwork must be removed when removeArtwork == true")
+    }
+
+    // 3. Verify LibraryDatabase legacy migration adds `comment` column idempotently & preserves play_history query column alignment
+    let legacyDBPath = dir.appendingPathComponent("legacy_v23.sqlite").path
+    var rawDB: OpaquePointer?
+    try assertEqual(sqlite3_open(legacyDBPath, &rawDB), SQLITE_OK, "Open legacy SQLite DB")
+    let legacySchema = """
+    CREATE TABLE tracks (
+        id TEXT PRIMARY KEY, origin_type TEXT NOT NULL, source_id TEXT NOT NULL, source_label TEXT NOT NULL,
+        file_path TEXT NOT NULL, folder_path TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL,
+        album TEXT NOT NULL, album_artist TEXT NOT NULL, genre TEXT NOT NULL, year INTEGER NOT NULL,
+        track_number INTEGER NOT NULL, disc_number INTEGER NOT NULL, duration REAL NOT NULL,
+        sample_rate INTEGER NOT NULL, bit_depth INTEGER NOT NULL, channels INTEGER NOT NULL,
+        bitrate INTEGER NOT NULL, format TEXT NOT NULL, file_size INTEGER NOT NULL, modified_at REAL NOT NULL,
+        cue_start_frame INTEGER NOT NULL, cue_end_frame INTEGER NOT NULL, embedded_lyrics TEXT NOT NULL,
+        rg_track_db REAL, rg_album_db REAL, rg_peak REAL, has_artwork INTEGER NOT NULL, artwork_key TEXT NOT NULL,
+        is_favorite INTEGER NOT NULL DEFAULT 0, rating INTEGER NOT NULL DEFAULT 0,
+        play_count INTEGER NOT NULL DEFAULT 0, last_played_at REAL NOT NULL DEFAULT 0,
+        added_at REAL NOT NULL, encoding_repaired INTEGER NOT NULL DEFAULT 0,
+        remote_extra_id TEXT, remote_direct_url TEXT
+    );
+    """
+    try assertEqual(sqlite3_exec(rawDB, legacySchema, nil, nil, nil), SQLITE_OK, "Create pre-v2.4 tracks table")
+    sqlite3_close(rawDB)
+
+    let migratedDB = try LibraryDatabase(path: legacyDBPath)
+    let rec = TrackRecord(
+        id: "mig-1", filePath: wavPath, folderPath: dir.path,
+        title: "迁移测试", artist: "歌手A", album: "专辑A",
+        discNumber: 2, comment: "保留注释", embeddedLyrics: "[00:01.00]行"
+    )
+    migratedDB.upsertTracksBatch([rec])
+    migratedDB.recordPlayHistory(trackId: rec.id)
+    let fetched = migratedDB.fetchTrack(id: rec.id)
+    try assertEqual(fetched?.comment, "保留注释", "Migrated DB must persist comment column")
+    let history = migratedDB.fetchPlayHistory(limit: 10)
+    try assertEqual(history.count, 1, "Play history query must remain column-aligned after comment column addition")
+    try assertEqual(history.first?.track.comment, "保留注释", "Play history joined track must include comment")
+}
+
+func testMusicTagSidecarLrcAwarenessAndExplicitActions() async throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_mt_sidecar_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let wavPath = dir.appendingPathComponent("wrong_lrc_song.wav").path
+    let lrcPath = dir.appendingPathComponent("wrong_lrc_song.lrc").path
+    try makeSyntheticWAV(at: wavPath, durationSeconds: 0.4)
+    try NativeTagReaderWriter.writeTagsSafely(toFilePath: wavPath, metadata: AudioTagMetadata(
+        title: "错词测试曲", artist: "测试歌手", album: "测试专辑", lyrics: "[00:01.00]旧错误内嵌歌词"
+    ))
+    try "[00:01.00]旧错误外挂歌词".write(toFile: lrcPath, atomically: true, encoding: .utf8)
+
+    let db = try LibraryDatabase(path: dir.appendingPathComponent("db.sqlite").path)
+    let cache = ArtworkCache(diskDirectory: dir.appendingPathComponent("art"))
+    let suite = "com.tapeamp.sidecar.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let track = TrackRecord(
+        id: "sc-1", filePath: wavPath, folderPath: dir.path,
+        title: "错词测试曲", artist: "测试歌手", album: "测试专辑",
+        embeddedLyrics: "[00:01.00]旧错误内嵌歌词"
+    )
+    db.upsertTracksBatch([track])
+
+    let engine = BatchTagEngine(database: db, artworkCache: cache, userDefaults: defaults)
+    var props = engine.hydrateProposals(for: [track])
+    try assertEqual(props.count, 1)
+    try assertEqual(props[0].sidecarLyricsPath, lrcPath, "hydrateProposals must detect existing sidecar .lrc")
+    try assertEqual(props[0].sidecarLyricsAction, .keep, "Default sidecar action must be non-destructive .keep")
+
+    // 1. Clear embedded lyrics with default `.keep` -> sidecar .lrc MUST remain untouched on disk!
+    props[0].clearLyrics()
+    let r1 = await engine.commitProposals(props, writeToAudioFiles: true)
+    try assertEqual(r1.succeeded, 1)
+    try assertTrue(FileManager.default.fileExists(atPath: lrcPath), "Default .keep must NEVER delete user's sidecar .lrc")
+    try assertEqual(NativeTagReaderWriter.readEmbeddedMetadataOnly(path: wavPath, includeArtwork: false).lyrics, "", "Embedded lyrics must be cleared")
+
+    // 2. Explicit `.overwrite` updates both embedded lyrics and sidecar .lrc
+    props = engine.hydrateProposals(for: r1.updatedTracks)
+    props[0].proposedLyrics = "[00:02.00]修正后的正确歌词"
+    props[0].sidecarLyricsAction = .overwrite
+    let r2 = await engine.commitProposals(props, writeToAudioFiles: true)
+    try assertEqual(r2.succeeded, 1)
+    let updatedSidecar = try String(contentsOfFile: lrcPath, encoding: .utf8)
+    try assertEqual(updatedSidecar, "[00:02.00]修正后的正确歌词", "Explicit .overwrite must sync sidecar .lrc")
+
+    // 3. Explicit `.moveToTrash` safely removes sidecar .lrc from music folder
+    props = engine.hydrateProposals(for: r2.updatedTracks)
+    props[0].clearLyrics(sidecarAction: .moveToTrash)
+    let r3 = await engine.commitProposals(props, writeToAudioFiles: true)
+    try assertEqual(r3.succeeded, 1)
+    try assertTrue(!FileManager.default.fileExists(atPath: lrcPath), "Explicit .moveToTrash must move sidecar .lrc out of folder")
+}
+
+func testMusicTagPolicyMatrixSplitScopesAndMultiSelectKeep() throws {
+    let baseTrack = TrackRecord(
+        id: "pol-1",
+        filePath: "/tmp/02. 周杰伦 - 晴天.flac",
+        folderPath: "/tmp",
+        title: "原本地标题",
+        artist: "周杰伦",
+        album: "叶惠美",
+        albumArtist: "周杰伦",
+        genre: "华语流行",
+        year: 2003,
+        trackNumber: 2,
+        discNumber: 1,
+        embeddedLyrics: "[00:01.00]旧错误歌词",
+        hasArtwork: true
+    )
+
+    let cand = OnlineMetadataCandidate(
+        sourceName: "QQ 音乐",
+        title: "晴天 (Online)",
+        artist: "周杰伦",
+        album: "叶惠美 (Remaster)",
+        albumArtist: "周杰伦",
+        year: 2004,
+        genre: "Pop",
+        trackNumber: 3,
+        discNumber: 1,
+        coverURL: URL(string: "https://example.com/new_cover.jpg"),
+        syncedLyrics: "[00:10.00]故事的小黄花\n[00:10.00]Little yellow flower",
+        confidence: 0.95
+    )
+
+    // 1. Split scope `.lyricsOnly` modifies ONLY lyrics (never touches title/album/cover)
+    var pLyrics = BatchTagProposal(track: baseTrack)
+    pLyrics.applyCandidate(cand, policy: .overwriteAll, scope: .lyricsOnly)
+    try assertEqual(pLyrics.proposedTitle, "原本地标题", ".lyricsOnly must not modify title")
+    try assertEqual(pLyrics.proposedAlbum, "叶惠美", ".lyricsOnly must not modify album")
+    try assertTrue(pLyrics.proposedCoverURL == nil, ".lyricsOnly must not modify cover")
+    try assertTrue(pLyrics.proposedLyrics.contains("故事的小黄花"), ".lyricsOnly must overwrite lyrics")
+
+    // 2. Split scope `.coverOnly` modifies ONLY cover (preserves manual lyrics edit!)
+    var pCover = pLyrics
+    pCover.applyCandidate(cand, policy: .overwriteAll, scope: .coverOnly)
+    try assertEqual(pCover.proposedCoverURL, cand.coverURL, ".coverOnly must apply cover")
+    try assertTrue(pCover.proposedLyrics.contains("故事的小黄花"), ".coverOnly must NOT wipe earlier lyrics edit")
+
+    // 3. Split scope `.metadataOnly` respects custom per-field matrix (overwrite year+genre, skip title+album, never touch cover/lyrics)
+    var customMatrix = ScrapeFieldPolicyMatrix.fillMissing
+    customMatrix.setPolicy(.overwrite, for: .year)
+    customMatrix.setPolicy(.overwrite, for: .genre)
+    customMatrix.setPolicy(.skip, for: .title)
+    var pMeta = BatchTagProposal(track: baseTrack)
+    pMeta.applyCandidate(cand, policy: customMatrix, scope: .metadataOnly)
+    try assertEqual(pMeta.proposedTitle, "原本地标题", "Skipped title must stay unchanged")
+    try assertEqual(pMeta.proposedAlbum, "叶惠美", "fillIfEmpty album must stay unchanged when non-empty")
+    try assertEqual(pMeta.proposedYear, 2004, "Overwrite year must apply")
+    try assertEqual(pMeta.proposedGenre, "Pop", "Overwrite genre must apply")
+    try assertTrue(pMeta.proposedCoverURL == nil, ".metadataOnly must never touch cover")
+    try assertEqual(pMeta.proposedLyrics, "[00:01.00]旧错误歌词", ".metadataOnly must never touch lyrics")
+
+    // 4. Delete wrong lyrics -> re-scrape with `.fillMissing` fills new lyrics cleanly!
+    var pRepair = BatchTagProposal(track: baseTrack)
+    pRepair.clearLyrics()
+    try assertEqual(pRepair.proposedLyrics, "")
+    pRepair.applyCandidate(cand, policy: .fillMissing, scope: .all)
+    try assertTrue(pRepair.proposedLyrics.contains("故事的小黄花"), "Cleared lyrics must be refilled even under fillMissing policy")
+    try assertEqual(pRepair.proposedTitle, "原本地标题", "Existing intact title must stay untouched under fillMissing")
+
+    // 5. Instrumental title automatically skips lyrics
+    let instTrack = TrackRecord(id: "inst-1", filePath: "/tmp/01. 七里香 (伴奏).flac", folderPath: "/tmp", title: "七里香 (伴奏)", artist: "周杰伦", album: "七里香")
+    var pInst = BatchTagProposal(track: instTrack)
+    pInst.applyCandidate(cand, policy: .overwriteAll, scope: .lyricsOnly)
+    try assertEqual(pInst.proposedLyrics, "", "Instrumental track must skip lyrics when skipInstrumentalLyrics == true")
+
+    // 6. Multi-select `<keep>` resolver
+    try assertEqual(MultiSelectTagResolver.resolveStrings(["A", "A"]), .uniform("A"))
+    try assertEqual(MultiSelectTagResolver.resolveStrings(["A", "B"]), .mixed)
+    try assertEqual(MultiSelectTagResolver.applyStringInput(MultiSelectTagResolver.mixedPlaceholder, to: "原曲名"), "原曲名")
+    try assertEqual(MultiSelectTagResolver.applyStringInput("[Live] <keep> (2026)", to: "晴天"), "[Live] 晴天 (2026)")
+
+    // 7. Lyrics transform utilities
+    let shifted = LyricsTransformTool.shiftTimestamps("[00:00.20]A\n[00:10.50]B", offsetSeconds: -0.5)
+    try assertEqual(shifted, "[00:00.00]A\n[00:10.00]B", "Timestamp shift must clamp at 00:00.00 and shift subsequent lines accurately")
+    let stripped = LyricsTransformTool.stripTranslationLines("[00:10.00]Hello\n[00:10.00]你好\n[00:20.00]World")
+    try assertEqual(stripped, "[00:10.00]Hello\n[00:20.00]World", "stripTranslationLines must remove duplicate-timestamp translation lines")
+
+    // 8. MusicTag PC `%token%` filename template extraction & batch find/replace
+    let extracted = BatchTagEngine.extractTags(fromFilename: "02. 周杰伦 - 晴天.flac", template: "%track%. %artist% - %title%")
+    try assertEqual(extracted["track"], "02")
+    try assertEqual(extracted["artist"], "周杰伦")
+    try assertEqual(extracted["title"], "晴天")
+
+    var list = [pMeta]
+    let replaced = BatchTagEngine.applyFindReplace(to: &list, targetIDs: [pMeta.id], field: .title, find: "原本地", replace: "新")
+    try assertEqual(replaced, 1)
+    try assertEqual(list[0].proposedTitle, "新标题")
+}
+
+func testMusicTagSplitAlbumDiagnosisAndOneClickMerge() throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_mt_split_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Scenario A: Same folder album fragmented because track 3 has a feat. artist and empty albumArtist
+    let albumFolder = "/music/Jay/十一月的萧邦"
+    let t1 = TrackRecord(id: "sp-1", filePath: "\(albumFolder)/01.flac", folderPath: albumFolder, title: "夜曲", artist: "周杰伦", album: "十一月的萧邦", albumArtist: "周杰伦", trackNumber: 1)
+    let t2 = TrackRecord(id: "sp-2", filePath: "\(albumFolder)/02.flac", folderPath: albumFolder, title: "发如雪", artist: "周杰伦", album: "十一月的萧邦", albumArtist: "周杰伦", trackNumber: 2)
+    let t3 = TrackRecord(id: "sp-3", filePath: "\(albumFolder)/03.flac", folderPath: albumFolder, title: "珊瑚海", artist: "周杰伦 / 梁心颐", album: "十一月的萧邦", albumArtist: "", trackNumber: 3)
+
+    // Scenario B: Same album across folders fragmented by Trad/Simp + extra spaces
+    let t4 = TrackRecord(id: "sp-4", filePath: "/music/Jay/A/01.flac", folderPath: "/music/Jay/A", title: "以父之名", artist: "周杰伦", album: "叶惠美", albumArtist: "周杰伦", trackNumber: 1)
+    let t5 = TrackRecord(id: "sp-5", filePath: "/music/Jay/B/02.flac", folderPath: "/music/Jay/B", title: "晴天", artist: "周杰伦", album: "葉惠美 ", albumArtist: "周杰伦", trackNumber: 2)
+
+    var proposals = [t1, t2, t3, t4, t5].map { BatchTagProposal(track: $0) }
+    let anomalies = AlbumConsistencyAnalyzer.analyze(proposals: proposals)
+    try assertEqual(anomalies.count, 2, "Expected both folder-level and Trad/Simp split albums detected, got \(anomalies.count)")
+
+    let folderGroup = anomalies.first(where: { $0.reason == .sameFolderSplit })!
+    try assertEqual(Set(folderGroup.trackIDs), Set(["sp-1", "sp-2", "sp-3"]))
+    try assertEqual(folderGroup.suggestedAlbum, "十一月的萧邦")
+    try assertEqual(folderGroup.suggestedAlbumArtist, "周杰伦")
+
+    let nameGroup = anomalies.first(where: { $0.reason == .similarAlbumNameSplit })!
+    try assertEqual(Set(nameGroup.trackIDs), Set(["sp-4", "sp-5"]))
+    try assertEqual(nameGroup.suggestedAlbumArtist, "周杰伦")
+
+    // Apply one-click merge and verify LibraryDatabase collapses 4 fragmented buckets -> 2 clean albums!
+    for g in anomalies {
+        let idSet = Set(g.trackIDs)
+        for idx in proposals.indices where idSet.contains(proposals[idx].id) {
+            proposals[idx].proposedAlbum = g.suggestedAlbum
+            proposals[idx].proposedAlbumArtist = g.suggestedAlbumArtist
+        }
+    }
+    try assertTrue(AlbumConsistencyAnalyzer.analyze(proposals: proposals).isEmpty, "Zero anomalies must remain after merge")
+
+    let db = try LibraryDatabase(path: dir.appendingPathComponent("split.sqlite").path)
+    let mergedTracks = proposals.map { p -> TrackRecord in
+        var r = p.track
+        r.album = p.proposedAlbum
+        r.albumArtist = p.proposedAlbumArtist
+        return r
+    }
+    db.upsertTracksBatch(mergedTracks)
+    let summaries = db.buildAlbumSummaries(from: db.fetchAllTracks(), sortOrder: .defaultOrder)
+    try assertEqual(summaries.count, 2, "Merged tracks must group into exactly 2 unified AlbumSummary records")
+}
+
+func testMusicTagUIEntryCleanupAndWindowControllerGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        let url = root.appendingPathComponent(rel)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            throw TestFailure(message: "Failed to read \(rel)")
+        }
+        return text
+    }
+
+    // 1. Zero ubiquitous permanent scrape buttons across Library, Hardware Companion & Winamp ML
+    let libWin = try readSource("Sources/TapeAmpApp/Views/LibraryWindowView.swift")
+    try assertTrue(!libWin.contains("SongPageScrapeButton"), "LibraryWindowView must not render permanent SongPageScrapeButton")
+
+    let libBrowser = try readSource("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift")
+    try assertTrue(!libBrowser.contains("SongPageScrapeButton"), "LibraryBrowserViews must not define or render permanent SongPageScrapeButton")
+    try assertTrue(libBrowser.contains("Button(\"编辑元信息…\", action: onEditMetadata)"), "Artist cards/rows must expose 编辑元信息… in context menu")
+    try assertTrue(!libBrowser.contains("编辑标签 / 在线刮削..."), "Legacy context menu labels must be unified to 编辑元信息…")
+
+    let hwKit = try readSource("Sources/TapeAmpApp/Theme/HardwareMaterialKit.swift")
+    try assertTrue(!hwKit.contains("Text(\"刮削\")"), "Hardware companion toolbar must not render permanent 刮削 button")
+
+    let winampML = try readSource("Sources/TapeAmpApp/Views/Skins/WinampMediaLibraryView.swift")
+    try assertTrue(!winampML.contains("title: \"SCRAPE\""), "Winamp ML header must not render permanent SCRAPE button")
+    try assertTrue(!winampML.contains("title: \"SCRAPE TAGS\""), "Winamp ML footer must not render permanent SCRAPE TAGS button")
+
+    // 2. Standalone TagEditorWindowController releases view hierarchy on close + wires ⌘I menu item
+    let appSrc = try readSource("Sources/TapeAmpApp/FloatingWindowsAndApp.swift")
+    try assertTrue(appSrc.contains("public final class TagEditorWindowController"), "FloatingWindowsAndApp must define TagEditorWindowController")
+    try assertTrue(appSrc.contains("closing.contentViewController = nil"), "TagEditorWindowController must release contentViewController on close")
+    try assertTrue(appSrc.contains("keyEquivalent: \"i\""), "Edit menu must wire ⌘I for 编辑元信息…")
+
+    // 3. Dedicated TagEditor directory files exist
+    for rel in [
+        "Sources/TapeAmpApp/Views/TagEditor/TagEditorViewModel.swift",
+        "Sources/TapeAmpApp/Views/TagEditor/TagEditorWindowView.swift",
+        "Sources/TapeAmpApp/Views/TagEditor/TagInspectorPanelView.swift",
+        "Sources/TapeAmpApp/Views/TagEditor/TagTrackTableView.swift",
+        "Sources/TapeAmpApp/Views/TagEditor/TagOnlineMatchPanels.swift"
+    ] {
+        try assertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(rel).path), "Missing \(rel)")
     }
 }
 

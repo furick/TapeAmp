@@ -522,9 +522,11 @@ private final class JSPluginMetadataScraper: OnlineMetadataScraperProvider, @unc
         let title: String
         let artist: String
         let album: String?
+        let albumArtist: String?
         let year: Int?
         let genre: String?
         let trackNumber: Int?
+        let discNumber: Int?
         let coverURL: String?
         let syncedLyrics: String?
         let duration: Double?
@@ -533,8 +535,12 @@ private final class JSPluginMetadataScraper: OnlineMetadataScraperProvider, @unc
     private struct RespDTO: Decodable { let candidates: [CandidateDTO] }
 
     func search(title: String, artist: String, album: String, duration: Double) async -> [OnlineMetadataCandidate] {
+        await search(title: title, artist: artist, album: album, duration: duration, mode: .all)
+    }
+
+    func search(title: String, artist: String, album: String, duration: Double, mode: ScrapeScope) async -> [OnlineMetadataCandidate] {
         guard let resp: RespDTO = try? await host.callJSON(pluginId: pluginId, method: "searchMetadata", payload: [
-            "title": title, "artist": artist, "album": album, "duration": duration
+            "title": title, "artist": artist, "album": album, "duration": duration, "mode": mode.rawValue
         ]) else {
             return []
         }
@@ -544,9 +550,11 @@ private final class JSPluginMetadataScraper: OnlineMetadataScraperProvider, @unc
                 title: c.title,
                 artist: c.artist,
                 album: c.album ?? "",
+                albumArtist: c.albumArtist ?? "",
                 year: c.year ?? 0,
                 genre: c.genre ?? "",
                 trackNumber: c.trackNumber ?? 0,
+                discNumber: c.discNumber ?? 0,
                 duration: c.duration ?? 0,
                 coverURL: c.coverURL.flatMap(URL.init(string:)),
                 syncedLyrics: c.syncedLyrics,

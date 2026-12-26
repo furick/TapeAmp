@@ -905,8 +905,8 @@ public struct ImmersiveNowPlayingView: View {
                                 }
                                 if let cur = store.currentTrack {
                                     Divider()
-                                    Button("标签与在线刮削...") {
-                                        store.openBatchTagStudio(for: [cur])
+                                    Button("编辑元信息…") {
+                                        store.openTagEditor(for: [cur])
                                     }
                                 }
                                 Divider()

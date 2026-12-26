@@ -1,6 +1,76 @@
 import SwiftUI
 import AppKit
 import TapeAmpAudio
+import TapeAmpLibrary
+
+// ============================================================================
+// 0. Independent Resizable MusicTag PC Metadata Editor Window Controller (⌘I)
+// ============================================================================
+
+@MainActor
+public final class TagEditorWindowController: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+    private let store: TapeAmpStore
+
+    public init(store: TapeAmpStore) {
+        self.store = store
+        super.init()
+    }
+
+    public func open(tracks: [TrackRecord]) {
+        guard !tracks.isEmpty else { return }
+
+        let targetFrame: NSRect
+        if let existing = window {
+            targetFrame = existing.frame
+        } else {
+            let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 120, y: 80, width: 1440, height: 900)
+            let w: CGFloat = min(1180, visible.width - 60)
+            let h: CGFloat = min(740, visible.height - 60)
+            targetFrame = NSRect(x: visible.midX - w / 2, y: visible.midY - h / 2, width: w, height: h)
+        }
+
+        let win: NSWindow
+        if let existing = window {
+            win = existing
+        } else {
+            let created = NSWindow(
+                contentRect: targetFrame,
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            created.title = "TapeAmp · 元信息编辑器"
+            created.minSize = NSSize(width: 960, height: 600)
+            created.isReleasedWhenClosed = false
+            created.delegate = self
+            window = created
+            win = created
+        }
+
+        let rootView = TagEditorWindowView(store: store, tracks: tracks) { [weak self] in
+            self?.close()
+        }
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.view.frame = NSRect(origin: .zero, size: targetFrame.size)
+        win.contentViewController = hosting
+        win.setFrame(targetFrame, display: true)
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func close() {
+        window?.close()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        // Release full SwiftUI hierarchy & preview artwork immediately to preserve ~20 MB background RSS.
+        closing.contentViewController = nil
+        window = nil
+    }
+}
 
 // ============================================================================
 // 1. Desktop Floating Lyrics NSPanel (All Spaces, Click-Through Lockable)
@@ -561,6 +631,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var desktopLyricsController: DesktopLyricsPanelController!
     private var menuBarController: MenuBarStatusController!
     private var winampDockController: WinampDesktopDockController!
+    private var tagEditorController: TagEditorWindowController!
     private weak var appearanceMenuRef: NSMenu?
     private weak var appearanceDockIconSeparator: NSMenuItem?
     private weak var appearanceDockIconItem: NSMenuItem?
@@ -595,6 +666,11 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         )
         winampDockController = WinampDesktopDockController(store: store) { [weak self] in
             self?.handleWinampClusterClosed()
+        }
+        tagEditorController = TagEditorWindowController(store: store)
+
+        store.onOpenTagEditor = { [weak self] tracks in
+            self?.tagEditorController.open(tracks: tracks)
         }
 
         store.onToggleDesktopLyrics = { [weak self] visible in
@@ -1548,6 +1624,16 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    @objc private func menuOpenTagEditor() {
+        if !store.selectedTrackIDs.isEmpty {
+            store.openTagEditor(trackIDs: Array(store.selectedTrackIDs))
+        } else if let cur = store.currentTrack {
+            store.openTagEditor(for: [cur])
+        } else if !store.tracks.isEmpty {
+            store.openTagEditor(for: Array(store.tracks.prefix(200)))
+        }
+    }
+
     @objc private func menuSelectAppIcon(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let style = AppIconStyle(rawValue: raw) else { return }
@@ -1614,6 +1700,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         let findItem = NSMenuItem(title: "搜索歌曲", action: #selector(menuFocusSearch), keyEquivalent: "f")
         findItem.target = self
         editMenu.addItem(findItem)
+        let editTagsItem = NSMenuItem(title: "编辑元信息…", action: #selector(menuOpenTagEditor), keyEquivalent: "i")
+        editTagsItem.target = self
+        editMenu.addItem(editTagsItem)
         editMenuItem.submenu = editMenu
 
         // Appearance Menu (外观)

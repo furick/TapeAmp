@@ -57,9 +57,15 @@
       }
       if (!songs.length) return { candidates: [] };
 
-      const candidates = songs.slice(0, 4).map((s, idx) => {
+      const mode = String(args.mode || "all");
+      const maxCount = mode === "cover" ? 6 : (mode === "lyrics" ? 5 : 4);
+      const maxLyricsFetch = mode === "lyrics" ? 5 : (mode === "all" ? 2 : 0);
+
+      const candidates = songs.slice(0, maxCount).map((s, idx) => {
         const name = String(s.name || "");
-        const artists = (s.ar || s.artists || []).map(a => a.name).filter(Boolean).join(" / ");
+        const artistList = (s.ar || s.artists || []).map(a => a.name).filter(Boolean);
+        const artists = artistList.join(" / ");
+        const albumArtist = artistList.length > 0 ? artistList[0] : "";
         const al = s.al || s.album || {};
         const albumName = String(al.name || "");
         const durSec = Number(s.dt || s.duration || 0) / 1000.0;
@@ -70,15 +76,18 @@
           if (y >= 1920 && y <= 2100) year = y;
         }
         const trackNo = Number(s.no || 0);
+        const discNo = parseInt(String(s.cd || "0"), 10) || 0;
         const coverURL = upgradeHTTPS(al.picUrl || null);
-        const synced = idx < 2 ? fetchNetEaseLyrics(s.id) : null;
+        const synced = idx < maxLyricsFetch ? fetchNetEaseLyrics(s.id) : null;
 
         return {
           title: name,
           artist: artists,
           album: albumName,
+          albumArtist: albumArtist,
           year: year,
           trackNumber: trackNo,
+          discNumber: discNo,
           duration: durSec,
           coverURL: coverURL,
           syncedLyrics: synced,
