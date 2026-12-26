@@ -771,7 +771,7 @@ private struct GBPocketLiveFSTNDisplay: View {
                         .foregroundColor(GBPocketFSTNPalette.inkBlack)
                         .lineLimit(1)
 
-                    Text(store.currentTrack?.artist ?? "点击右侧卡带开始播放")
+                    Text(store.currentTrack?.artist ?? "拖入音频或打开曲库换带")
                         .font(.system(size: max(7, 9 * s), weight: .bold, design: .monospaced))
                         .foregroundColor(GBPocketFSTNPalette.mid2)
                         .lineLimit(1)

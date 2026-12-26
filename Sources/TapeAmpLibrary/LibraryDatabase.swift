@@ -434,10 +434,30 @@ public final class LibraryDatabase: @unchecked Sendable {
     }
 
     public func fetchTracks(album: String, albumArtist: String) -> [TrackRecord] {
-        queue.sync {
-            queryTracksLocked(
-                "SELECT \(Self.lightweightTrackColumns) FROM tracks WHERE album = ? AND (album_artist = ? OR (album_artist = '' AND artist = ?)) ORDER BY disc_number ASC, track_number ASC, title ASC;",
-                bindings: [album, albumArtist, albumArtist]
+        let targetKey = LibraryTextNormalizer.albumGroupingKey(album: album, albumArtist: albumArtist)
+        return queue.sync {
+            // Scan only lightweight grouping columns first so Unicode NFC, case (`Of` vs `of`),
+            // and collapsed whitespace differences ALWAYS match all tracks of a merged album (< 1 ms).
+            var matchingIDs: [String] = []
+            var scanStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id, album, album_artist, artist FROM tracks;", -1, &scanStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(scanStmt) }
+                while sqlite3_step(scanStmt) == SQLITE_ROW {
+                    guard let tid = columnText(scanStmt, 0) else { continue }
+                    let alb = columnText(scanStmt, 1) ?? ""
+                    let aa = (columnText(scanStmt, 2) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let art = columnText(scanStmt, 3) ?? ""
+                    let effAA = aa.isEmpty ? art : aa
+                    if LibraryTextNormalizer.albumGroupingKey(album: alb, albumArtist: effAA) == targetKey {
+                        matchingIDs.append(tid)
+                    }
+                }
+            }
+            guard !matchingIDs.isEmpty else { return [] }
+            let placeholders = Array(repeating: "?", count: matchingIDs.count).joined(separator: ",")
+            return queryTracksLocked(
+                "SELECT \(Self.lightweightTrackColumns) FROM tracks WHERE id IN (\(placeholders)) ORDER BY disc_number ASC, track_number ASC, title ASC;",
+                bindings: matchingIDs
             )
         }
     }
@@ -593,8 +613,10 @@ public final class LibraryDatabase: @unchecked Sendable {
 
     public func buildAlbumSummaries(from tracks: [TrackRecord], sortSpec: LibrarySortSpec) -> [AlbumSummary] {
         struct Bucket {
-            var album: String
-            var artist: String
+            var fallbackAlbum: String
+            var fallbackArtist: String
+            var albumSpellings: [String: Int] = [:]
+            var artistSpellings: [String: Int] = [:]
             var year: Int = 0
             var count: Int = 0
             var duration: Double = 0
@@ -617,8 +639,16 @@ public final class LibraryDatabase: @unchecked Sendable {
         map.reserveCapacity(max(16, tracks.count / 6))
         for t in tracks {
             let effArtist = t.effectiveAlbumArtist
-            let key = "\(effArtist)||\(t.album)"
-            var b = map[key] ?? Bucket(album: t.album, artist: effArtist)
+            let key = LibraryTextNormalizer.albumGroupingKey(album: t.album, albumArtist: effArtist)
+            var b = map[key] ?? Bucket(fallbackAlbum: t.album, fallbackArtist: effArtist)
+            let trimmedAlbum = t.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAlbum.isEmpty {
+                b.albumSpellings[trimmedAlbum, default: 0] += 1
+            }
+            let trimmedArtist = effArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedArtist.isEmpty {
+                b.artistSpellings[trimmedArtist, default: 0] += 1
+            }
             b.year = max(b.year, t.year)
             b.count += 1
             b.duration += t.duration
@@ -647,9 +677,11 @@ public final class LibraryDatabase: @unchecked Sendable {
 
         let summaries = map.values.map { b -> AlbumSummary in
             let topGenre = b.genreCounts.max(by: { $0.value < $1.value })?.key ?? ""
+            let displayAlbum = LibraryTextNormalizer.preferredDisplaySpelling(from: b.albumSpellings, fallback: b.fallbackAlbum)
+            let displayArtist = LibraryTextNormalizer.preferredDisplaySpelling(from: b.artistSpellings, fallback: b.fallbackArtist)
             return AlbumSummary(
-                album: b.album,
-                albumArtist: b.artist,
+                album: displayAlbum,
+                albumArtist: displayArtist,
                 year: b.year,
                 trackCount: b.count,
                 totalDuration: b.duration,
@@ -678,6 +710,8 @@ public final class LibraryDatabase: @unchecked Sendable {
 
     public func buildArtistSummaries(from tracks: [TrackRecord], sortSpec: LibrarySortSpec) -> [ArtistSummary] {
         struct Info {
+            var fallbackName: String
+            var nameSpellings: [String: Int] = [:]
             var tracks: Int = 0
             var albums: Set<String> = []
             var artKey: String = ""
@@ -691,11 +725,19 @@ public final class LibraryDatabase: @unchecked Sendable {
         counts.reserveCapacity(max(16, tracks.count / 5))
         for t in tracks {
             let names = t.splitArtists
-            for name in names {
-                var info = counts[name] ?? Info()
+            let normAlbum = LibraryTextNormalizer.groupingKey(t.album)
+            var seenNormArtistsInTrack: Set<String> = []
+            for rawName in names {
+                let normKey = LibraryTextNormalizer.groupingKey(rawName)
+                guard !normKey.isEmpty, seenNormArtistsInTrack.insert(normKey).inserted else { continue }
+                let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                var info = counts[normKey] ?? Info(fallbackName: trimmedName)
+                if !trimmedName.isEmpty {
+                    info.nameSpellings[trimmedName, default: 0] += 1
+                }
                 info.tracks += 1
-                if !t.album.isEmpty {
-                    info.albums.insert(t.album)
+                if !normAlbum.isEmpty {
+                    info.albums.insert(normAlbum)
                 }
                 if t.year > info.latestYear { info.latestYear = t.year }
                 if t.addedAt > info.latestAddedAt { info.latestAddedAt = t.addedAt }
@@ -704,13 +746,14 @@ public final class LibraryDatabase: @unchecked Sendable {
                     if t.originType == .local { info.localPath = t.filePath }
                     else { info.remoteURL = t.remoteDirectURL }
                 }
-                counts[name] = info
+                counts[normKey] = info
             }
         }
 
-        let summaries = counts.map { name, info in
-            ArtistSummary(
-                name: name,
+        let summaries = counts.values.map { info in
+            let displayName = LibraryTextNormalizer.preferredDisplaySpelling(from: info.nameSpellings, fallback: info.fallbackName)
+            return ArtistSummary(
+                name: displayName,
                 trackCount: info.tracks,
                 albumCount: info.albums.count,
                 sampleArtworkKey: info.artKey,
@@ -769,14 +812,38 @@ public final class LibraryDatabase: @unchecked Sendable {
     }
 
     public func fetchTracks(forArtist artistName: String) -> [TrackRecord] {
-        let all = queue.sync {
-            let like = "%\(artistName)%"
+        let targetKey = LibraryTextNormalizer.groupingKey(artistName)
+        guard !targetKey.isEmpty else { return [] }
+        let matched: [TrackRecord] = queue.sync {
+            var matchingIDs: [String] = []
+            var scanStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id, artist, album_artist FROM tracks;", -1, &scanStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(scanStmt) }
+                let separators = ["&", "＆", "/", "／", "、", ";", "；", " feat. ", " ft. ", " Feat. "]
+                while sqlite3_step(scanStmt) == SQLITE_ROW {
+                    guard let tid = columnText(scanStmt, 0) else { continue }
+                    let rawArtist = columnText(scanStmt, 1) ?? ""
+                    let rawAA = columnText(scanStmt, 2) ?? ""
+                    if LibraryTextNormalizer.groupingKey(rawAA) == targetKey {
+                        matchingIDs.append(tid)
+                        continue
+                    }
+                    var parts = [rawArtist]
+                    for sep in separators {
+                        parts = parts.flatMap { $0.components(separatedBy: sep) }
+                    }
+                    if parts.contains(where: { LibraryTextNormalizer.groupingKey($0) == targetKey }) {
+                        matchingIDs.append(tid)
+                    }
+                }
+            }
+            guard !matchingIDs.isEmpty else { return [] }
+            let placeholders = Array(repeating: "?", count: matchingIDs.count).joined(separator: ",")
             return queryTracksLocked(
-                "SELECT \(Self.lightweightTrackColumns) FROM tracks WHERE artist LIKE ? OR album_artist LIKE ? ORDER BY year DESC, album ASC, disc_number ASC, track_number ASC, title ASC;",
-                bindings: [like, like]
+                "SELECT \(Self.lightweightTrackColumns) FROM tracks WHERE id IN (\(placeholders));",
+                bindings: matchingIDs
             )
         }
-        let matched = all.filter { $0.splitArtists.contains(artistName) || $0.albumArtist == artistName }
         return LibrarySorter.sortTracks(matched, by: .yearDesc)
     }
 
@@ -845,8 +912,25 @@ public final class LibraryDatabase: @unchecked Sendable {
     public func fetchStats() -> LibraryStats {
         queue.sync {
             let totalTracks = queryScalarInt("SELECT COUNT(*) FROM tracks;")
-            let totalAlbums = queryScalarInt("SELECT COUNT(DISTINCT album || '||' || CASE WHEN album_artist != '' THEN album_artist ELSE artist END) FROM tracks;")
-            let totalArtists = queryScalarInt("SELECT COUNT(DISTINCT artist) FROM tracks;")
+            var normalizedAlbumKeys: Set<String> = []
+            var normalizedArtistKeys: Set<String> = []
+            var grpStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT album, album_artist, artist FROM tracks;", -1, &grpStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(grpStmt) }
+                while sqlite3_step(grpStmt) == SQLITE_ROW {
+                    let alb = columnText(grpStmt, 0) ?? ""
+                    let aa = (columnText(grpStmt, 1) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let art = columnText(grpStmt, 2) ?? ""
+                    let effAA = aa.isEmpty ? art : aa
+                    normalizedAlbumKeys.insert(LibraryTextNormalizer.albumGroupingKey(album: alb, albumArtist: effAA))
+                    let artKey = LibraryTextNormalizer.groupingKey(art)
+                    if !artKey.isEmpty {
+                        normalizedArtistKeys.insert(artKey)
+                    }
+                }
+            }
+            let totalAlbums = normalizedAlbumKeys.count
+            let totalArtists = normalizedArtistKeys.count
             let hiRes = queryScalarInt("SELECT COUNT(*) FROM tracks WHERE bit_depth >= 24 OR sample_rate > 48000 OR format IN ('DSF','DFF');")
             let favs = queryScalarInt("SELECT COUNT(*) FROM tracks WHERE is_favorite = 1;")
 
@@ -905,6 +989,38 @@ public final class LibraryDatabase: @unchecked Sendable {
         upsertTracksBatch([promoted])
     }
 
+    /// Batch Promote-on-Commit: ensures any unindexed ad-hoc tracks exist in `tracks`
+    /// in one DB pass without adding their parent folders to `watched_folders`.
+    public func ensureTracksIndexedForCommit(_ tracks: [TrackRecord]) {
+        guard !tracks.isEmpty else { return }
+        let missing: [TrackRecord] = queue.sync {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT 1 FROM tracks WHERE id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
+                return []
+            }
+            defer { sqlite3_finalize(stmt) }
+            var seen: Set<String> = []
+            var toPromote: [TrackRecord] = []
+            for track in tracks {
+                guard seen.insert(track.id).inserted else { continue }
+                sqlite3_reset(stmt)
+                bindText(stmt, 1, track.id)
+                if sqlite3_step(stmt) != SQLITE_ROW {
+                    var promoted = track
+                    if promoted.originType == .local {
+                        promoted.sourceId = "adhoc"
+                        promoted.sourceLabel = "单曲收藏"
+                    }
+                    toPromote.append(promoted)
+                }
+            }
+            return toPromote
+        }
+        if !missing.isEmpty {
+            upsertTracksBatch(missing)
+        }
+    }
+
     public func toggleFavorite(trackId: String) -> Bool {
         queue.sync {
             let cur = queryScalarInt("SELECT is_favorite FROM tracks WHERE id = '\(escapeSQL(trackId))';")
@@ -917,6 +1033,27 @@ public final class LibraryDatabase: @unchecked Sendable {
                 sqlite3_finalize(stmt)
             }
             return next == 1
+        }
+    }
+
+    /// Sets favorite flag for a batch of tracks in a single SQLite transaction.
+    public func setFavorites(_ isFavorite: Bool, forTrackIds trackIds: [String]) {
+        guard !trackIds.isEmpty else { return }
+        let uniqueIds = Array(Set(trackIds))
+        queue.sync {
+            _ = try? exec("BEGIN IMMEDIATE;")
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE tracks SET is_favorite = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(stmt) }
+                let flag: Int32 = isFavorite ? 1 : 0
+                for tid in uniqueIds {
+                    sqlite3_reset(stmt)
+                    sqlite3_bind_int(stmt, 1, flag)
+                    bindText(stmt, 2, tid)
+                    sqlite3_step(stmt)
+                }
+            }
+            _ = try? exec("COMMIT;")
         }
     }
 
@@ -1074,6 +1211,26 @@ public final class LibraryDatabase: @unchecked Sendable {
                 sqlite3_step(stmt)
                 sqlite3_finalize(stmt)
             }
+        }
+    }
+
+    /// Removes a batch of tracks from a custom playlist in a single SQLite transaction (strictly non-destructive).
+    public func removeTracks(_ trackIds: [String], fromPlaylist playlistId: String) {
+        guard !trackIds.isEmpty else { return }
+        let uniqueIds = Array(Set(trackIds))
+        queue.sync {
+            _ = try? exec("BEGIN IMMEDIATE;")
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM playlist_items WHERE playlist_id = ? AND track_id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(stmt) }
+                for tid in uniqueIds {
+                    sqlite3_reset(stmt)
+                    bindText(stmt, 1, playlistId)
+                    bindText(stmt, 2, tid)
+                    sqlite3_step(stmt)
+                }
+            }
+            _ = try? exec("COMMIT;")
         }
     }
 

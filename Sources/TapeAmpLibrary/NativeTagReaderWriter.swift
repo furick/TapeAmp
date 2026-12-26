@@ -116,6 +116,45 @@ public enum NativeTagReaderWriter {
         }
         defer { try? fh.close() }
 
+        if ext == "flac" {
+            // O(1) FLAC metadata block walker: reads STREAMINFO + VORBIS_COMMENT and detects/reads PICTURE
+            // regardless of embedded artwork size without loading full audio frames or capping header reads at 256 KB.
+            var flacMeta = parseFLACViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
+            if flacMeta.sampleRate == 0 || flacMeta.duration <= 0 {
+                probeViaFFmpeg(path: path, ext: ext, into: &flacMeta)
+            }
+            if let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
+                flacMeta.lyrics = LyricsEngine.preferredLyrics(embedded: flacMeta.lyrics, sidecar: sidecar)
+            }
+            if !flacMeta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
+                flacMeta.hasEmbeddedArtwork = true
+            }
+            if includeArtwork && flacMeta.artworkData == nil {
+                flacMeta.artworkData = findSidecarArtwork(near: url)
+            }
+            applyFilenameFallback(&flacMeta, filename: url.lastPathComponent, ext: ext, filePath: path)
+            return flacMeta
+        }
+
+        if ext == "mp3" {
+            // O(1) ID3v2 frame walker + ID3v1 tail fallback: detects APIC frames of any size without reading image bytes when !includeArtwork.
+            var mp3Meta = parseMP3ViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
+            if mp3Meta.sampleRate == 0 || mp3Meta.duration <= 0 {
+                probeViaFFmpeg(path: path, ext: ext, into: &mp3Meta)
+            }
+            if let sidecar = LyricsEngine.loadSidecarLyrics(forAudioFilePath: path) {
+                mp3Meta.lyrics = LyricsEngine.preferredLyrics(embedded: mp3Meta.lyrics, sidecar: sidecar)
+            }
+            if !mp3Meta.hasEmbeddedArtwork && hasSidecarArtwork(near: url) {
+                mp3Meta.hasEmbeddedArtwork = true
+            }
+            if includeArtwork && mp3Meta.artworkData == nil {
+                mp3Meta.artworkData = findSidecarArtwork(near: url)
+            }
+            applyFilenameFallback(&mp3Meta, filename: url.lastPathComponent, ext: ext, filePath: path)
+            return mp3Meta
+        }
+
         if ext == "wav" {
             // O(1) RIFF chunk walker: skips straight over giant PCM `data` chunk to read exact trailing `id3 ` & `LIST/INFO` chunks!
             var wavMeta = parseWAVViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
@@ -234,6 +273,12 @@ public enum NativeTagReaderWriter {
         }
         defer { try? fh.close() }
 
+        if ext == "flac" {
+            return parseFLACViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
+        }
+        if ext == "mp3" {
+            return parseMP3ViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
+        }
         if ext == "wav" {
             return parseWAVViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork)
         }
@@ -280,6 +325,14 @@ public enum NativeTagReaderWriter {
         defer { try? fh.close() }
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localPath)[.size] as? Int64) ?? 0
 
+        if ext == "flac" {
+            let flacMeta = parseFLACViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: true)
+            return flacMeta.artworkData ?? findSidecarArtwork(near: url)
+        }
+        if ext == "mp3" {
+            let mp3Meta = parseMP3ViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: true)
+            return mp3Meta.artworkData ?? findSidecarArtwork(near: url)
+        }
         if ext == "wav" {
             let wavMeta = parseWAVViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: true)
             return wavMeta.artworkData ?? findSidecarArtwork(near: url)
@@ -350,10 +403,113 @@ public enum NativeTagReaderWriter {
 
     // MARK: - 1. FLAC Native Parser (STREAMINFO + VORBIS_COMMENT + PICTURE)
 
+    /// Walks FLAC metadata blocks directly via FileHandle so large embedded PICTURE blocks (>256 KB or >2 MB)
+    /// are always detected (and skipped with zero RAM allocation when `includeArtwork == false`) without truncating
+    /// subsequent VORBIS_COMMENT or PICTURE blocks.
+    private static func parseFLACViaFileHandle(fh: FileHandle, fileSize: Int64, includeArtwork: Bool) -> AudioTagMetadata {
+        var meta = AudioTagMetadata(formatName: "FLAC")
+        guard fileSize >= 42 else { return meta }
+
+        try? fh.seek(toOffset: 0)
+        guard let probe = try? fh.read(upToCount: 10), probe.count >= 4 else { return meta }
+
+        var pos: UInt64 = 0
+        // Some FLAC files carry a legacy prepended ID3v2 tag before the `fLaC` marker.
+        if probe.count >= 10 && probe.prefix(3) == Data("ID3".utf8) {
+            let flags = probe[5]
+            let id3BodySize = syncsafeInt(probe[6], probe[7], probe[8], probe[9])
+            let footerLen = (flags & 0x10) != 0 ? 10 : 0
+            let id3Total = UInt64(10 + id3BodySize + footerLen)
+            if id3Total < UInt64(fileSize) {
+                pos = id3Total
+            }
+        }
+
+        try? fh.seek(toOffset: pos)
+        guard let magic = try? fh.read(upToCount: 4), magic == Data("fLaC".utf8) else { return meta }
+        pos += 4
+
+        while pos + 4 <= UInt64(fileSize) {
+            try? fh.seek(toOffset: pos)
+            guard let hdr = try? fh.read(upToCount: 4), hdr.count == 4 else { break }
+            let headerByte = hdr[0]
+            let isLast = (headerByte & 0x80) != 0
+            let blockType = headerByte & 0x7F
+            let blockLen = (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
+            pos += 4
+
+            let blockLenU64 = UInt64(blockLen)
+            guard pos + blockLenU64 <= UInt64(fileSize) else {
+                if blockType == 6 {
+                    meta.hasEmbeddedArtwork = true
+                }
+                break
+            }
+
+            if blockType == 0 && blockLen >= 18 && blockLen <= 128 {
+                if let block = try? fh.read(upToCount: blockLen), block.count >= 18 {
+                    parseFLACStreamInfo(block, into: &meta)
+                }
+            } else if blockType == 4 && blockLen > 0 && blockLen <= 16 * 1024 * 1024 {
+                if let block = try? fh.read(upToCount: blockLen), block.count == blockLen {
+                    parseVorbisComment(block, includeArtwork: includeArtwork, into: &meta)
+                }
+            } else if blockType == 6 {
+                meta.hasEmbeddedArtwork = true
+                if includeArtwork && meta.artworkData == nil && blockLen > 0 && blockLen <= 32 * 1024 * 1024 {
+                    if let block = try? fh.read(upToCount: blockLen), block.count == blockLen,
+                       let pic = parseFLACPicture(block) {
+                        meta.artworkData = pic.data
+                        meta.artworkMimeType = pic.mime
+                    }
+                }
+            }
+
+            pos += blockLenU64
+            if isLast { break }
+        }
+
+        if meta.bitrate == 0 && meta.duration > 0 && fileSize > 0 {
+            meta.bitrate = Int64((Double(fileSize) * 8.0) / meta.duration)
+        }
+        return meta
+    }
+
+    private static func parseFLACStreamInfo(_ block: Data, into meta: inout AudioTagMetadata) {
+        guard block.count >= 18 else { return }
+        let b10 = UInt64(block[10])
+        let b11 = UInt64(block[11])
+        let b12 = UInt64(block[12])
+        let b13 = UInt64(block[13])
+        let b14 = UInt64(block[14])
+        let b15 = UInt64(block[15])
+        let b16 = UInt64(block[16])
+        let b17 = UInt64(block[17])
+
+        let sr = Int((b10 << 12) | (b11 << 4) | (b12 >> 4))
+        let ch = Int(((b12 >> 1) & 0x07) + 1)
+        let bps = Int((((b12 & 0x01) << 4) | (b13 >> 4)) + 1)
+        let totalSamples = ((b13 & 0x0F) << 32) | (b14 << 24) | (b15 << 16) | (b16 << 8) | b17
+
+        meta.sampleRate = sr
+        meta.channels = ch
+        meta.bitDepth = bps
+        if sr > 0 && totalSamples > 0 {
+            meta.duration = Double(totalSamples) / Double(sr)
+        }
+    }
+
     private static func parseFLAC(_ data: Data, fileSize: Int64, includeArtwork: Bool, into meta: inout AudioTagMetadata) {
-        guard data.count >= 42, data.prefix(4) == Data("fLaC".utf8) else { return }
+        var offset = 0
+        if data.count >= 10 && data.prefix(3) == Data("ID3".utf8) {
+            let flags = data[5]
+            let id3BodySize = syncsafeInt(data[6], data[7], data[8], data[9])
+            let footerLen = (flags & 0x10) != 0 ? 10 : 0
+            offset = 10 + id3BodySize + footerLen
+        }
+        guard offset + 42 <= data.count, data.subdata(in: offset..<(offset + 4)) == Data("fLaC".utf8) else { return }
         meta.formatName = "FLAC"
-        var offset = 4
+        offset += 4
 
         while offset + 4 <= data.count {
             let headerByte = data[offset]
@@ -361,35 +517,22 @@ public enum NativeTagReaderWriter {
             let blockType = headerByte & 0x7F
             let blockLen = (Int(data[offset + 1]) << 16) | (Int(data[offset + 2]) << 8) | Int(data[offset + 3])
             offset += 4
-            guard offset + blockLen <= data.count else { break }
+            if offset + blockLen > data.count {
+                // Even if a header-only remote read truncated inside a large PICTURE block,
+                // record its presence so UI / Tag Editor does not falsely flag missing artwork.
+                if blockType == 6 {
+                    meta.hasEmbeddedArtwork = true
+                }
+                break
+            }
 
             let block = data.subdata(in: offset..<(offset + blockLen))
 
             if blockType == 0 && block.count >= 18 {
-                // STREAMINFO
-                let b10 = UInt64(block[10])
-                let b11 = UInt64(block[11])
-                let b12 = UInt64(block[12])
-                let b13 = UInt64(block[13])
-                let b14 = UInt64(block[14])
-                let b15 = UInt64(block[15])
-                let b16 = UInt64(block[16])
-                let b17 = UInt64(block[17])
-
-                let sr = Int((b10 << 12) | (b11 << 4) | (b12 >> 4))
-                let ch = Int(((b12 >> 1) & 0x07) + 1)
-                let bps = Int((((b12 & 0x01) << 4) | (b13 >> 4)) + 1)
-                let totalSamples = ((b13 & 0x0F) << 32) | (b14 << 24) | (b15 << 16) | (b16 << 8) | b17
-
-                meta.sampleRate = sr
-                meta.channels = ch
-                meta.bitDepth = bps
-                if sr > 0 && totalSamples > 0 {
-                    meta.duration = Double(totalSamples) / Double(sr)
-                }
+                parseFLACStreamInfo(block, into: &meta)
             } else if blockType == 4 {
                 // VORBIS_COMMENT
-                parseVorbisComment(block, into: &meta)
+                parseVorbisComment(block, includeArtwork: includeArtwork, into: &meta)
             } else if blockType == 6 {
                 // PICTURE
                 meta.hasEmbeddedArtwork = true
@@ -404,7 +547,7 @@ public enum NativeTagReaderWriter {
         }
     }
 
-    private static func parseVorbisComment(_ block: Data, into meta: inout AudioTagMetadata) {
+    private static func parseVorbisComment(_ block: Data, includeArtwork: Bool = false, into meta: inout AudioTagMetadata) {
         guard block.count >= 8 else { return }
         func u32LE(_ off: Int) -> Int {
             Int(block[off]) | (Int(block[off + 1]) << 8) | (Int(block[off + 2]) << 16) | (Int(block[off + 3]) << 24)
@@ -426,6 +569,17 @@ public enum NativeTagReaderWriter {
             if let eqIdx = rawBytes.firstIndex(of: 0x3D) { // '='
                 let key = (String(data: rawBytes[..<eqIdx], encoding: .ascii) ?? "").uppercased()
                 let valBytes = rawBytes[(eqIdx + 1)...]
+                if key == "METADATA_BLOCK_PICTURE" {
+                    meta.hasEmbeddedArtwork = true
+                    if includeArtwork && meta.artworkData == nil,
+                       let b64 = String(data: Data(valBytes), encoding: .ascii),
+                       let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                       let pic = parseFLACPicture(decoded) {
+                        meta.artworkData = pic.data
+                        meta.artworkMimeType = pic.mime
+                    }
+                    continue
+                }
                 let (val, repaired) = EncodingFixer.decodeRawBytes(Data(valBytes))
                 if repaired { meta.encodingRepaired = true }
                 assignTagField(key: key, value: val, into: &meta)
@@ -614,12 +768,156 @@ public enum NativeTagReaderWriter {
 
     // MARK: - 3. ID3v2.3 / v2.4 & ID3v1 Parser (with GBK/GB18030 Auto-Fix + USLT Lyrics + APIC Cover)
 
+    /// Walks ID3v2 frames via FileHandle so large APIC frames (>256 KB / >2 MB) never truncate tag parsing
+    /// and never load image bytes into RAM when `includeArtwork == false`.
+    private static func parseMP3ViaFileHandle(fh: FileHandle, fileSize: Int64, includeArtwork: Bool) -> AudioTagMetadata {
+        var meta = AudioTagMetadata(formatName: "MP3")
+        guard fileSize >= 10 else { return meta }
+
+        parseID3v2ViaFileHandle(fh: fh, fileSize: fileSize, includeArtwork: includeArtwork, into: &meta)
+
+        if (meta.title.isEmpty || meta.artist.isEmpty || meta.album.isEmpty) && fileSize >= 128 {
+            try? fh.seek(toOffset: UInt64(fileSize - 128))
+            if let v1Tail = try? fh.read(upToCount: 128), v1Tail.count == 128 {
+                parseID3v1(v1Tail, into: &meta)
+            }
+        }
+        return meta
+    }
+
+    private static func parseID3v2ViaFileHandle(
+        fh: FileHandle,
+        fileSize: Int64,
+        includeArtwork: Bool,
+        into meta: inout AudioTagMetadata
+    ) {
+        try? fh.seek(toOffset: 0)
+        guard let hdr = try? fh.read(upToCount: 10),
+              hdr.count == 10,
+              hdr.prefix(3) == Data("ID3".utf8) else {
+            return
+        }
+
+        let version = hdr[3]
+        let flags = hdr[5]
+        let tagSize = syncsafeInt(hdr[6], hdr[7], hdr[8], hdr[9])
+        let endOffset = min(UInt64(fileSize), UInt64(10 + tagSize))
+        var pos: UInt64 = 10
+
+        // Skip optional ID3v2.3 / v2.4 extended header if present.
+        if (flags & 0x40) != 0 && pos + 4 <= endOffset {
+            try? fh.seek(toOffset: pos)
+            if let extHdr = try? fh.read(upToCount: 4), extHdr.count == 4 {
+                let extSize: Int = version >= 4
+                    ? syncsafeInt(extHdr[0], extHdr[1], extHdr[2], extHdr[3])
+                    : Int(readU32BE(extHdr, offset: 0)) + 4
+                if extSize > 0 && pos + UInt64(extSize) <= endOffset {
+                    pos += UInt64(extSize)
+                }
+            }
+        }
+
+        while pos + 10 <= endOffset {
+            try? fh.seek(toOffset: pos)
+            guard let frameHdr = try? fh.read(upToCount: 10), frameHdr.count == 10 else { break }
+            if frameHdr[0] == 0 { break }
+            let frameId = String(data: frameHdr.prefix(4), encoding: .ascii) ?? ""
+            if frameId.isEmpty { break }
+
+            let frameSize: Int
+            if version >= 4 {
+                frameSize = syncsafeInt(frameHdr[4], frameHdr[5], frameHdr[6], frameHdr[7])
+            } else {
+                frameSize = Int(readU32BE(frameHdr, offset: 4))
+            }
+            pos += 10
+            guard frameSize > 0 else { break }
+
+            let frameSizeU64 = UInt64(frameSize)
+            if pos + frameSizeU64 > endOffset {
+                if frameId == "APIC" {
+                    meta.hasEmbeddedArtwork = true
+                }
+                break
+            }
+
+            if frameId == "APIC" {
+                meta.hasEmbeddedArtwork = true
+                if includeArtwork && meta.artworkData == nil && frameSize <= 32 * 1024 * 1024 {
+                    if let payload = try? fh.read(upToCount: frameSize), payload.count == frameSize,
+                       let (img, mime) = decodeID3APIC(payload) {
+                        meta.artworkData = img
+                        meta.artworkMimeType = mime
+                    }
+                }
+            } else if frameSize <= 4 * 1024 * 1024 && (frameId.hasPrefix("T") || frameId == "USLT" || frameId == "COMM") {
+                if let payload = try? fh.read(upToCount: frameSize), payload.count == frameSize {
+                    applyID3Frame(frameId: frameId, payload: payload, includeArtwork: includeArtwork, into: &meta)
+                }
+            }
+
+            pos += frameSizeU64
+        }
+    }
+
+    private static func applyID3Frame(
+        frameId: String,
+        payload: Data,
+        includeArtwork: Bool,
+        into meta: inout AudioTagMetadata
+    ) {
+        if frameId.hasPrefix("T") && frameId != "TXXX" {
+            let (text, repaired) = decodeID3TextPayload(payload)
+            if repaired { meta.encodingRepaired = true }
+            switch frameId {
+            case "TIT2": if !text.isEmpty { meta.title = text }
+            case "TPE1": if !text.isEmpty { meta.artist = text }
+            case "TALB": if !text.isEmpty { meta.album = text }
+            case "TPE2": if !text.isEmpty { meta.albumArtist = text }
+            case "TCON": if !text.isEmpty { meta.genre = text }
+            case "TYER", "TDRC": if let y = Int(text.prefix(4)) { meta.year = y }
+            case "TRCK": if let n = Int(text.split(separator: "/").first ?? "") { meta.trackNumber = n }
+            case "TPOS": if let n = Int(text.split(separator: "/").first ?? "") { meta.discNumber = n }
+            default: break
+            }
+        } else if frameId == "TXXX" {
+            if let (desc, val, repaired) = decodeID3TXXX(payload) {
+                if repaired { meta.encodingRepaired = true }
+                assignTagField(key: desc.uppercased(), value: val, into: &meta)
+            }
+        } else if frameId == "USLT" {
+            let (lyr, repaired) = decodeID3USLT(payload)
+            if repaired { meta.encodingRepaired = true }
+            if !lyr.isEmpty { meta.lyrics = lyr }
+        } else if frameId == "COMM" {
+            let (cmt, repaired) = decodeID3USLT(payload)
+            if repaired { meta.encodingRepaired = true }
+            if !cmt.isEmpty && meta.comment.isEmpty { meta.comment = cmt }
+        } else if frameId == "APIC" {
+            meta.hasEmbeddedArtwork = true
+            if includeArtwork && meta.artworkData == nil, let (img, mime) = decodeID3APIC(payload) {
+                meta.artworkData = img
+                meta.artworkMimeType = mime
+            }
+        }
+    }
+
     public static func parseID3v2(_ data: Data, includeArtwork: Bool, into meta: inout AudioTagMetadata) {
         guard data.count >= 10, data.prefix(3) == Data("ID3".utf8) else { return }
         let version = data[3]
+        let flags = data[5]
         let tagSize = syncsafeInt(data[6], data[7], data[8], data[9])
         let endOffset = min(data.count, 10 + tagSize)
         var pos = 10
+
+        if (flags & 0x40) != 0 && pos + 4 <= endOffset {
+            let extSize: Int = version >= 4
+                ? syncsafeInt(data[pos], data[pos + 1], data[pos + 2], data[pos + 3])
+                : Int(readU32BE(data, offset: pos)) + 4
+            if extSize > 0 && pos + extSize <= endOffset {
+                pos += extSize
+            }
+        }
 
         while pos + 10 <= endOffset {
             let frameId = String(data: data.subdata(in: pos..<(pos + 4)), encoding: .ascii) ?? ""
@@ -631,45 +929,17 @@ public enum NativeTagReaderWriter {
                 frameSize = Int(readU32BE(data, offset: pos + 4))
             }
             pos += 10
-            guard frameSize > 0, pos + frameSize <= endOffset else { break }
+            guard frameSize > 0 else { break }
+            if pos + frameSize > endOffset {
+                if frameId == "APIC" {
+                    meta.hasEmbeddedArtwork = true
+                }
+                break
+            }
 
             let payload = data.subdata(in: pos..<(pos + frameSize))
             pos += frameSize
-
-            if frameId.hasPrefix("T") && frameId != "TXXX" {
-                let (text, repaired) = decodeID3TextPayload(payload)
-                if repaired { meta.encodingRepaired = true }
-                switch frameId {
-                case "TIT2": if !text.isEmpty { meta.title = text }
-                case "TPE1": if !text.isEmpty { meta.artist = text }
-                case "TALB": if !text.isEmpty { meta.album = text }
-                case "TPE2": if !text.isEmpty { meta.albumArtist = text }
-                case "TCON": if !text.isEmpty { meta.genre = text }
-                case "TYER", "TDRC": if let y = Int(text.prefix(4)) { meta.year = y }
-                case "TRCK": if let n = Int(text.split(separator: "/").first ?? "") { meta.trackNumber = n }
-                case "TPOS": if let n = Int(text.split(separator: "/").first ?? "") { meta.discNumber = n }
-                default: break
-                }
-            } else if frameId == "TXXX" {
-                if let (desc, val, repaired) = decodeID3TXXX(payload) {
-                    if repaired { meta.encodingRepaired = true }
-                    assignTagField(key: desc.uppercased(), value: val, into: &meta)
-                }
-            } else if frameId == "USLT" {
-                let (lyr, repaired) = decodeID3USLT(payload)
-                if repaired { meta.encodingRepaired = true }
-                if !lyr.isEmpty { meta.lyrics = lyr }
-            } else if frameId == "COMM" {
-                let (cmt, repaired) = decodeID3USLT(payload)
-                if repaired { meta.encodingRepaired = true }
-                if !cmt.isEmpty && meta.comment.isEmpty { meta.comment = cmt }
-            } else if frameId == "APIC" {
-                meta.hasEmbeddedArtwork = true
-                if includeArtwork && meta.artworkData == nil, let (img, mime) = decodeID3APIC(payload) {
-                    meta.artworkData = img
-                    meta.artworkMimeType = mime
-                }
-            }
+            applyID3Frame(frameId: frameId, payload: payload, includeArtwork: includeArtwork, into: &meta)
         }
     }
 
@@ -1843,23 +2113,39 @@ public enum NativeTagReaderWriter {
     public static func sidecarArtworkURL(near audioURL: URL) -> URL? {
         let dir = audioURL.deletingLastPathComponent()
         let fm = FileManager.default
-        let candidates = ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "Cover.jpg", "Folder.jpg"]
+        let candidates = [
+            "cover.jpg", "cover.jpeg", "cover.png",
+            "folder.jpg", "folder.jpeg", "folder.png",
+            "front.jpg", "front.jpeg", "front.png",
+            "Cover.jpg", "Cover.jpeg", "Cover.png",
+            "Folder.jpg", "Folder.jpeg", "Folder.png",
+            "Front.jpg", "Front.jpeg", "Front.png"
+        ]
         for c in candidates {
             let u = dir.appendingPathComponent(c)
             if fm.fileExists(atPath: u.path) {
                 return u
             }
         }
-        // Fallback for Windows Media Player / legacy music folders (`AlbumArt_{...}_Large.jpg`, `AlbumArtSmall.jpg`)
+        // Fallback for case-variant cover names and legacy music folders (`AlbumArt_{...}_Large.jpg`, `AlbumArtSmall.jpg`)
         if let items = try? fm.contentsOfDirectory(atPath: dir.path) {
+            let preferredBaseNames: Set<String> = ["cover", "folder", "front", "album"]
             let artImages = items.filter { name in
                 guard !name.hasPrefix(".") else { return false }
                 let low = name.lowercased()
-                guard low.hasSuffix(".jpg") || low.hasSuffix(".jpeg") || low.hasSuffix(".png") else { return false }
-                return low.hasPrefix("albumart")
+                guard low.hasSuffix(".jpg") || low.hasSuffix(".jpeg") || low.hasSuffix(".png") || low.hasSuffix(".webp") else {
+                    return false
+                }
+                let stem = ((low as NSString).deletingPathExtension)
+                return preferredBaseNames.contains(stem) || low.hasPrefix("albumart")
             }.sorted { a, b in
-                let aLarge = a.lowercased().contains("large")
-                let bLarge = b.lowercased().contains("large")
+                let aLow = a.lowercased()
+                let bLow = b.lowercased()
+                let aCover = aLow.hasPrefix("cover.") || aLow.hasPrefix("folder.") || aLow.hasPrefix("front.")
+                let bCover = bLow.hasPrefix("cover.") || bLow.hasPrefix("folder.") || bLow.hasPrefix("front.")
+                if aCover != bCover { return aCover }
+                let aLarge = aLow.contains("large")
+                let bLarge = bLow.contains("large")
                 if aLarge != bLarge { return aLarge }
                 return a.localizedStandardCompare(b) == .orderedAscending
             }

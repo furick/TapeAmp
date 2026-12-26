@@ -4,8 +4,8 @@ import TapeAmpLibrary
 
 // ============================================================================
 // Walkman HD Plate Skin Manifest & Pixel-Calibrated Normalized Layout
-// - Day Plate  : "skin_walkman_day_shell"   (669 × 702, Brushed Silver + Cobalt Blue)
-// - Night Plate: "skin_walkman_night_shell" (669 × 702, Matte Obsidian + Champagne Gold)
+// - Day Plate  : "skin_walkman_day_shell"   (720 × 876, 1979 TPS-L2 Cobalt Blue + Satin Silver)
+// - Night Plate: "skin_walkman_night_shell" (720 × 876, Matte Obsidian + Satin Champagne Gold)
 // - Both plates are 100% pixel-locked with identical cutout & hotspot geometry.
 // ============================================================================
 
@@ -25,8 +25,8 @@ public enum WalkmanSkinManifest: TapeAmpSkinManifest {
             usesLiveMeters: false,
             usesAlbumRack: true,
             supportsPhysicalMediaSwap: true,
-            soloChassisSize: CGSize(width: 492, height: 516),
-            compactCompanionSize: CGSize(width: 316, height: 516),
+            soloChassisSize: CGSize(width: 428, height: 521),
+            compactCompanionSize: CGSize(width: 316, height: 521),
             miniWindowSize: CGSize(width: 344, height: 192),
             defaultWindowSize: CGSize(width: 920, height: 640),
             minWindowSize: CGSize(width: 520, height: 580),
@@ -53,37 +53,39 @@ public enum WalkmanSkinManifest: TapeAmpSkinManifest {
 }
 
 /// Exact pixel-calibrated normalized coordinates (`0.0 ... 1.0`) shared 1:1 by both
-/// `skin_walkman_day_shell.png` and `skin_walkman_night_shell.png` (`669 × 702`).
+/// `skin_walkman_day_shell.png` and `skin_walkman_night_shell.png` (`720 × 876`, 1979 TPS-L2 homage).
 public struct WalkmanHDPlateLayout: Equatable, Codable, Sendable {
     public static let dayPlateAssetName: String = "skin_walkman_day_shell"
     public static let nightPlateAssetName: String = "skin_walkman_night_shell"
 
-    public var plateAspectRatio: CGFloat = 669.0 / 702.0 // 0.9530
+    public var plateAspectRatio: CGFloat = 720.0 / 876.0 // 0.8219
 
-    // Recessed Cassette Cutout Window (exact alpha hole is 0.1271, 0.2137, 0.7220, 0.4330;
-    // 0.002 bleed behind bevel prevents any sub-pixel light leak).
-    public var cassetteWindowRect = CGRect(x: 0.125, y: 0.212, width: 0.726, height: 0.436)
+    // Recessed Cassette Cutout Window inside the hinged blue/obsidian door
+    // (exact alpha cutout + 0.002 bleed behind dark bezel prevents any sub-pixel light leak).
+    public var cassetteWindowRect = CGRect(x: 0.1945, y: 0.3160, width: 0.5505, height: 0.2722)
 
-    // Upper-Left Power / Operation LED
-    public var ledPoint = CGPoint(x: 0.118, y: 0.120)
+    // Upper Operation LED Dot beside TAPEAMP silkscreen
+    public var ledPoint = CGPoint(x: 0.316, y: 0.143)
 
-    // 5 Physical Metallic Transport Buttons
-    public var previous = CGRect(x: 0.120, y: 0.746, width: 0.143, height: 0.056)
-    public var playPause = CGRect(x: 0.265, y: 0.746, width: 0.147, height: 0.056)
-    public var stop = CGRect(x: 0.414, y: 0.746, width: 0.148, height: 0.056)
-    public var next = CGRect(x: 0.564, y: 0.746, width: 0.147, height: 0.056)
-    public var eject = CGRect(x: 0.714, y: 0.746, width: 0.143, height: 0.056)
+    // 5 Asymmetric Mechanical Piano Keys (downward-extended grooved TPS-L2 Play/Pause key)
+    public var previous = CGRect(x: 0.115, y: 0.742, width: 0.138, height: 0.106)
+    public var playPause = CGRect(x: 0.257, y: 0.742, width: 0.138, height: 0.134)
+    public var stop = CGRect(x: 0.399, y: 0.742, width: 0.139, height: 0.106)
+    public var next = CGRect(x: 0.542, y: 0.742, width: 0.139, height: 0.106)
+    public var eject = CGRect(x: 0.685, y: 0.742, width: 0.139, height: 0.106)
 
-    // 2 Lower Circular Metallic Utility Buttons
-    public var eqButton = CGRect(x: 0.104, y: 0.864, width: 0.062, height: 0.060)
-    public var modeButton = CGRect(x: 0.812, y: 0.864, width: 0.062, height: 0.060)
+    // Top-Right Iconic Protruding Orange Hot-Key (EQ) + Bottom-Right Circular Mode Button
+    public var eqButton = CGRect(x: 0.686, y: 0.003, width: 0.138, height: 0.037)
+    public var modeButton = CGRect(x: 0.728, y: 0.913, width: 0.063, height: 0.053)
 
-    // Right-Side Metallic Volume Rocker (+ / -)
-    public var volumeUp = CGRect(x: 0.955, y: 0.236, width: 0.045, height: 0.128)
-    public var volumeDown = CGRect(x: 0.955, y: 0.370, width: 0.045, height: 0.128)
+    // Right-Side Knurled Rotating Metallic Volume Thumbwheel (+ / -)
+    public var volumeUp = CGRect(x: 0.931, y: 0.244, width: 0.069, height: 0.148)
+    public var volumeDown = CGRect(x: 0.931, y: 0.399, width: 0.069, height: 0.148)
+    /// Exact protruding cylindrical knurled drum for live 0-Hz rotational ridge feedback.
+    public var volumeWheelRect = CGRect(x: 0.949, y: 0.336, width: 0.046, height: 0.130)
 
-    // Lower Brushed-Metal Recessed Scrubber & Micro Readout Bay
-    public var scrubberBayRect = CGRect(x: 0.196, y: 0.866, width: 0.588, height: 0.056)
+    // Slim Lower Recessed Linear Scrubber & Micro OLED Readout Slot
+    public var scrubberBayRect = CGRect(x: 0.252, y: 0.916, width: 0.436, height: 0.046)
 
     public init() {}
 
@@ -109,7 +111,7 @@ public struct WalkmanHDPlateLayout: Equatable, Codable, Sendable {
             )
         }
         return [
-            "// Calibrated WalkmanHDPlateLayout (skin_walkman_day_shell / skin_walkman_night_shell, 669×702)",
+            "// Calibrated WalkmanHDPlateLayout (skin_walkman_day_shell / skin_walkman_night_shell, 720×876)",
             String(format: "    public var plateAspectRatio: CGFloat = %.4f", plateAspectRatio),
             fmtRect("cassetteWindowRect", cassetteWindowRect),
             String(format: "    public var ledPoint           = CGPoint(x: %.3f, y: %.3f)", ledPoint.x, ledPoint.y),
@@ -122,6 +124,7 @@ public struct WalkmanHDPlateLayout: Equatable, Codable, Sendable {
             fmtRect("modeButton", modeButton),
             fmtRect("volumeUp", volumeUp),
             fmtRect("volumeDown", volumeDown),
+            fmtRect("volumeWheelRect", volumeWheelRect),
             fmtRect("scrubberBayRect", scrubberBayRect)
         ].joined(separator: "\n")
     }

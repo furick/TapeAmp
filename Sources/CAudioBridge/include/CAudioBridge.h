@@ -23,6 +23,9 @@ size_t pd_ring_available_read(const PDRingBuffer * _Nonnull rb);
 size_t pd_ring_available_write(const PDRingBuffer * _Nonnull rb);
 size_t pd_ring_write(PDRingBuffer * _Nonnull rb, const uint8_t * _Nonnull data, size_t len);
 size_t pd_ring_read(PDRingBuffer * _Nonnull rb, uint8_t * _Nonnull out_data, size_t len);
+void pd_ring_record_io_callback(PDRingBuffer * _Nonnull rb);
+uint64_t pd_ring_io_callback_count(const PDRingBuffer * _Nonnull rb);
+void pd_ring_reset_io_callback_count(PDRingBuffer * _Nonnull rb);
 
 // ============================================================================
 // 2. FFmpeg Decoder (Local File + Custom Remote AVIOContext Bridge)

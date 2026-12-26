@@ -9,6 +9,7 @@ struct PDRingBuffer {
     size_t mask;
     _Atomic size_t write_pos;
     _Atomic size_t read_pos;
+    _Atomic uint64_t io_callback_count;
 };
 
 static size_t next_power_of_two(size_t v) {
@@ -37,6 +38,7 @@ PDRingBuffer *pd_ring_create(size_t min_capacity_bytes) {
     rb->mask = cap - 1;
     atomic_init(&rb->write_pos, 0);
     atomic_init(&rb->read_pos, 0);
+    atomic_init(&rb->io_callback_count, 0);
     return rb;
 }
 
@@ -107,4 +109,16 @@ size_t pd_ring_read(PDRingBuffer *rb, uint8_t *out_data, size_t len) {
 
     atomic_store_explicit(&rb->read_pos, r + to_read, memory_order_release);
     return to_read;
+}
+
+void pd_ring_record_io_callback(PDRingBuffer *rb) {
+    atomic_fetch_add_explicit(&rb->io_callback_count, 1, memory_order_relaxed);
+}
+
+uint64_t pd_ring_io_callback_count(const PDRingBuffer *rb) {
+    return atomic_load_explicit(&rb->io_callback_count, memory_order_acquire);
+}
+
+void pd_ring_reset_io_callback_count(PDRingBuffer *rb) {
+    atomic_store_explicit(&rb->io_callback_count, 0, memory_order_release);
 }

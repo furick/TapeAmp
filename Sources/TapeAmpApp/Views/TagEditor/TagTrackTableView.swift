@@ -11,11 +11,11 @@ public struct TagTrackTableView: View {
     // Fixed column widths keep header & virtualized LazyVStack rows pixel-aligned while scrolling horizontally.
     private let colStatusW: CGFloat = 34
     private let colTrackW: CGFloat = 58
-    private let colTitleW: CGFloat = 170
-    private let colArtistW: CGFloat = 135
-    private let colAlbumW: CGFloat = 155
-    private let colAlbumArtistW: CGFloat = 130
-    private let colYearW: CGFloat = 56
+    private let colTitleW: CGFloat = 150
+    private let colArtistW: CGFloat = 115
+    private let colAlbumW: CGFloat = 140
+    private let colAlbumArtistW: CGFloat = 110
+    private let colYearW: CGFloat = 52
     private let colGenreW: CGFloat = 92
     private let colBadgesW: CGFloat = 56
     private let colFormatW: CGFloat = 68
@@ -72,7 +72,7 @@ public struct TagTrackTableView: View {
                     HStack(spacing: 4) {
                         Text(mode.rawValue)
                         if let count, count > 0 {
-                            Text("\(count)")
+                            Text(verbatim: String(count))
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 0.5)
@@ -217,7 +217,7 @@ public struct TagTrackTableView: View {
             }
             .frame(width: colStatusW, alignment: .center)
 
-            Text(discTrackStr)
+            Text(verbatim: discTrackStr)
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 6)
@@ -241,7 +241,7 @@ public struct TagTrackTableView: View {
                 anomalyTooltip: anomaly?.reasonDetail
             )
 
-            Text(prop.proposedYear > 0 ? "\(prop.proposedYear)" : "")
+            Text(verbatim: prop.proposedYear > 0 ? String(prop.proposedYear) : "")
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundColor(prop.proposedYear != prop.track.year ? .accentColor : .secondary)
                 .padding(.horizontal, 6)

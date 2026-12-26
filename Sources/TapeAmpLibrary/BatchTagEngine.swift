@@ -446,20 +446,22 @@ public final class BatchTagEngine: @unchecked Sendable {
             let hydratedTrack = fullById[rawTrack.id] ?? rawTrack
             var prop = BatchTagProposal(track: hydratedTrack)
 
-            if hydratedTrack.originType == .local && hydratedTrack.cueStartFrame == 0 &&
+            if hydratedTrack.originType == .local &&
                FileManager.default.fileExists(atPath: hydratedTrack.filePath) {
                 let embedded = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: hydratedTrack.filePath, includeArtwork: false)
                 prop.hasEmbeddedArtworkOnDisk = embedded.hasEmbeddedArtwork
-                prop.hasEmbeddedLyricsOnDisk = !embedded.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                prop.baselineLyrics = embedded.lyrics
-                prop.proposedLyrics = embedded.lyrics
-                if !embedded.comment.isEmpty || hydratedTrack.comment.isEmpty {
-                    prop.baselineComment = embedded.comment
-                    prop.proposedComment = embedded.comment
-                }
-                if let lrcURL = NativeTagReaderWriter.sidecarLyricsURL(forAudioFilePath: hydratedTrack.filePath) {
-                    prop.sidecarLyricsPath = lrcURL.path
-                    prop.sidecarLyricsPreview = try? EncodingFixer.decodeTextFile(at: lrcURL)
+                if hydratedTrack.cueStartFrame == 0 {
+                    prop.hasEmbeddedLyricsOnDisk = !embedded.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    prop.baselineLyrics = embedded.lyrics
+                    prop.proposedLyrics = embedded.lyrics
+                    if !embedded.comment.isEmpty || hydratedTrack.comment.isEmpty {
+                        prop.baselineComment = embedded.comment
+                        prop.proposedComment = embedded.comment
+                    }
+                    if let lrcURL = NativeTagReaderWriter.sidecarLyricsURL(forAudioFilePath: hydratedTrack.filePath) {
+                        prop.sidecarLyricsPath = lrcURL.path
+                        prop.sidecarLyricsPreview = try? EncodingFixer.decodeTextFile(at: lrcURL)
+                    }
                 }
                 if let artURL = NativeTagReaderWriter.sidecarArtworkURL(near: URL(fileURLWithPath: hydratedTrack.filePath)) {
                     prop.sidecarArtworkPath = artURL.path

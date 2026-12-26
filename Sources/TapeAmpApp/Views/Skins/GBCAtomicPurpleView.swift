@@ -644,7 +644,7 @@ private struct GBCLiveTFTDisplay: View {
                         .foregroundColor(Color(hex: "#1e1b4b"))
                         .lineLimit(1)
 
-                    Text(store.currentTrack?.artist ?? "点击顶部卡带选择专辑")
+                    Text(store.currentTrack?.artist ?? "拖入音频或打开曲库换带")
                         .font(.system(size: max(7, 9 * s), weight: .bold))
                         .foregroundColor(Color(hex: "#374151"))
                         .lineLimit(1)

@@ -67,6 +67,21 @@ public final class SecondClockStore: ObservableObject {
     @Published public var durationSecond: Int = 0
 }
 
+/// Isolated track selection state so single/multi-clicking rows in a 6,790+ track library
+/// NEVER invalidates `TapeAmpStore`, `LibraryWindowView`, or off-screen rows (`O(visible rows)`).
+@MainActor
+public final class TrackSelectionStore: ObservableObject {
+    @Published public var selectedTrackIDs: Set<String> = []
+}
+
+/// Isolated current-track & playing-state highlight store for library/history rows so play/pause
+/// or track changes only re-render visible rows without diffing all 6,790 rows.
+@MainActor
+public final class PlaybackRowStateStore: ObservableObject {
+    @Published public var currentTrackID: String? = nil
+    @Published public var isPlaying: Bool = false
+}
+
 /// High-frequency (10–30 Hz) playback clock, level meters & active lyric index isolated from `TapeAmpStore`.
 /// Only tiny leaf views (scrubber, digital clock, VU/spectrum, Walkman bay, lyrics) observe this object,
 /// dropping full-library SwiftUI diffing during playback from 30 Hz -> 0 Hz!
@@ -123,12 +138,28 @@ public final class TapeAmpStore: ObservableObject {
     public let eqRepository: EQPresetRepository
     public let remoteController: InlineRemoteController
     public let clock = PlaybackClockStore()
+    public let selection = TrackSelectionStore()
+    public let playbackRowState = PlaybackRowStateStore()
     /// Shared cross-skin library navigation & drill-down session (Modern, Hardware Wing, and Winamp ML).
     public let librarySession = LibrarySessionController()
 
     // Playback Published State (low-frequency ONLY — never fires at 10–30 Hz!)
-    @Published public var playbackState: PlaybackState = .stopped
-    @Published public var currentTrack: TrackRecord?
+    @Published public var playbackState: PlaybackState = .stopped {
+        didSet {
+            let playing = (playbackState == .playing)
+            if playbackRowState.isPlaying != playing {
+                playbackRowState.isPlaying = playing
+            }
+        }
+    }
+    @Published public var currentTrack: TrackRecord? {
+        didSet {
+            let tid = currentTrack?.id
+            if playbackRowState.currentTrackID != tid {
+                playbackRowState.currentTrackID = tid
+            }
+        }
+    }
     @Published public var currentStreamFormat: AudioStreamFormat?
     @Published public var signalPath: SignalPathSnapshot = .idle
     @Published public var volume: Float = 0.85
@@ -228,7 +259,15 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var stats: LibraryStats = .empty
     @Published public var scanProgress: ScanProgress?
     // Strict macOS native selection: starts empty! Floating batch bar ONLY appears when >= 2 selected.
-    @Published public var selectedTrackIDs: Set<String> = []
+    // Backed by isolated `selection` store so clicking rows never invalidates `TapeAmpStore` or all 6,790 rows.
+    public var selectedTrackIDs: Set<String> {
+        get { selection.selectedTrackIDs }
+        set {
+            if selection.selectedTrackIDs != newValue {
+                selection.selectedTrackIDs = newValue
+            }
+        }
+    }
     public var lastSelectedTrackID: String?
     @Published public var remoteSources: [RemoteSourceConfig] = []
     @Published public var sourceReachability: [String: SourceReachabilityState] = [:]
@@ -524,6 +563,8 @@ public final class TapeAmpStore: ObservableObject {
     private var volumeReconcileTask: Task<Void, Never>?
     private var deviceVolumeSettleTask: Task<Void, Never>?
     private var appDidBecomeActiveObserver: NSObjectProtocol?
+    private var workspaceDidWakeObserver: NSObjectProtocol?
+    private var screensDidWakeObserver: NSObjectProtocol?
     private var preMuteVolume: Float = 0.25
     private var consecutiveUnreachableSkips: Int = 0
     private var plannedNextTrackID: String?
@@ -750,11 +791,44 @@ public final class TapeAmpStore: ObservableObject {
                 self?.syncVolumeFromSystem()
             }
         }
+
+        // Recover Bluetooth / CoreAudio IOProc cleanly after Clamshell DarkWake, sleep/wake, or KVM display wake
+        self.workspaceDidWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshDevices()
+                self.syncVolumeFromSystem()
+                self.audioEngine.requestHardwareRecovery(reason: "NSWorkspace.didWake")
+            }
+        }
+
+        self.screensDidWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshDevices()
+                self.syncVolumeFromSystem()
+                self.audioEngine.requestHardwareRecovery(reason: "NSWorkspace.screensDidWake")
+            }
+        }
     }
 
     deinit {
         if let observer = appDidBecomeActiveObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = workspaceDidWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let observer = screensDidWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
     }
 
@@ -1542,6 +1616,27 @@ public final class TapeAmpStore: ObservableObject {
         return true
     }
 
+    /// Plays the current track selection on Return:
+    /// - Single selection: plays that track inside the full visible queue.
+    /// - Multi-selection: plays all selected tracks in visible list order.
+    public func playSelectedTracksIfAny(in visibleTracks: [TrackRecord]) -> Bool {
+        guard !selectedTrackIDs.isEmpty else { return false }
+        if selectedTrackIDs.count == 1 {
+            return playSingleSelectedTrackIfAny(in: visibleTracks)
+        }
+        let selected = selectedTrackIDs
+        var seen: Set<String> = []
+        var ordered: [TrackRecord] = []
+        for track in visibleTracks where selected.contains(track.id) {
+            if seen.insert(track.id).inserted {
+                ordered.append(track)
+            }
+        }
+        guard let first = ordered.first else { return false }
+        playTrack(first, inQueue: ordered)
+        return true
+    }
+
     // MARK: - Permanent Library Import vs. Ad-Hoc Temporary Play Queue
 
     public func importLocalFolders(_ paths: [String]) async {
@@ -1582,7 +1677,7 @@ public final class TapeAmpStore: ObservableObject {
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
         panel.prompt = append ? "追加到列表" : "加入播放列表"
-        panel.message = "选择音频文件或文件夹加入临时播放列表（不改动曲库；红心收藏将自动保留）"
+        panel.message = "选择音频文件或文件夹立即播放"
         var allowed: [UTType] = [.folder, .audio]
         for ext in ["flac", "ape", "wv", "dsf", "dff", "cue", "ogg", "opus", "alac", "m4a", "wav", "aiff", "aif", "mp3"] {
             if let ut = UTType(filenameExtension: ext), !allowed.contains(ut) {
@@ -1741,7 +1836,7 @@ public final class TapeAmpStore: ObservableObject {
                     let fresh = loaded.filter { !existingIDs.contains($0.id) }
                     if !fresh.isEmpty {
                         self.playQueue.append(contentsOf: fresh)
-                        self.showTemporaryBanner("已追加 \(fresh.count) 首至临时播放列表")
+                        self.showTemporaryBanner("已加入播放队列（\(fresh.count) 首）")
                     }
                     if autoPlay, self.currentTrack == nil, let first = loaded.first {
                         self.playTrack(first, inQueue: self.playQueue)
@@ -1753,7 +1848,7 @@ public final class TapeAmpStore: ObservableObject {
                         self.playQueue = loaded
                         self.queueIndex = 0
                     }
-                    self.showTemporaryBanner("已加入临时播放列表（\(loaded.count) 首 · 不改动曲库）")
+                    self.showTemporaryBanner("已加入播放队列（\(loaded.count) 首）")
                 }
             }
         }
@@ -2317,6 +2412,89 @@ public final class TapeAmpStore: ObservableObject {
         libraryDataRevision &+= 1
         libraryContentRevision &+= 1
         refreshLibraryState()
+    }
+
+    /// Sets favorite status for one or more tracks in a single SQLite transaction,
+    /// respecting Promote-on-Commit for ad-hoc tracks and refreshing memory state once.
+    public func setFavorite(_ isFavorite: Bool, for targetTracks: [TrackRecord]) {
+        guard !targetTracks.isEmpty else { return }
+        var seen: Set<String> = []
+        var uniqueTracks: [TrackRecord] = []
+        uniqueTracks.reserveCapacity(targetTracks.count)
+        for track in targetTracks where seen.insert(track.id).inserted {
+            uniqueTracks.append(track)
+        }
+        guard !uniqueTracks.isEmpty else { return }
+
+        let ids = uniqueTracks.map(\.id)
+        let idSet = Set(ids)
+        database.ensureTracksIndexedForCommit(uniqueTracks)
+        database.setFavorites(isFavorite, forTrackIds: ids)
+
+        if let cur = currentTrack, idSet.contains(cur.id) {
+            currentTrack?.isFavorite = isFavorite
+        }
+        for i in playQueue.indices where idSet.contains(playQueue[i].id) {
+            playQueue[i].isFavorite = isFavorite
+        }
+        for i in tracks.indices where idSet.contains(tracks[i].id) {
+            tracks[i].isFavorite = isFavorite
+        }
+        for i in allFilteredTracks.indices where idSet.contains(allFilteredTracks[i].id) {
+            allFilteredTracks[i].isFavorite = isFavorite
+        }
+        for i in playHistory.indices where idSet.contains(playHistory[i].track.id) {
+            var updatedTrack = playHistory[i].track
+            updatedTrack.isFavorite = isFavorite
+            playHistory[i] = PlayHistoryEntry(
+                id: playHistory[i].id,
+                track: updatedTrack,
+                playedAt: playHistory[i].playedAt
+            )
+        }
+
+        libraryDataRevision &+= 1
+        libraryContentRevision &+= 1
+        refreshLibraryState()
+
+        if uniqueTracks.count > 1 {
+            showTemporaryBanner(isFavorite ? "已将 \(uniqueTracks.count) 首加入红心收藏" : "已取消 \(uniqueTracks.count) 首红心收藏")
+        }
+    }
+
+    /// Removes one or more tracks from a custom playlist ONLY (strictly non-destructive; never touches disk files).
+    public func removeTracks(_ trackIDs: [String], fromPlaylist playlistID: String) {
+        let uniqueIDs = Array(Set(trackIDs))
+        guard !uniqueIDs.isEmpty else { return }
+        database.removeTracks(uniqueIDs, fromPlaylist: playlistID)
+
+        let removedSet = Set(uniqueIDs)
+        if !selectedTrackIDs.isDisjoint(with: removedSet) {
+            selectedTrackIDs.subtract(removedSet)
+        }
+        if let last = lastSelectedTrackID, removedSet.contains(last) {
+            lastSelectedTrackID = nil
+        }
+
+        refreshLibraryState()
+        showTemporaryBanner(uniqueIDs.count == 1 ? "已从歌单移出" : "已从歌单移出 \(uniqueIDs.count) 首")
+    }
+
+    /// Removes tracks from the currently viewed custom playlist if one is active (strictly non-destructive).
+    public func removeTracksFromActiveCustomPlaylist(_ trackIDs: [String]) {
+        guard case .playlist(let playlistID) = destination else { return }
+        removeTracks(trackIDs, fromPlaylist: playlistID)
+    }
+
+    /// Promotes any ad-hoc tracks if needed and adds `trackIDs` to the specified custom playlist in one step.
+    public func addTracks(_ trackIDs: [String], toPlaylist playlist: PlaylistRecord) {
+        var seen: Set<String> = []
+        let uniqueIDs = trackIDs.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return }
+        ensureTracksPromotedForCommit(trackIDs: uniqueIDs)
+        database.addTracks(uniqueIDs, toPlaylist: playlist.id)
+        refreshLibraryState()
+        showTemporaryBanner("已将 \(uniqueIDs.count) 首加入「\(playlist.name)」")
     }
 
     public func setRating(for track: TrackRecord, rating: Int) {

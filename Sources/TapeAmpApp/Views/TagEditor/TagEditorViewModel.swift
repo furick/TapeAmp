@@ -44,6 +44,18 @@ public final class TagEditorViewModel: ObservableObject {
     @Published public var primarySelectedID: String?
     private var selectionAnchorID: String?
 
+    /// Incremented whenever proposals are replaced or mutated outside live text-field typing
+    /// (hydrate, revert, clear, online match, split-album merge, batch toolbox, post-save reload)
+    /// so active text fields resync their draft text cleanly.
+    @Published public private(set) var modelEditRevision: UInt64 = 0
+
+    // Snapshot of the current selection's field values taken before live typing starts,
+    // ensuring multi-select `<keep>` edits and backspacing a mixed field back to empty remain lossless.
+    private var editSessionSelectionIDs: Set<String> = []
+    private var editSessionBaseStrings: [String: [TagFieldKey: String]] = [:]
+    private var editSessionBaseInts: [String: [TagFieldKey: Int]] = [:]
+    private var editSessionMixedFields: Set<TagFieldKey> = []
+
     @Published public var inspectorTab: TagInspectorTab = .tags
     @Published public var filterMode: TagTableFilterMode = .all
     @Published public var searchText: String = ""
@@ -79,6 +91,7 @@ public final class TagEditorViewModel: ObservableObject {
     @Published public var isCommitting: Bool = false
     @Published public var statusBanner: String?
     @Published public var statusBannerIsError: Bool = false
+    private var bannerDismissTask: Task<Void, Never>?
 
     public var onRequestClose: (() -> Void)?
 
@@ -92,6 +105,7 @@ public final class TagEditorViewModel: ObservableObject {
 
     deinit {
         coverLoadTask?.cancel()
+        bannerDismissTask?.cancel()
     }
 
     public func hydrateInitialTracks() {
@@ -109,6 +123,7 @@ public final class TagEditorViewModel: ObservableObject {
                     self.primarySelectedID = first.id
                     self.selectionAnchorID = first.id
                 }
+                self.resetEditSession(bumpRevision: true)
                 self.isHydrating = false
                 self.recomputeAnomalies()
                 self.refreshCoverPreviewForPrimarySelection()
@@ -280,6 +295,7 @@ public final class TagEditorViewModel: ObservableObject {
             primarySelectedID = trackID
             selectionAnchorID = trackID
         }
+        resetEditSession(bumpRevision: false)
         refreshCoverPreviewForPrimarySelection()
     }
 
@@ -289,6 +305,7 @@ public final class TagEditorViewModel: ObservableObject {
         if primarySelectedID == nil || !selectedIDs.contains(primarySelectedID!) {
             primarySelectedID = visible.first?.id
         }
+        resetEditSession(bumpRevision: false)
         refreshCoverPreviewForPrimarySelection()
     }
 
@@ -301,10 +318,127 @@ public final class TagEditorViewModel: ObservableObject {
         selectedIDs = [nextID]
         primarySelectedID = nextID
         selectionAnchorID = nextID
+        resetEditSession(bumpRevision: false)
         refreshCoverPreviewForPrimarySelection()
     }
 
-    // MARK: - Multi-Select Field State & Edits
+    // MARK: - Multi-Select Field State & Live Edits
+
+    private func resetEditSession(bumpRevision: Bool) {
+        editSessionSelectionIDs.removeAll()
+        editSessionBaseStrings.removeAll()
+        editSessionBaseInts.removeAll()
+        editSessionMixedFields.removeAll()
+        if bumpRevision {
+            modelEditRevision &+= 1
+        }
+    }
+
+    private func ensureEditSessionCaptured() {
+        guard editSessionSelectionIDs != selectedIDs else { return }
+        editSessionSelectionIDs = selectedIDs
+        editSessionBaseStrings.removeAll()
+        editSessionBaseInts.removeAll()
+        editSessionMixedFields.removeAll()
+
+        let sel = selectedProposals
+        guard !sel.isEmpty else { return }
+
+        let textFields: [TagFieldKey] = [.title, .artist, .album, .albumArtist, .genre, .comment, .lyrics]
+        let intFields: [TagFieldKey] = [.year, .trackNumber, .discNumber]
+
+        for p in sel {
+            editSessionBaseStrings[p.id] = [
+                .title: p.proposedTitle,
+                .artist: p.proposedArtist,
+                .album: p.proposedAlbum,
+                .albumArtist: p.proposedAlbumArtist,
+                .genre: p.proposedGenre,
+                .comment: p.proposedComment,
+                .lyrics: p.proposedLyrics
+            ]
+            editSessionBaseInts[p.id] = [
+                .year: p.proposedYear,
+                .trackNumber: p.proposedTrackNumber,
+                .discNumber: p.proposedDiscNumber
+            ]
+        }
+
+        for f in textFields where fieldState(for: f).isMixed {
+            editSessionMixedFields.insert(f)
+        }
+        for f in intFields where fieldState(for: f).isMixed {
+            editSessionMixedFields.insert(f)
+        }
+    }
+
+    public func isFieldMixedAtSessionStart(_ field: TagFieldKey) -> Bool {
+        if editSessionSelectionIDs == selectedIDs {
+            return editSessionMixedFields.contains(field)
+        }
+        return fieldState(for: field).isMixed
+    }
+
+    /// Commits live typing from inspector text fields into `proposals` immediately on every keystroke
+    /// so `modifiedCount` and the Save button stay strictly in sync without requiring focus blur.
+    public func applyLiveTextInput(_ input: String, to field: TagFieldKey) {
+        guard !selectedIDs.isEmpty else { return }
+        ensureEditSessionCaptured()
+
+        let restoreMixedToBase = editSessionMixedFields.contains(field) && input.isEmpty
+        var albumChanged = false
+
+        for idx in proposals.indices where selectedIDs.contains(proposals[idx].id) {
+            let pid = proposals[idx].id
+            switch field {
+            case .title:
+                let base = editSessionBaseStrings[pid]?[.title] ?? proposals[idx].proposedTitle
+                proposals[idx].proposedTitle = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+            case .artist:
+                let base = editSessionBaseStrings[pid]?[.artist] ?? proposals[idx].proposedArtist
+                proposals[idx].proposedArtist = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+                albumChanged = true
+            case .album:
+                let base = editSessionBaseStrings[pid]?[.album] ?? proposals[idx].proposedAlbum
+                proposals[idx].proposedAlbum = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+                albumChanged = true
+            case .albumArtist:
+                let base = editSessionBaseStrings[pid]?[.albumArtist] ?? proposals[idx].proposedAlbumArtist
+                proposals[idx].proposedAlbumArtist = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+                albumChanged = true
+            case .genre:
+                let base = editSessionBaseStrings[pid]?[.genre] ?? proposals[idx].proposedGenre
+                proposals[idx].proposedGenre = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+            case .comment:
+                let base = editSessionBaseStrings[pid]?[.comment] ?? proposals[idx].proposedComment
+                proposals[idx].proposedComment = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+            case .year:
+                let base = editSessionBaseInts[pid]?[.year] ?? proposals[idx].proposedYear
+                proposals[idx].proposedYear = restoreMixedToBase ? base : MultiSelectTagResolver.applyIntInput(input, to: base)
+            case .trackNumber:
+                let base = editSessionBaseInts[pid]?[.trackNumber] ?? proposals[idx].proposedTrackNumber
+                proposals[idx].proposedTrackNumber = restoreMixedToBase ? base : MultiSelectTagResolver.applyIntInput(input, to: base)
+            case .discNumber:
+                let base = editSessionBaseInts[pid]?[.discNumber] ?? proposals[idx].proposedDiscNumber
+                proposals[idx].proposedDiscNumber = restoreMixedToBase ? base : MultiSelectTagResolver.applyIntInput(input, to: base)
+            case .lyrics:
+                let base = editSessionBaseStrings[pid]?[.lyrics] ?? proposals[idx].proposedLyrics
+                proposals[idx].proposedLyrics = restoreMixedToBase ? base : MultiSelectTagResolver.applyStringInput(input, to: base)
+            case .artwork:
+                break
+            }
+        }
+        if albumChanged { recomputeAnomalies() }
+    }
+
+    /// Flushes any active AppKit text field / IME composition before checking `modifiedCount` or saving.
+    public func flushPendingFieldEdits() {
+        if let win = NSApp.keyWindow,
+           let responder = win.firstResponder,
+           responder is NSTextView {
+            win.makeFirstResponder(nil)
+        }
+    }
 
     public func fieldState(for field: TagFieldKey) -> MultiSelectFieldState {
         let sel = selectedProposals
@@ -404,6 +538,7 @@ public final class TagEditorViewModel: ObservableObject {
         for idx in proposals.indices where targets.contains(proposals[idx].id) {
             proposals[idx].clearAllTextTags()
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         setBanner("已清空 \(targets.count) 首曲目的全部文本标签（保存前可随时撤销）", isError: false)
     }
@@ -413,6 +548,7 @@ public final class TagEditorViewModel: ObservableObject {
         for idx in proposals.indices where targets.contains(proposals[idx].id) {
             proposals[idx].resetToTrackBaseline()
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         refreshCoverPreviewForPrimarySelection()
         setBanner("已还原 \(targets.count) 首曲目的未保存修改", isError: false)
@@ -422,6 +558,7 @@ public final class TagEditorViewModel: ObservableObject {
         for idx in proposals.indices {
             proposals[idx].resetToTrackBaseline()
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         refreshCoverPreviewForPrimarySelection()
         setBanner("已撤销全部未保存修改", isError: false)
@@ -450,6 +587,7 @@ public final class TagEditorViewModel: ObservableObject {
             if !cleanAA.isEmpty { proposals[idx].proposedAlbumArtist = cleanAA }
             proposals[idx].statusNote = "已统一专辑分组（保存后生效）"
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         setBanner("已将 \(group.trackIDs.count) 首曲目统一为「\(cleanAlbum) · \(cleanAA)」", isError: false)
     }
@@ -465,6 +603,7 @@ public final class TagEditorViewModel: ObservableObject {
                 proposals[idx].statusNote = "已统一专辑分组（保存后生效）"
             }
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         setBanner("已一键合并 \(snapshot.count) 组拆分专辑，点击「保存并写入」即可生效", isError: false)
     }
@@ -524,6 +663,7 @@ public final class TagEditorViewModel: ObservableObject {
                 }
             )
             self.proposals = matched
+            self.resetEditSession(bumpRevision: true)
             self.isScraping = false
             self.scrapeProgressText = ""
             self.recomputeAnomalies()
@@ -710,6 +850,7 @@ public final class TagEditorViewModel: ObservableObject {
                 proposals[idx].proposedTrackNumber = offset + 1
             }
         }
+        resetEditSession(bumpRevision: true)
         setBanner("已按当前列表顺序为 \(targetOrderedIDs.count) 首曲目编号 01…\(String(format: "%02d", targetOrderedIDs.count))", isError: false)
     }
 
@@ -726,6 +867,7 @@ public final class TagEditorViewModel: ObservableObject {
                 proposals[idx].proposedLyrics = EncodingFixer.convertChineseScript(proposals[idx].proposedLyrics, to: mode)
             }
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         let label = mode == .simplified ? "简体" : "繁体"
         setBanner("已将 \(selectedIDs.count) 首曲目标签转为\(label)", isError: false)
@@ -749,6 +891,7 @@ public final class TagEditorViewModel: ObservableObject {
             if let y = extracted["year"], let n = Int(y) { proposals[idx].proposedYear = n }
             matched += 1
         }
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         setBanner(matched > 0 ? "已从文件名提取 \(matched) 首曲目标签" : "当前模板未匹配到任何文件名", isError: matched == 0)
     }
@@ -764,6 +907,7 @@ public final class TagEditorViewModel: ObservableObject {
             caseSensitive: caseSensitive,
             useRegex: useRegex
         )
+        resetEditSession(bumpRevision: true)
         recomputeAnomalies()
         setBanner(count > 0 ? "已替换 \(count) 首曲目中的匹配内容" : "未找到可替换的内容", isError: count == 0)
     }
@@ -882,6 +1026,7 @@ public final class TagEditorViewModel: ObservableObject {
 
     public func saveChanges() {
         guard !isCommitting else { return }
+        flushPendingFieldEdits()
         let toCommit = proposals.map { p -> BatchTagProposal in
             var copy = p
             copy.isChecked = copy.hasChanges
@@ -923,6 +1068,7 @@ public final class TagEditorViewModel: ObservableObject {
                     }
                 }
                 self.proposals = nextList
+                self.resetEditSession(bumpRevision: true)
                 self.recomputeAnomalies()
                 self.refreshCoverPreviewForPrimarySelection()
             }
@@ -937,7 +1083,26 @@ public final class TagEditorViewModel: ObservableObject {
     }
 
     public func setBanner(_ message: String, isError: Bool) {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
         statusBanner = message
         statusBannerIsError = isError
+        guard !isError else { return }
+        bannerDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if !self.statusBannerIsError && self.statusBanner == message {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    self.statusBanner = nil
+                }
+            }
+        }
+    }
+
+    public func dismissBanner() {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        statusBanner = nil
+        statusBannerIsError = false
     }
 }

@@ -138,12 +138,12 @@ public struct IPodShuffleDeckView: View {
                         NormalizedHotspotButton(
                             normalizedRect: layout.voiceOverRect,
                             plateSize: plateSize,
-                            tooltip: store.isHardwarePeripheralHidden ? "展开右侧伴随台" : "展开/收起曲库",
+                            tooltip: store.isHardwarePeripheralHidden ? "展开侧栏" : "展开/收起曲库",
                             shape: .roundedRect(4)
                         ) {
                             if store.isHardwarePeripheralHidden {
                                 store.commandBus.showCompanion()
-                                showPill("已展开伴随台")
+                                showPill("已展开侧栏")
                             } else {
                                 store.commandBus.toggleLibrary()
                             }

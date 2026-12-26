@@ -29,11 +29,12 @@ private enum IPodNanoMenuItem: Int, CaseIterable, Identifiable {
     case equalizer
     case favorite
     case shuffle
+    case repeatMode
     case volumeLimit
 
     var id: Int { rawValue }
 
-    func label(isFavorite: Bool, isShuffled: Bool, queueCount: Int, volumeLimit: IPodVolumeLimitOption) -> String {
+    func label(isFavorite: Bool, isShuffled: Bool, repeatMode: RepeatMode, queueCount: Int, volumeLimit: IPodVolumeLimitOption) -> String {
         switch self {
         case .stageLyrics: return "封面与歌词"
         case .spectrum: return "实时频谱"
@@ -42,6 +43,7 @@ private enum IPodNanoMenuItem: Int, CaseIterable, Identifiable {
         case .equalizer: return "均衡器"
         case .favorite: return isFavorite ? "取消红心" : "红心收藏"
         case .shuffle: return isShuffled ? "随机：开" : "随机：关"
+        case .repeatMode: return "循环：\(repeatMode.rawValue)"
         case .volumeLimit: return "音量上限：\(volumeLimit.shortStatusLabel)"
         }
     }
@@ -235,6 +237,9 @@ public struct IPodNanoDeckView: View {
             case .shuffle:
                 store.commandBus.toggleShuffle()
                 flashToast(store.isShuffled ? "随机：开" : "随机：关")
+            case .repeatMode:
+                store.commandBus.cycleRepeatMode()
+                flashToast("循环：\(store.repeatMode.rawValue)")
             case .volumeLimit:
                 store.ipodVolumeLimit = store.ipodVolumeLimit.nextOption
                 clearLimitAlert()
@@ -419,11 +424,48 @@ public struct IPodNanoDeckView: View {
         }
     }
 
-    private func stageLyricsView(size: CGSize) -> some View {
-        let artSize = min(size.width - 18, size.height * 0.44)
-        let track = store.currentTrack
+    private var nanoPlaybackModeButtons: some View {
+        let activeColor = Color(hex: "#38bdf8")
+        let inactiveColor = Color(hex: "#64748b").opacity(0.65)
+        return HStack(spacing: 3) {
+            Button {
+                guard !store.isSkinTransitionInputGuarded else { return }
+                wheelMotion.fireButtonHaptic()
+                store.commandBus.toggleShuffle()
+                flashToast(store.isShuffled ? "随机：开" : "随机：关")
+            } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 8.5, weight: store.isShuffled ? .bold : .medium))
+                    .foregroundColor(store.isShuffled ? activeColor : inactiveColor)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(store.isShuffled ? "随机播放：开" : "随机播放：关")
 
-        return VStack(spacing: 4) {
+            Button {
+                guard !store.isSkinTransitionInputGuarded else { return }
+                wheelMotion.fireButtonHaptic()
+                store.commandBus.cycleRepeatMode()
+                flashToast("循环：\(store.repeatMode.rawValue)")
+            } label: {
+                Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
+                    .font(.system(size: 8.5, weight: store.repeatMode != .off ? .bold : .medium))
+                    .foregroundColor(store.repeatMode != .off ? activeColor : inactiveColor)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("循环：\(store.repeatMode.rawValue)")
+        }
+    }
+
+    private func stageLyricsView(size: CGSize) -> some View {
+        let artSize = min(size.width - 18, size.height * 0.41)
+        let track = store.currentTrack
+        let queuePos = store.playQueue.isEmpty ? "0 / 0" : "\(min(store.queueIndex + 1, store.playQueue.count)) / \(store.playQueue.count)"
+
+        return VStack(spacing: 3) {
             ZStack(alignment: .topTrailing) {
                 IPodReflectiveCoverView(
                     artwork: store.currentArtworkImage,
@@ -450,12 +492,23 @@ public struct IPodNanoDeckView: View {
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                Text(track?.artist ?? "请从曲库选歌")
+                Text(track?.artist ?? "拖入音频或选歌")
                     .font(.system(size: 8.5))
                     .foregroundColor(Color(hex: "#93c5fd"))
                     .lineLimit(1)
             }
             .padding(.horizontal, 6)
+
+            HStack(spacing: 4) {
+                Text(queuePos)
+                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(Color(hex: "#64748b"))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                nanoPlaybackModeButtons
+            }
+            .padding(.horizontal, 7)
 
             // Synced multi-line rolling lyrics viewport (isolated clock leaf)
             IPodNanoLyricsAndBarLeaf(
@@ -489,12 +542,16 @@ public struct IPodNanoDeckView: View {
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
-                Text(track?.specBadge ?? "PCM")
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: "#38bdf8"))
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(track?.specBadge ?? "PCM")
+                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#38bdf8"))
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    nanoPlaybackModeButtons
+                }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 7)
 
             Spacer(minLength: 2)
 
@@ -526,6 +583,7 @@ public struct IPodNanoDeckView: View {
                         Text(item.label(
                             isFavorite: store.currentTrack?.isFavorite == true,
                             isShuffled: store.isShuffled,
+                            repeatMode: store.repeatMode,
                             queueCount: store.playQueue.count,
                             volumeLimit: store.ipodVolumeLimit
                         ))

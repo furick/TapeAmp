@@ -69,7 +69,7 @@ public struct TagInspectorPanelView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("已选中 \(vm.selectedIDs.count) 首曲目（批量编辑）")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text("修改任意字段将同步应用到选中曲目；输入 <keep> 可保留原值拼接")
+                    Text("留空的混合字段将保持各曲原值不变")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(2)
@@ -157,28 +157,32 @@ public struct TagInspectorPanelView: View {
 
             Divider()
 
+            let selectedModifiedCount = vm.selectedProposals.filter(\.hasChanges).count
             HStack(spacing: 8) {
-                Button(action: { vm.runOnlineMatch(scope: .metadataOnly, targetIDs: vm.selectedIDs) }) {
-                    Label("匹配标签", systemImage: "text.badge.checkmark")
-                        .font(.system(size: 11.5))
+                if selectedModifiedCount > 0 {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                        Text(verbatim: "已修改 \(selectedModifiedCount) 项")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+                    }
+                } else {
+                    Text("未修改")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary.opacity(0.75))
                 }
-                .buttonStyle(.bordered)
-                .disabled(vm.isScraping)
-
-                Button("清空文本标签") {
-                    vm.clearAllTextTags(forIDs: vm.selectedIDs)
-                }
-                .buttonStyle(.bordered)
-                .font(.system(size: 11.5))
 
                 Spacer()
 
-                Button("还原") {
+                Button("还原选中修改") {
                     vm.revert(ids: vm.selectedIDs)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
+                .disabled(selectedModifiedCount == 0)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -498,6 +502,10 @@ private struct TagEditorFieldRow: View {
         vm.fieldState(for: field)
     }
 
+    private var placeholderText: String {
+        vm.isFieldMixedAtSessionStart(field) ? MultiSelectTagResolver.mixedPlaceholder : ""
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
@@ -513,26 +521,39 @@ private struct TagEditorFieldRow: View {
             }
 
             TextField(
-                resolvedState.isMixed ? MultiSelectTagResolver.mixedPlaceholder : "",
-                text: $draftText
+                placeholderText,
+                text: Binding(
+                    get: { draftText },
+                    set: { newValue in
+                        guard newValue != draftText else { return }
+                        draftText = newValue
+                        vm.applyLiveTextInput(newValue, to: field)
+                    }
+                )
             )
             .textFieldStyle(.roundedBorder)
             .font(.system(size: 12, design: numeric ? .monospaced : .default))
             .focused($isFocused)
             .onAppear { syncDraftFromModel() }
             .onChange(of: vm.selectedIDs) { _, _ in syncDraftFromModel() }
+            .onChange(of: vm.modelEditRevision) { _, _ in syncDraftFromModel() }
             .onChange(of: resolvedState) { _, newState in
                 if !isFocused {
-                    draftText = newState.isMixed ? "" : newState.displayText
+                    let target = newState.isMixed ? "" : newState.displayText
+                    if draftText != target {
+                        draftText = target
+                    }
                 }
             }
             .onChange(of: isFocused) { _, focused in
                 if !focused {
-                    commitDraftIfNeeded()
+                    // Normalize displayed draft (e.g., invalid non-numeric input reverts to parsed value)
+                    syncDraftFromModel()
                 }
             }
             .onSubmit {
                 commitDraftIfNeeded()
+                syncDraftFromModel()
             }
         }
     }
@@ -544,12 +565,12 @@ private struct TagEditorFieldRow: View {
 
     private func commitDraftIfNeeded() {
         let state = resolvedState
-        if state.isMixed && draftText.isEmpty {
+        if vm.isFieldMixedAtSessionStart(field) && draftText.isEmpty {
             return
         }
         if !state.isMixed && draftText == state.displayText {
             return
         }
-        vm.applyTextInput(draftText, to: field)
+        vm.applyLiveTextInput(draftText, to: field)
     }
 }

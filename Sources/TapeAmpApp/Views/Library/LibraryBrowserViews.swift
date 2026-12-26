@@ -1,7 +1,27 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import TapeAmpLibrary
 import TapeAmpSources
+
+/// Lightweight internal drag-and-drop payload encoding track IDs for Drag-to-Playlist.
+enum TrackDragPayload {
+    static let prefix = "tapeamp-track-ids:"
+
+    static func encode(_ trackIDs: [String]) -> String {
+        prefix + trackIDs.joined(separator: "\n")
+    }
+
+    static func decode(_ string: String) -> [String]? {
+        guard string.hasPrefix(prefix) else { return nil }
+        let body = String(string.dropFirst(prefix.count))
+        let ids = body
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return ids.isEmpty ? nil : ids
+    }
+}
 
 /// Lazily loads strictly ImageIO-downsampled (280px/600px) & smart border-trimmed thumbnails via ArtworkCache.
 /// Upholds <= 24 MB RAM cap even across 4,000+ albums.
@@ -63,6 +83,10 @@ public struct AsyncArtworkView: View {
             if ArtworkCache.shared.isKnownMissing(key: artworkKey) {
                 return
             }
+            // Brief cancellation-aware debounce on RAM-cache misses so rapid scrollbar drags across
+            // 6,790+ tracks cancel transient rows before hitting disk/header extraction.
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            guard !Task.isCancelled else { return }
             let loaded = await ArtworkCache.shared.loadImage(
                 key: artworkKey,
                 localAudioPath: localAudioPath,
@@ -73,6 +97,315 @@ public struct AsyncArtworkView: View {
                 loadedKey = artworkKey
                 image = loaded
             }
+        }
+    }
+}
+
+/// Zero-overhead AppKit `NSScrollView` observer & restorer placed inside SwiftUI `ScrollView` content:
+/// - Persists exact vertical `offsetFromTop` (handling both flipped & non-flipped `documentView`) into
+///   `LibrarySessionController` without triggering SwiftUI `@Published` updates (0 Hz when idle).
+/// - Restores exact scroll offset on remount (e.g., returning from Album Detail / Artist Detail) with
+///   `ScrollViewProxy` fallback for unrealized `LazyVGrid` regions, yielding immediately on user live scroll.
+/// - Optionally reports `NSClipView.bounds.width` so table headers stay pixel-aligned with scrollbar styles
+///   without attaching a `GeometryReader` to a 6,790-row `LazyVStack`.
+public struct ScrollViewPersistenceBridge: NSViewRepresentable {
+    public let session: LibrarySessionController?
+    public let scrollKey: String?
+    public let orderSignature: String
+    public var onFallbackScrollToID: ((String) -> Void)? = nil
+    public var onViewportWidthChange: ((CGFloat) -> Void)? = nil
+
+    public init(
+        session: LibrarySessionController?,
+        scrollKey: String?,
+        orderSignature: String,
+        onFallbackScrollToID: ((String) -> Void)? = nil,
+        onViewportWidthChange: ((CGFloat) -> Void)? = nil
+    ) {
+        self.session = session
+        self.scrollKey = scrollKey
+        self.orderSignature = orderSignature
+        self.onFallbackScrollToID = onFallbackScrollToID
+        self.onViewportWidthChange = onViewportWidthChange
+    }
+
+    public func makeNSView(context: Context) -> BridgeNSView {
+        let view = BridgeNSView()
+        view.configure(
+            session: session,
+            scrollKey: scrollKey,
+            orderSignature: orderSignature,
+            onFallbackScrollToID: onFallbackScrollToID,
+            onViewportWidthChange: onViewportWidthChange
+        )
+        return view
+    }
+
+    public func updateNSView(_ nsView: BridgeNSView, context: Context) {
+        nsView.configure(
+            session: session,
+            scrollKey: scrollKey,
+            orderSignature: orderSignature,
+            onFallbackScrollToID: onFallbackScrollToID,
+            onViewportWidthChange: onViewportWidthChange
+        )
+    }
+
+    public final class BridgeNSView: NSView {
+        private weak var session: LibrarySessionController?
+        private var scrollKey: String?
+        private var orderSignature: String = ""
+        private var onFallbackScrollToID: ((String) -> Void)?
+        private var onViewportWidthChange: ((CGFloat) -> Void)?
+
+        private weak var observedScrollView: NSScrollView?
+        private var boundsObserver: NSObjectProtocol?
+        private var frameObserver: NSObjectProtocol?
+        private var liveScrollObserver: NSObjectProtocol?
+
+        private var isRestoring: Bool = false
+        private var isTearingDown: Bool = false
+        private var restoredForKeySig: String = ""
+        private var restoreGeneration: UInt64 = 0
+        private var lastReportedViewportWidth: CGFloat = 0
+
+        public override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        deinit {
+            detachObservers()
+        }
+
+        func configure(
+            session: LibrarySessionController?,
+            scrollKey: String?,
+            orderSignature: String,
+            onFallbackScrollToID: ((String) -> Void)?,
+            onViewportWidthChange: ((CGFloat) -> Void)?
+        ) {
+            let keySig = "\(scrollKey ?? "")|\(orderSignature)"
+            let changedKeySig = (restoredForKeySig != keySig)
+            self.session = session
+            self.scrollKey = scrollKey
+            self.orderSignature = orderSignature
+            self.onFallbackScrollToID = onFallbackScrollToID
+            self.onViewportWidthChange = onViewportWidthChange
+
+            if window != nil {
+                isTearingDown = false
+                attachToEnclosingScrollViewIfNeeded(forceRestoreCheck: changedKeySig)
+            }
+        }
+
+        public override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                // Capture latest offset cleanly BEFORE AppKit tears down the scroll view, then freeze writes.
+                captureCurrentOffsetIfValid()
+                isTearingDown = true
+                restoreGeneration &+= 1
+                isRestoring = false
+                detachObservers()
+            } else {
+                isTearingDown = false
+            }
+        }
+
+        public override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            isTearingDown = false
+            attachToEnclosingScrollViewIfNeeded(forceRestoreCheck: true)
+        }
+
+        public override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            guard window != nil else { return }
+            attachToEnclosingScrollViewIfNeeded(forceRestoreCheck: false)
+        }
+
+        private func attachToEnclosingScrollViewIfNeeded(forceRestoreCheck: Bool) {
+            guard let sv = findEnclosingScrollView() else { return }
+            let changedScrollView = (observedScrollView !== sv)
+            if changedScrollView {
+                detachObservers()
+                observedScrollView = sv
+                sv.contentView.postsBoundsChangedNotifications = true
+                sv.contentView.postsFrameChangedNotifications = true
+
+                boundsObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: sv.contentView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.handleBoundsDidChange()
+                    }
+                }
+
+                frameObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: sv.contentView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportViewportWidthIfNeeded()
+                    }
+                }
+
+                liveScrollObserver = NotificationCenter.default.addObserver(
+                    forName: NSScrollView.willStartLiveScrollNotification,
+                    object: sv,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        // Immediately yield to user scrolling so restoration never fights gestures.
+                        self.restoreGeneration &+= 1
+                        self.isRestoring = false
+                    }
+                }
+
+                reportViewportWidthIfNeeded()
+            }
+
+            if changedScrollView || forceRestoreCheck {
+                scheduleRestoreIfNeeded(for: sv)
+            }
+        }
+
+        private func findEnclosingScrollView() -> NSScrollView? {
+            if let sv = enclosingScrollView { return sv }
+            var cur = superview
+            while let v = cur {
+                if let sv = v as? NSScrollView { return sv }
+                cur = v.superview
+            }
+            return nil
+        }
+
+        private func detachObservers() {
+            if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = frameObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = liveScrollObserver { NotificationCenter.default.removeObserver(obs) }
+            boundsObserver = nil
+            frameObserver = nil
+            liveScrollObserver = nil
+            observedScrollView = nil
+        }
+
+        @MainActor
+        private func reportViewportWidthIfNeeded() {
+            guard let sv = observedScrollView, let callback = onViewportWidthChange else { return }
+            let width = sv.contentView.bounds.width
+            guard width > 1, abs(width - lastReportedViewportWidth) > 0.5 else { return }
+            lastReportedViewportWidth = width
+            DispatchQueue.main.async {
+                callback(width)
+            }
+        }
+
+        @MainActor
+        private func handleBoundsDidChange() {
+            reportViewportWidthIfNeeded()
+            captureCurrentOffsetIfValid()
+        }
+
+        @MainActor
+        private func captureCurrentOffsetIfValid() {
+            guard !isRestoring, !isTearingDown, window != nil,
+                  let sv = observedScrollView,
+                  let docView = sv.documentView,
+                  let session,
+                  let scrollKey else {
+                return
+            }
+            let maxScroll = docView.bounds.height - sv.contentView.bounds.height
+            guard maxScroll > 1 else { return }
+            let offset = Self.currentOffsetFromTop(in: sv)
+            session.saveScrollOffset(offset, forKey: scrollKey, orderSignature: orderSignature)
+        }
+
+        @MainActor
+        private func scheduleRestoreIfNeeded(for sv: NSScrollView) {
+            let keySig = "\(scrollKey ?? "")|\(orderSignature)"
+            guard restoredForKeySig != keySig else { return }
+            restoredForKeySig = keySig
+
+            guard let session,
+                  let scrollKey,
+                  let saved = session.savedScrollAnchor(forKey: scrollKey, orderSignature: orderSignature) else {
+                isRestoring = false
+                return
+            }
+
+            let targetOffset = CGFloat(saved.offsetFromTop)
+            let fallbackID = saved.anchorItemID
+            guard targetOffset > 1 || fallbackID != nil else {
+                isRestoring = false
+                return
+            }
+
+            restoreGeneration &+= 1
+            let gen = restoreGeneration
+            isRestoring = true
+            var didTriggerFallback = false
+
+            let applyPass: @MainActor (Bool) -> Void = { [weak self, weak sv] isFinalPass in
+                guard let self, let sv, !self.isTearingDown, self.restoreGeneration == gen else { return }
+                let docHeight = sv.documentView?.bounds.height ?? 0
+                let clipHeight = sv.contentView.bounds.height
+                let maxScroll = max(0, docHeight - clipHeight)
+
+                if targetOffset > 1 && maxScroll >= targetOffset - 16 {
+                    let current = Self.currentOffsetFromTop(in: sv)
+                    if abs(current - targetOffset) > 2 {
+                        Self.scrollToOffsetFromTop(targetOffset, in: sv)
+                    }
+                } else if !didTriggerFallback, let fallbackID, let onFallback = self.onFallbackScrollToID {
+                    didTriggerFallback = true
+                    onFallback(fallbackID)
+                } else if targetOffset > 1 && maxScroll > 1 {
+                    Self.scrollToOffsetFromTop(min(targetOffset, maxScroll), in: sv)
+                }
+
+                if isFinalPass {
+                    self.isRestoring = false
+                }
+            }
+
+            // Pass 1: immediate next runloop tick (usually hits exact offset in 1 frame for already-sized views)
+            DispatchQueue.main.async {
+                applyPass(false)
+            }
+            // Pass 2: after SwiftUI LazyVGrid / LazyVStack layout measurement settles
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                applyPass(false)
+            }
+            // Pass 3: final refinement for deep lazy grids, then release restoration lock
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                applyPass(true)
+            }
+        }
+
+        static func currentOffsetFromTop(in scrollView: NSScrollView) -> CGFloat {
+            guard let docView = scrollView.documentView else { return 0 }
+            let clipBounds = scrollView.contentView.bounds
+            if docView.isFlipped {
+                return max(0, clipBounds.origin.y)
+            } else {
+                let maxY = max(0, docView.bounds.height - clipBounds.height)
+                return max(0, maxY - clipBounds.origin.y)
+            }
+        }
+
+        static func scrollToOffsetFromTop(_ offset: CGFloat, in scrollView: NSScrollView) {
+            guard let docView = scrollView.documentView else { return }
+            let clipView = scrollView.contentView
+            let maxScroll = max(0, docView.bounds.height - clipView.bounds.height)
+            let clamped = min(max(0, offset), maxScroll)
+            let targetY = docView.isFlipped ? clamped : max(0, maxScroll - clamped)
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
         }
     }
 }
@@ -232,7 +565,11 @@ public struct AlbumWallView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             LayoutIsolationBarrier {
-                                albumShowcaseBody(visibleAlbums, alphaIndex: useAlpha ? alphaIndex : nil)
+                                albumShowcaseBody(
+                                    visibleAlbums,
+                                    alphaIndex: useAlpha ? alphaIndex : nil,
+                                    scrollProxy: scrollProxy
+                                )
                             }
                         }
                     }
@@ -319,22 +656,33 @@ public struct AlbumWallView: View {
     @ViewBuilder
     private func albumShowcaseBody(
         _ visibleAlbums: [AlbumSummary],
-        alphaIndex: LibraryAlphabetIndex<AlbumSummary>?
+        alphaIndex: LibraryAlphabetIndex<AlbumSummary>?,
+        scrollProxy: ScrollViewProxy
     ) -> some View {
         let hPad: CGFloat = compact ? 16 : 24
         let descriptor = SkinRegistry.shared.descriptor(for: store.activeSkin)
         let bus = store.commandBus
         let renderGen = session.albumListRenderGeneration
+        let scrollSig = session.albumScrollOrderSignature(for: store)
+        let scrollBridge = ScrollViewPersistenceBridge(
+            session: session,
+            scrollKey: "albums",
+            orderSignature: scrollSig,
+            onFallbackScrollToID: { anchorID in
+                scrollProxy.scrollTo(anchorID, anchor: .center)
+            }
+        )
+        .frame(width: 1, height: 1)
 
         switch store.activeSkin {
         case .cassetteDeck:
             switch store.cassetteRackViewMode {
             case .cases:
                 ScrollView {
-                    let cols = [GridItem(.adaptive(minimum: compact ? 196 : 228, maximum: 280), spacing: 12)]
-                    LazyVGrid(columns: cols, spacing: 12) {
+                    let cols = [GridItem(.adaptive(minimum: compact ? 128 : 142, maximum: 172), spacing: 14)]
+                    LazyVGrid(columns: cols, spacing: 18) {
                         albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
-                            let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            let isLoaded = store.currentTrack.map { album.matches(track: $0) } ?? false
                             CassetteCaseAlbumCardView(
                                 album: album,
                                 isLoaded: isLoaded,
@@ -347,20 +695,22 @@ public struct AlbumWallView: View {
                     }
                     .id(renderGen)
                     .padding(.horizontal, hPad)
-                    .padding(.top, 10)
+                    .padding(.top, 12)
                     .padding(.bottom, 28)
+                    .background(alignment: .topLeading) { scrollBridge }
                 }
 
             case .spines:
                 ScrollView {
-                    let cols = [GridItem(.adaptive(minimum: 54, maximum: 68), spacing: 10)]
+                    let cols = [GridItem(.adaptive(minimum: 42, maximum: 48), spacing: 3)]
                     LazyVGrid(columns: cols, spacing: 14) {
                         albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
-                            let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            let isLoaded = store.currentTrack.map { album.matches(track: $0) } ?? false
                             CassetteSpineAlbumCardView(
                                 album: album,
                                 isLoaded: isLoaded,
                                 accent: palette.accent,
+                                isLight: palette.isLight,
                                 onPlay: { bus.playAlbum(album, triggerSwap: true) },
                                 onSelect: { openAlbumDetail(album) },
                                 onScrapeAlbum: { scrapeAlbum(album) }
@@ -369,15 +719,16 @@ public struct AlbumWallView: View {
                     }
                     .id(renderGen)
                     .padding(.horizontal, hPad)
-                    .padding(.top, 14)
+                    .padding(.top, 16)
                     .padding(.bottom, 28)
+                    .background(alignment: .topLeading) { scrollBridge }
                 }
 
             case .list:
                 ScrollView {
                     LazyVStack(spacing: 5) {
                         albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
-                            let isLoaded = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            let isLoaded = store.currentTrack.map { album.matches(track: $0) } ?? false
                             CassetteListAlbumRowView(
                                 album: album,
                                 isLoaded: isLoaded,
@@ -392,6 +743,7 @@ public struct AlbumWallView: View {
                     .padding(.horizontal, hPad)
                     .padding(.top, 8)
                     .padding(.bottom, 28)
+                    .background(alignment: .topLeading) { scrollBridge }
                 }
             }
 
@@ -400,7 +752,7 @@ public struct AlbumWallView: View {
                 let cols = [GridItem(.adaptive(minimum: compact ? 132 : 148, maximum: 176), spacing: 14)]
                 LazyVGrid(columns: cols, spacing: 16) {
                     albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
-                        let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                        let isCurrent = store.currentTrack.map { album.matches(track: $0) } ?? false
                         if let cardBuilder = descriptor.makeAlbumCardView {
                             cardBuilder(
                                 album,
@@ -426,6 +778,7 @@ public struct AlbumWallView: View {
                 .padding(.horizontal, hPad)
                 .padding(.top, 12)
                 .padding(.bottom, 28)
+                .background(alignment: .topLeading) { scrollBridge }
             }
 
         default:
@@ -439,7 +792,7 @@ public struct AlbumWallView: View {
                     let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: colSpacing)]
                     LazyVGrid(columns: cols, spacing: rowSpacing) {
                         albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
-                            let isCurrent = store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                            let isCurrent = store.currentTrack.map { album.matches(track: $0) } ?? false
                             cardBuilder(
                                 album,
                                 isCurrent,
@@ -454,6 +807,7 @@ public struct AlbumWallView: View {
                     .padding(.horizontal, hPad)
                     .padding(.top, 12)
                     .padding(.bottom, 28)
+                    .background(alignment: .topLeading) { scrollBridge }
                 }
             } else {
                 ScrollView {
@@ -475,6 +829,7 @@ public struct AlbumWallView: View {
                     .padding(.horizontal, hPad)
                     .padding(.top, 12)
                     .padding(.bottom, 28)
+                    .background(alignment: .topLeading) { scrollBridge }
                 }
             }
         }
@@ -491,6 +846,7 @@ public struct AlbumWallView: View {
                 Section {
                     ForEach(section.items) { album in
                         card(album)
+                            .id(album.id)
                     }
                 } header: {
                     AlphabetSectionHeaderView(
@@ -505,6 +861,7 @@ public struct AlbumWallView: View {
         } else {
             ForEach(visibleAlbums) { album in
                 card(album)
+                    .id(album.id)
             }
         }
     }
@@ -721,7 +1078,8 @@ private struct AlbumCardItemView: View {
 // 1b. Skin-Native Album Showcases inside Unified Library (Walkman / CD / Game Boy)
 // ============================================================================
 
-/// Walkman Cassette Case card (`专辑盒` view inside unified Library `专辑`).
+/// Walkman Norelco Clear-Acrylic Cassette J-Card Case (`专辑盒` view inside unified Library `专辑`).
+/// Strictly 0 Hz static SwiftUI geometry (zero blur, zero Canvas, downsampled AsyncArtworkView).
 private struct CassetteCaseAlbumCardView: View {
     let album: AlbumSummary
     let isLoaded: Bool
@@ -732,160 +1090,749 @@ private struct CassetteCaseAlbumCardView: View {
 
     @State private var isHovered = false
 
+    private static let lightStripeSwatches: [Color] = [
+        Color(hex: "#22416b"), // Deep cobalt
+        Color(hex: "#8c323a"), // Iron oxide crimson
+        Color(hex: "#245953"), // Pine teal
+        Color(hex: "#8c5628"), // Warm ochre-umber
+        Color(hex: "#3a4452"), // Slate graphite
+        Color(hex: "#47593a")  // Vintage olive
+    ]
+
+    private static let darkStripeSwatches: [Color] = [
+        Color(hex: "#4b7bb8"),
+        Color(hex: "#c25760"),
+        Color(hex: "#3e8e85"),
+        Color(hex: "#c48347"),
+        Color(hex: "#748499"),
+        Color(hex: "#728c5f")
+    ]
+
+    private var stableHash: UInt64 {
+        var hash: UInt64 = 5381
+        for byte in album.id.utf8 {
+            hash = ((hash &<< 5) &+ hash) &+ UInt64(byte)
+        }
+        return hash
+    }
+
+    private var isDSD: Bool {
+        album.primaryFormat == "DSF" || album.primaryFormat == "DFF"
+    }
+
+    private var hiResTagText: String {
+        isDSD ? "DSD" : "HI-RES"
+    }
+
+    private var stripeColor: Color {
+        if isLoaded { return palette.accent }
+        let swatches = palette.isLight ? Self.lightStripeSwatches : Self.darkStripeSwatches
+        return swatches[Int(stableHash % UInt64(swatches.count))]
+    }
+
+    private var tapeGradeLabel: String {
+        if album.isHiRes { return hiResTagText }
+        return stableHash % 2 == 0 ? "CrO₂" : "TYPE II"
+    }
+
+    private var metaText: String {
+        album.year > 0 ? "\(String(album.year)) · \(album.trackCount)首" : "\(album.trackCount)首"
+    }
+
+    private var tooltipText: String {
+        album.albumArtist.isEmpty ? album.album : "\(album.album) — \(album.albumArtist)"
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
+        Color.clear
+            .aspectRatio(0.70, contentMode: .fit)
+            .overlay {
+                GeometryReader { geo in
+                    caseBody(size: geo.size)
+                }
+            }
+            .offset(y: isHovered ? -3 : 0)
+            .animation(.easeOut(duration: 0.15), value: isHovered)
+            .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+            .onTapGesture(perform: onSelect)
+            .help(tooltipText)
+            .contextMenu {
+                Button("装入磁带播放", action: onPlay)
+                Button("查看专辑详情", action: onSelect)
+                Divider()
+                Button("编辑元信息…", action: onScrapeAlbum)
+            }
+    }
+
+    @ViewBuilder
+    private func caseBody(size: CGSize) -> some View {
+        let w = max(40, size.width)
+        let h = max(56, size.height)
+        let cornerRadius: CGFloat = 6
+        let outerShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let inset: CGFloat = 1.5
+        let innerRadius = max(2, cornerRadius - inset)
+        let innerShape = RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+        let innerW = max(36, w - inset * 2)
+        let innerH = max(52, h - inset * 2)
+        let hingeW = max(14, round(innerW * 0.11))
+        let faceW = max(22, innerW - hingeW)
+        let coverSide = faceW
+        let labelH = max(46, innerH - coverSide)
+
+        ZStack {
+            // Outer clear-acrylic Norelco polycarbonate shell backing
+            outerShape
+                .fill(
+                    palette.isLight
+                        ? Color(hex: "#E6ECF5").opacity(0.68)
+                        : Color(hex: "#0D1119").opacity(0.92)
+                )
+
+            // Inner 2-column assembly: Left 11% clear-acrylic hinge + Right 89% J-Card face
+            HStack(spacing: 0) {
+                hingeSpine(width: hingeW, height: innerH)
+                jCardFace(width: faceW, coverSide: coverSide, labelHeight: labelH)
+            }
+            .frame(width: innerW, height: innerH)
+            .clipShape(innerShape)
+
+            // Single restrained top-left clear-acrylic diagonal sheen overlay
+            LinearGradient(
+                stops: [
+                    .init(color: Color.white.opacity(palette.isLight ? 0.34 : 0.16), location: 0.0),
+                    .init(color: Color.white.opacity(palette.isLight ? 0.11 : 0.05), location: 0.22),
+                    .init(color: Color.clear, location: 0.44),
+                    .init(color: Color.clear, location: 0.78),
+                    .init(color: Color.black.opacity(palette.isLight ? 0.05 : 0.16), location: 1.0)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .clipShape(outerShape)
+            .allowsHitTesting(false)
+
+            // Inner molded acrylic rim catchlight (topLeading bright -> bottomTrailing dark)
+            outerShape
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(palette.isLight ? 0.88 : 0.30),
+                            Color.white.opacity(palette.isLight ? 0.26 : 0.08),
+                            Color.black.opacity(palette.isLight ? 0.16 : 0.42)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.15
+                )
+                .allowsHitTesting(false)
+        }
+        .frame(width: w, height: h)
+        .overlay(
+            outerShape
+                .stroke(
+                    isLoaded
+                        ? palette.accent
+                        : (palette.isLight
+                            ? Color(hex: "#64748B").opacity(isHovered ? 0.48 : 0.28)
+                            : Color.white.opacity(isHovered ? 0.34 : 0.18)),
+                    lineWidth: isLoaded ? 1.7 : 0.9
+                )
+                .allowsHitTesting(false)
+        )
+        .shadow(
+            color: isLoaded ? palette.accent.opacity(palette.isLight ? 0.30 : 0.45) : .clear,
+            radius: isLoaded ? 6.5 : 0,
+            x: 0,
+            y: isLoaded ? 1 : 0
+        )
+        .shadow(
+            color: Color.black.opacity(
+                palette.isLight
+                    ? (isHovered ? 0.20 : 0.12)
+                    : (isHovered ? 0.48 : 0.32)
+            ),
+            radius: isHovered ? 9.5 : 4.5,
+            x: 0,
+            y: isHovered ? 5.5 : 2.5
+        )
+    }
+
+    private func hingeSpine(width: CGFloat, height: CGFloat) -> some View {
+        let notchW = max(6, width * 0.48)
+        let notchPad = max(8, height * 0.11)
+
+        return ZStack {
+            // Translucent clear-acrylic hinge column
+            LinearGradient(
+                colors: palette.isLight
+                    ? [Color.white.opacity(0.76), Color(hex: "#E2E8F2").opacity(0.58), Color.white.opacity(0.68)]
+                    : [Color.white.opacity(0.11), Color.white.opacity(0.05), Color.white.opacity(0.09)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+
+            // Left-edge subtle vertical refraction rib
+            HStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color.white.opacity(palette.isLight ? 0.65 : 0.16))
+                    .frame(width: 1)
+                    .padding(.leading, 1.5)
+                Spacer(minLength: 0)
+            }
+
+            // Two molded top/bottom hinge notches + centered vertical SIDE A micro-mark
+            VStack(spacing: 0) {
+                Spacer()
+                    .frame(height: notchPad)
+                hingeNotch(width: notchW)
+                Spacer(minLength: 4)
+                Text("SIDE A")
+                    .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(
+                        palette.isLight
+                            ? Color(hex: "#334155").opacity(0.45)
+                            : Color.white.opacity(0.45)
+                    )
+                    .lineLimit(1)
+                    .fixedSize()
+                    .rotationEffect(.degrees(-90))
+                Spacer(minLength: 4)
+                hingeNotch(width: notchW)
+                Spacer()
+                    .frame(height: notchPad)
+            }
+
+            // Right-edge vertical inner bevel seam separating hinge from J-Card face
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Rectangle()
+                    .fill(palette.isLight ? Color(hex: "#64748B").opacity(0.32) : Color.black.opacity(0.62))
+                    .frame(width: 0.8)
+                Rectangle()
+                    .fill(Color.white.opacity(palette.isLight ? 0.72 : 0.14))
+                    .frame(width: 0.7)
+            }
+        }
+        .frame(width: width, height: height)
+        .allowsHitTesting(false)
+    }
+
+    private func hingeNotch(width: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: 1, style: .continuous)
+            .fill(palette.isLight ? Color(hex: "#94A3B8").opacity(0.30) : Color.black.opacity(0.45))
+            .frame(width: width, height: 3.5)
+            .overlay(
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                palette.isLight ? Color(hex: "#64748B").opacity(0.38) : Color.black.opacity(0.65),
+                                Color.white.opacity(palette.isLight ? 0.78 : 0.18)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.6
+                    )
+            )
+    }
+
+    private func jCardFace(width: CGFloat, coverSide: CGFloat, labelHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // Top square full-bleed J-Card cover artwork
             ZStack {
                 AsyncArtworkView(
                     artworkKey: album.sampleArtworkKey,
                     localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
                     remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: 54,
-                    cornerRadius: 7
+                    size: coverSide,
+                    cornerRadius: 0
                 )
+
+                Rectangle()
+                    .strokeBorder(
+                        palette.isLight ? Color.black.opacity(0.08) : Color.white.opacity(0.08),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+
+                if isLoaded {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 4, height: 4)
+                        Text("PLAYING")
+                            .font(.system(size: 6.0, weight: .black, design: .monospaced))
+                            .tracking(0.35)
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(palette.accent.opacity(0.94))
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 2, y: 1)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(5)
+                    .allowsHitTesting(false)
+                }
+
+                if album.isHiRes {
+                    Text(hiResTagText)
+                        .font(.system(size: 6.2, weight: .heavy, design: .monospaced))
+                        .tracking(0.4)
+                        .foregroundColor(Color(hex: "#F5D076"))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(hex: "#191712").opacity(0.88),
+                                            Color(hex: "#2D2617").opacity(0.86)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .stroke(Color(hex: "#F5D076").opacity(0.50), lineWidth: 0.5)
+                        )
+                        .shadow(color: .black.opacity(0.30), radius: 2, y: 1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(5)
+                        .allowsHitTesting(false)
+                }
+
                 if isHovered {
                     Button(action: onPlay) {
                         Circle()
                             .fill(palette.accent)
                             .frame(width: 28, height: 28)
                             .overlay(
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(.white)
+                                Circle()
+                                    .stroke(Color.white.opacity(0.42), lineWidth: 0.9)
                             )
-                            .shadow(color: .black.opacity(0.35), radius: 5, y: 2)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .offset(x: 1)
+                            )
+                            .shadow(color: .black.opacity(0.40), radius: 5, y: 2)
                     }
                     .buttonStyle(.plain)
+                    .help("装入磁带播放")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(6)
+                    .transition(.scale(scale: 0.88).combined(with: .opacity))
                 }
             }
-            .frame(width: 54, height: 54)
+            .frame(width: width, height: coverSide)
+            .clipped()
 
-            VStack(alignment: .leading, spacing: 2.5) {
-                Text(album.album)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(isLoaded ? palette.accent : palette.primaryText)
-                    .lineLimit(1)
-                Text(album.albumArtist)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(palette.secondaryText)
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Text(album.year > 0 ? "\(String(album.year)) · \(album.trackCount)首" : "\(album.trackCount)首")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(palette.secondaryText.opacity(0.8))
-                    if let hr = album.hiResBadge {
-                        Text(hr)
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(palette.accent)
+            // Bottom vintage printed J-Card paper label strip
+            VStack(alignment: .leading, spacing: 0) {
+                // Retro double-stripe TDK/Maxell accent rule
+                VStack(spacing: 1.2) {
+                    Rectangle()
+                        .fill(stripeColor.opacity(palette.isLight ? 0.90 : 0.88))
+                        .frame(height: 2.2)
+                    Rectangle()
+                        .fill(stripeColor.opacity(palette.isLight ? 0.38 : 0.42))
+                        .frame(height: 0.8)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(album.album)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(
+                            isLoaded
+                                ? palette.accent
+                                : (palette.isLight ? Color(hex: "#161B24") : Color(hex: "#F1F5F9"))
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(album.albumArtist)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundColor(
+                            palette.isLight ? Color(hex: "#525D6E") : Color(hex: "#94A3B8")
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+
+                    Rectangle()
+                        .fill(palette.isLight ? Color.black.opacity(0.08) : Color.white.opacity(0.08))
+                        .frame(height: 0.5)
+                        .padding(.bottom, 1)
+
+                    HStack(spacing: 4) {
+                        Text(metaText)
+                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(
+                                palette.isLight ? Color(hex: "#5C6676") : Color(hex: "#8A95A8")
+                            )
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+
+                        Spacer(minLength: 2)
+
+                        Text(tapeGradeLabel)
+                            .font(.system(size: 7.2, weight: .bold, design: .monospaced))
+                            .tracking(0.25)
+                            .foregroundColor(
+                                (isLoaded || album.isHiRes)
+                                    ? palette.accent
+                                    : (palette.isLight ? Color(hex: "#475569") : Color(hex: "#94A3B8"))
+                            )
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 1)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .stroke(
+                                        (isLoaded || album.isHiRes)
+                                            ? palette.accent.opacity(0.55)
+                                            : (palette.isLight
+                                                ? Color(hex: "#94A3B8").opacity(0.55)
+                                                : Color.white.opacity(0.20)),
+                                        lineWidth: 0.6
+                                    )
+                            )
+                            .fixedSize()
                     }
                 }
+                .padding(.horizontal, 7)
+                .padding(.top, 5)
+                .padding(.bottom, 5.5)
             }
-            Spacer(minLength: 0)
-        }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(isLoaded ? palette.accent.opacity(0.15) : (isHovered ? palette.cardSurface.opacity(1.25) : palette.cardSurface))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .stroke(isLoaded ? palette.accent.opacity(0.65) : palette.border, lineWidth: isLoaded ? 1.2 : 0.8)
-        )
-        .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
-        .onTapGesture(perform: onSelect)
-        .contextMenu {
-            Button("装入磁带播放", action: onPlay)
-            Button("查看专辑详情", action: onSelect)
-            Divider()
-            Button("编辑元信息…", action: onScrapeAlbum)
+            .frame(width: width, height: labelHeight, alignment: .topLeading)
+            .background(
+                LinearGradient(
+                    colors: palette.isLight
+                        ? [Color(hex: "#FAF8F2"), Color(hex: "#F4F1E8")]
+                        : [Color(hex: "#1B1F29"), Color(hex: "#151820")],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
         }
     }
 }
 
-/// Walkman Vertical Cassette Spine card (`竖排带脊` view inside unified Library `专辑`).
+/// Walkman 90°-Rotated Vertical Cassette Spine with O(1) Continuous Shelf Rail (`竖排带脊`).
+/// Strictly 0 Hz static SwiftUI geometry for 60fps 2,263+ album rack scrolling.
 private struct CassetteSpineAlbumCardView: View {
     let album: AlbumSummary
     let isLoaded: Bool
     let accent: Color
+    let isLight: Bool
     let onPlay: () -> Void
     let onSelect: () -> Void
     let onScrapeAlbum: () -> Void
 
     @State private var isHovered = false
 
-    private var tintColor: Color {
-        let swatches: [Color] = [
-            Color(hex: "#0f766e"), Color(hex: "#1d4ed8"), Color(hex: "#9f1239"),
-            Color(hex: "#6d28d9"), Color(hex: "#b45309"), Color(hex: "#334155")
-        ]
-        return swatches[abs(album.id.hashValue) % swatches.count]
+    private static let vintageSwatches: [Color] = [
+        Color(hex: "#22416b"), // Deep cobalt
+        Color(hex: "#8c323a"), // Iron oxide crimson
+        Color(hex: "#3a4452"), // Slate graphite
+        Color(hex: "#245953"), // Pine teal
+        Color(hex: "#8c5628"), // Warm ochre-umber
+        Color(hex: "#262b34"), // Anodized charcoal
+        Color(hex: "#47593a"), // Vintage olive
+        Color(hex: "#632c45")  // Muted burgundy
+    ]
+
+    private var spineColor: Color {
+        var hash: UInt64 = 5381
+        for byte in album.id.utf8 {
+            hash = ((hash &<< 5) &+ hash) &+ UInt64(byte)
+        }
+        return Self.vintageSwatches[Int(hash % UInt64(Self.vintageSwatches.count))]
+    }
+
+    private var spineTitleText: Text {
+        let title: Text = Text(album.album)
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundColor(.white)
+        guard !album.albumArtist.isEmpty else { return title }
+        let artist: Text = Text(verbatim: "  " + album.albumArtist)
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundColor(.white.opacity(0.68))
+        return Text("\(title)\(artist)")
+    }
+
+    private var tooltipText: String {
+        album.albumArtist.isEmpty ? album.album : "\(album.album) — \(album.albumArtist)"
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 6) {
-                AsyncArtworkView(
-                    artworkKey: album.sampleArtworkKey,
-                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
-                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: 34,
-                    cornerRadius: 5
-                )
-                Text(album.album)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(4)
-                    .multilineTextAlignment(.center)
-                Spacer(minLength: 2)
-                Text(album.year > 0 ? String(album.year) : "A")
-                    .font(.system(size: 8.5, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.72))
-            }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 5)
-            .frame(maxWidth: .infinity)
-            .frame(height: 164)
-            .background(
-                LinearGradient(
-                    colors: [tintColor, tintColor.opacity(0.58)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .cornerRadius(8)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isLoaded ? accent : Color.white.opacity(isHovered ? 0.55 : 0.22), lineWidth: isLoaded ? 2 : 0.9)
-            )
-            .shadow(color: .black.opacity(isHovered || isLoaded ? 0.30 : 0.16), radius: isHovered ? 8 : 4, y: 3)
+        VStack(spacing: 0) {
+            spineBody
+                .offset(y: isLoaded ? -8 : (isHovered ? -6 : 0))
+                .animation(.easeOut(duration: 0.15), value: isHovered)
+                .animation(.easeOut(duration: 0.20), value: isLoaded)
+                .zIndex(1)
 
-            if isHovered {
-                Button(action: onPlay) {
-                    Circle()
-                        .fill(accent)
-                        .frame(width: 26, height: 26)
-                        .overlay(
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.white)
-                        )
-                        .shadow(color: .black.opacity(0.4), radius: 5, y: 2)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 8)
-            }
+            shelfRailSegment
+                .zIndex(0)
         }
-        .offset(y: isLoaded ? -5 : (isHovered ? -3 : 0))
-        .animation(.easeOut(duration: 0.15), value: isHovered)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .onTapGesture(perform: onSelect)
+        .help(tooltipText)
         .contextMenu {
             Button("装入磁带播放", action: onPlay)
             Button("查看专辑详情", action: onSelect)
             Divider()
             Button("编辑元信息…", action: onScrapeAlbum)
         }
+    }
+
+    private var spineBody: some View {
+        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+
+        return ZStack {
+            // Opaque dark base + muted vintage cassette J-card spine pigment
+            Color(hex: "#141820")
+            LinearGradient(
+                colors: [spineColor, spineColor.opacity(0.76)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(spacing: 0) {
+                Spacer()
+                    .frame(height: 8)
+
+                // Recessed 26×26 cover mini-window + hover 24×24 play button
+                ZStack {
+                    AsyncArtworkView(
+                        artworkKey: album.sampleArtworkKey,
+                        localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                        remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                        size: 26,
+                        cornerRadius: 3
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.45), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    )
+
+                    if isHovered {
+                        Button(action: onPlay) {
+                            Circle()
+                                .fill(accent)
+                                .frame(width: 24, height: 24)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color.white.opacity(0.45), lineWidth: 0.8)
+                                )
+                                .overlay(
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .offset(x: 0.8)
+                                )
+                                .shadow(color: .black.opacity(0.45), radius: 4, y: 1.5)
+                        }
+                        .buttonStyle(.plain)
+                        .help("装入磁带播放")
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(Color.black.opacity(0.32))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+
+                // Hairline horizontal color band under cover window
+                Rectangle()
+                    .fill(isLoaded ? accent : Color(hex: "#F3EFE4").opacity(0.52))
+                    .frame(height: 1.5)
+                    .padding(.horizontal, 5)
+                    .padding(.top, 3.5)
+                    .padding(.bottom, 4)
+
+                // 90°-rotated single-line spine typography (zero mid-word wrapping)
+                spineTitleText
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 112, height: 24, alignment: .leading)
+                    .rotationEffect(.degrees(90))
+                    .frame(width: 24, height: 112)
+
+                Spacer(minLength: 2)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 6)
+
+                Text(album.year > 0 ? String(album.year) : "C-60")
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.78))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.top, 3)
+                    .padding(.bottom, 6)
+            }
+
+            // Layered clear-acrylic Norelco shell highlights, right edge shade & molded top/bottom ridges
+            ZStack {
+                // Crisp 2pt vertical glass highlight on left edge + subtle right edge shadow
+                HStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.white.opacity(isLight ? 0.34 : 0.22))
+                        .frame(width: 2)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(width: 0.5)
+                        .padding(.leading, 1)
+                    Spacer(minLength: 0)
+                    LinearGradient(
+                        colors: [.clear, Color.black.opacity(0.36)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 4)
+                }
+
+                // Subtle top/bottom molded acrylic ridge grooves + glowing top stripe when loaded
+                VStack(spacing: 0) {
+                    if isLoaded {
+                        Rectangle()
+                            .fill(accent)
+                            .frame(height: 2.5)
+                            .shadow(color: accent.opacity(0.85), radius: 3, y: 1)
+                    } else {
+                        VStack(spacing: 0) {
+                            Rectangle()
+                                .fill(Color.black.opacity(0.35))
+                                .frame(height: 0.75)
+                            Rectangle()
+                                .fill(Color.white.opacity(0.22))
+                                .frame(height: 0.5)
+                        }
+                        .padding(.top, 3.5)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    VStack(spacing: 0) {
+                        Rectangle()
+                            .fill(Color.black.opacity(0.38))
+                            .frame(height: 0.75)
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(height: 0.5)
+                    }
+                    .padding(.bottom, 3)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 186)
+        .clipShape(shape)
+        .overlay(
+            shape
+                .strokeBorder(
+                    isLoaded
+                        ? accent
+                        : (isLight
+                            ? Color.black.opacity(isHovered ? 0.44 : 0.26)
+                            : Color.white.opacity(isHovered ? 0.48 : 0.20)),
+                    lineWidth: isLoaded ? 1.5 : 0.85
+                )
+                .allowsHitTesting(false)
+        )
+        .shadow(
+            color: isLoaded ? accent.opacity(isLight ? 0.34 : 0.48) : .clear,
+            radius: isLoaded ? 6 : 0,
+            x: 0,
+            y: isLoaded ? 1 : 0
+        )
+        .shadow(
+            color: Color.black.opacity(
+                isLight
+                    ? (isHovered || isLoaded ? 0.26 : 0.16)
+                    : (isHovered || isLoaded ? 0.52 : 0.34)
+            ),
+            radius: isHovered || isLoaded ? 6.5 : 3,
+            x: 0,
+            y: isHovered || isLoaded ? 5 : 2
+        )
+    }
+
+    private var shelfRailSegment: some View {
+        VStack(spacing: 0) {
+            // Stationary 8pt brushed-aluminum (day) / warm-walnut (night) continuous rack rail
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(
+                        isLight
+                            ? Color.white.opacity(0.92)
+                            : Color(hex: "#6B584A").opacity(0.45)
+                    )
+                    .frame(height: 1)
+
+                Rectangle()
+                    .fill(
+                        LinearGradient(
+                            colors: isLight
+                                ? [Color(hex: "#DCE3EE"), Color(hex: "#C2CCE0"), Color(hex: "#AAB6CB")]
+                                : [Color(hex: "#3E3128"), Color(hex: "#2B221C"), Color(hex: "#1C1612")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(height: 5.5)
+
+                Rectangle()
+                    .fill(
+                        isLight
+                            ? Color(hex: "#64748B").opacity(0.45)
+                            : Color.black.opacity(0.78)
+                    )
+                    .frame(height: 1.5)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 8)
+
+            // Purely vertical underside cast shadow (seamless horizontal join with zero seam bleed)
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(isLight ? 0.14 : 0.40),
+                    Color.clear
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 3)
+        }
+        .padding(.horizontal, -2)
+        .allowsHitTesting(false)
     }
 }
 
@@ -1239,6 +2186,17 @@ public struct ArtistBrowserView: View {
                                 .padding(.horizontal, compact ? 14 : 24)
                                 .padding(.top, compact ? 12 : 16)
                                 .padding(.bottom, 28)
+                                .background(alignment: .topLeading) {
+                                    ScrollViewPersistenceBridge(
+                                        session: session,
+                                        scrollKey: "artists",
+                                        orderSignature: session.artistScrollOrderSignature(for: store),
+                                        onFallbackScrollToID: { anchorID in
+                                            scrollProxy.scrollTo(anchorID, anchor: .center)
+                                        }
+                                    )
+                                    .frame(width: 1, height: 1)
+                                }
                             }
                         }
                     } else {
@@ -1256,13 +2214,14 @@ public struct ArtistBrowserView: View {
                                     GeometryReader { geo in
                                         Color.clear
                                             .onAppear {
-                                                if geo.size.width > 1 && abs(geo.size.width - artistListOuterWidth) > 0.5 {
-                                                    artistListOuterWidth = geo.size.width
+                                                let w = geo.size.width
+                                                if w > 1 && abs(w - artistListOuterWidth) > 0.5 {
+                                                    DispatchQueue.main.async { artistListOuterWidth = w }
                                                 }
                                             }
                                             .onChange(of: geo.size.width) { _, w in
                                                 if w > 1 && abs(w - artistListOuterWidth) > 0.5 {
-                                                    artistListOuterWidth = w
+                                                    DispatchQueue.main.async { artistListOuterWidth = w }
                                                 }
                                             }
                                     }
@@ -1325,21 +2284,22 @@ public struct ArtistBrowserView: View {
                                     .padding(.horizontal, listOuterPad)
                                     .padding(.vertical, 8)
                                     .padding(.bottom, 24)
-                                    .background(
-                                        GeometryReader { geo in
-                                            Color.clear
-                                                .onAppear {
-                                                    if geo.size.width > 1 && abs(geo.size.width - artistListScrollWidth) > 0.5 {
-                                                        artistListScrollWidth = geo.size.width
-                                                    }
+                                    .background(alignment: .topLeading) {
+                                        ScrollViewPersistenceBridge(
+                                            session: session,
+                                            scrollKey: "artists",
+                                            orderSignature: session.artistScrollOrderSignature(for: store),
+                                            onFallbackScrollToID: { anchorID in
+                                                scrollProxy.scrollTo(anchorID, anchor: .center)
+                                            },
+                                            onViewportWidthChange: { width in
+                                                if abs(width - artistListScrollWidth) > 0.5 {
+                                                    artistListScrollWidth = width
                                                 }
-                                                .onChange(of: geo.size.width) { _, w in
-                                                    if w > 1 && abs(w - artistListScrollWidth) > 0.5 {
-                                                        artistListScrollWidth = w
-                                                    }
-                                                }
-                                        }
-                                    )
+                                            }
+                                        )
+                                        .frame(width: 1, height: 1)
+                                    }
                                 }
                             }
                         }
@@ -1360,14 +2320,6 @@ public struct ArtistBrowserView: View {
                     triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
                 }
             )
-            .onAppear {
-                if let lastID = session.lastVisitedArtistID,
-                   session.filteredArtists.contains(where: { $0.id == lastID }) {
-                    DispatchQueue.main.async {
-                        scrollProxy.scrollTo(lastID, anchor: .center)
-                    }
-                }
-            }
             .onChange(of: session.artistListRenderGeneration) { _, _ in
                 activeJumpLetter = nil
             }
@@ -1766,50 +2718,78 @@ public struct ArtistBrowserView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if session.artistAlbumLayoutMode == .grid {
                     LayoutIsolationBarrier {
-                        ScrollView {
-                            let cardMin: CGFloat = compact ? 122 : 148
-                            let cardMax: CGFloat = compact ? 152 : 186
-                            let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: compact ? 14 : 20)]
-                            LazyVGrid(columns: cols, spacing: compact ? 16 : 22) {
-                                ForEach(artistAlbums) { album in
-                                    ArtistAlbumGridCardView(
-                                        album: album,
-                                        cardSize: compact ? 126 : 154,
-                                        isPlayingAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist && store.playbackState == .playing,
-                                        palette: palette,
-                                        onOpenAlbum: { session.openArtistAlbum(album) },
-                                        onPlayAlbum: { playArtistAlbum(album) },
-                                        onScrapeAlbum: { session.scrapeAlbum(album) }
+                        ScrollViewReader { artistAlbumProxy in
+                            ScrollView {
+                                let cardMin: CGFloat = compact ? 122 : 148
+                                let cardMax: CGFloat = compact ? 152 : 186
+                                let cols = [GridItem(.adaptive(minimum: cardMin, maximum: cardMax), spacing: compact ? 14 : 20)]
+                                LazyVGrid(columns: cols, spacing: compact ? 16 : 22) {
+                                    ForEach(artistAlbums) { album in
+                                        ArtistAlbumGridCardView(
+                                            album: album,
+                                            cardSize: compact ? 126 : 154,
+                                            isPlayingAlbum: (store.currentTrack.map { album.matches(track: $0) } ?? false) && store.playbackState == .playing,
+                                            palette: palette,
+                                            onOpenAlbum: { session.openArtistAlbum(album) },
+                                            onPlayAlbum: { playArtistAlbum(album) },
+                                            onScrapeAlbum: { session.scrapeAlbum(album) }
+                                        )
+                                        .id(album.id)
+                                    }
+                                }
+                                .id("artist-albums-grid-\(artist.id)-\(session.artistAlbumRenderGeneration)")
+                                .padding(.horizontal, hPad)
+                                .padding(.top, 14)
+                                .padding(.bottom, 28)
+                                .background(alignment: .topLeading) {
+                                    ScrollViewPersistenceBridge(
+                                        session: session,
+                                        scrollKey: "artist-albums-\(artist.id)",
+                                        orderSignature: session.artistAlbumsScrollOrderSignature(for: store, artistID: artist.id),
+                                        onFallbackScrollToID: { anchorID in
+                                            artistAlbumProxy.scrollTo(anchorID, anchor: .center)
+                                        }
                                     )
+                                    .frame(width: 1, height: 1)
                                 }
                             }
-                            .id("artist-albums-grid-\(artist.id)-\(session.artistAlbumRenderGeneration)")
-                            .padding(.horizontal, hPad)
-                            .padding(.top, 14)
-                            .padding(.bottom, 28)
                         }
                     }
                 } else {
                     LayoutIsolationBarrier {
-                        ScrollView {
-                            LazyVStack(spacing: 4) {
-                                ForEach(artistAlbums) { album in
-                                    ArtistAlbumListRowView(
-                                        album: album,
-                                        isCurrentAlbum: store.currentTrack?.album == album.album && store.currentTrack?.effectiveAlbumArtist == album.albumArtist,
-                                        isPlaying: store.playbackState == .playing,
-                                        palette: palette,
-                                        compact: compact,
-                                        onOpenAlbum: { session.openArtistAlbum(album) },
-                                        onPlayAlbum: { playArtistAlbum(album) },
-                                        onScrapeAlbum: { session.scrapeAlbum(album) }
+                        ScrollViewReader { artistAlbumProxy in
+                            ScrollView {
+                                LazyVStack(spacing: 4) {
+                                    ForEach(artistAlbums) { album in
+                                        ArtistAlbumListRowView(
+                                            album: album,
+                                            isCurrentAlbum: store.currentTrack.map { album.matches(track: $0) } ?? false,
+                                            isPlaying: store.playbackState == .playing,
+                                            palette: palette,
+                                            compact: compact,
+                                            onOpenAlbum: { session.openArtistAlbum(album) },
+                                            onPlayAlbum: { playArtistAlbum(album) },
+                                            onScrapeAlbum: { session.scrapeAlbum(album) }
+                                        )
+                                        .id(album.id)
+                                    }
+                                }
+                                .id("artist-albums-list-\(artist.id)-\(session.artistAlbumRenderGeneration)")
+                                .padding(.horizontal, compact ? 10 : 18)
+                                .padding(.top, 10)
+                                .padding(.bottom, 28)
+                                .background(alignment: .topLeading) {
+                                    ScrollViewPersistenceBridge(
+                                        session: session,
+                                        scrollKey: "artist-albums-\(artist.id)",
+                                        orderSignature: session.artistAlbumsScrollOrderSignature(for: store, artistID: artist.id),
+                                        onFallbackScrollToID: { anchorID in
+                                            artistAlbumProxy.scrollTo(anchorID, anchor: .center)
+                                        }
                                     )
+                                    .frame(width: 1, height: 1)
                                 }
                             }
-                            .id("artist-albums-list-\(artist.id)-\(session.artistAlbumRenderGeneration)")
-                            .padding(.horizontal, compact ? 10 : 18)
-                            .padding(.top, 10)
-                            .padding(.bottom, 28)
                         }
                     }
                 }
@@ -1995,7 +2975,7 @@ public struct ArtistBrowserView: View {
     /// Plays an album directly from already-loaded artist tracks (0 SQLite calls on main thread) with fallback to async `playAlbum`.
     private func playArtistAlbum(_ album: AlbumSummary) {
         let inMemory = session.loadedArtistTracks
-            .filter { $0.album == album.album && $0.effectiveAlbumArtist == album.albumArtist }
+            .filter { album.matches(track: $0) }
             .sorted { a, b in
                 if a.discNumber != b.discNumber { return a.discNumber < b.discNumber }
                 if a.trackNumber != b.trackNumber { return a.trackNumber < b.trackNumber }
@@ -2614,7 +3594,7 @@ private struct TrackTableColumnLayout: Equatable {
         let outerPad: CGFloat = isNarrowCompact ? 6 : 16
         let innerPad: CGFloat = isNarrowCompact ? 8 : 10
         let gap: CGFloat = isNarrowCompact ? 8 : 12
-        let idxW: CGFloat = isNarrowCompact ? 24 : 30
+        let idxW: CGFloat = isNarrowCompact ? 30 : 38
         let spcW: CGFloat = isNarrowCompact ? 104 : 114
         let tmW: CGFloat = isNarrowCompact ? min(timeWidth, 68) : timeWidth
         let actW: CGFloat = isNarrowCompact ? 42 : 48
@@ -2670,7 +3650,9 @@ private struct TrackTableColumnLayout: Equatable {
 }
 
 public struct TrackListTableView: View {
-    @ObservedObject var store: TapeAmpStore
+    /// Non-observed reference so clicking/playing rows NEVER triggers a 6,790-row parent re-diff!
+    /// Visible rows observe only `store.selection` and `store.playbackRowState` (`O(visible rows)`).
+    public let store: TapeAmpStore
     public let tracks: [TrackRecord]
     public let palette: SkinPalette
     public var activeCustomPlaylistID: String? = nil
@@ -2683,6 +3665,9 @@ public struct TrackListTableView: View {
     public var activeSortSpec: LibrarySortSpec? = nil
     public var onSortColumn: ((LibrarySortField) -> Void)? = nil
     public var renderGeneration: UInt64 = 0
+    public var session: LibrarySessionController? = nil
+    public var scrollKey: String? = nil
+    public var scrollOrderSignature: String = ""
 
     @State private var activeJumpLetter: String? = nil
     @State private var hudLetter: String? = nil
@@ -2703,7 +3688,10 @@ public struct TrackListTableView: View {
         sortContext: LibrarySortContext = .tracks,
         activeSortSpec: LibrarySortSpec? = nil,
         onSortColumn: ((LibrarySortField) -> Void)? = nil,
-        renderGeneration: UInt64 = 0
+        renderGeneration: UInt64 = 0,
+        session: LibrarySessionController? = nil,
+        scrollKey: String? = nil,
+        scrollOrderSignature: String = ""
     ) {
         self.store = store
         self.tracks = tracks
@@ -2718,6 +3706,9 @@ public struct TrackListTableView: View {
         self.activeSortSpec = activeSortSpec
         self.onSortColumn = onSortColumn
         self.renderGeneration = renderGeneration
+        self.session = session
+        self.scrollKey = scrollKey
+        self.scrollOrderSignature = scrollOrderSignature
     }
 
     private func triggerJump(to requested: String, proxy: ScrollViewProxy, showHUD: Bool) -> Bool {
@@ -2836,13 +3827,14 @@ public struct TrackListTableView: View {
                         GeometryReader { geo in
                             Color.clear
                                 .onAppear {
-                                    if geo.size.width > 1 && abs(geo.size.width - outerWidth) > 0.5 {
-                                        outerWidth = geo.size.width
+                                    let w = geo.size.width
+                                    if w > 1 && abs(w - outerWidth) > 0.5 {
+                                        DispatchQueue.main.async { outerWidth = w }
                                     }
                                 }
                                 .onChange(of: geo.size.width) { _, w in
                                     if w > 1 && abs(w - outerWidth) > 0.5 {
-                                        outerWidth = w
+                                        DispatchQueue.main.async { outerWidth = w }
                                     }
                                 }
                         }
@@ -2875,12 +3867,14 @@ public struct TrackListTableView: View {
                                             )
                                             .id(AlphabetScrollAnchor.sectionID(section.letter))
 
-                                            ForEach(Array(section.items.enumerated()), id: \.element.id) { offset, track in
-                                                trackRow(track, index: section.startIndex + offset + 1, layout: colLayout)
+                                            ForEach(section.startIndex..<(section.startIndex + section.items.count), id: \.self) { globalIdx in
+                                                let track = section.items[globalIdx - section.startIndex]
+                                                trackRow(track, index: globalIdx + 1, layout: colLayout)
                                             }
                                         }
                                     } else {
-                                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                                        ForEach(tracks.indices, id: \.self) { idx in
+                                            let track = tracks[idx]
                                             trackRow(track, index: idx + 1, layout: colLayout)
                                         }
                                     }
@@ -2889,21 +3883,19 @@ public struct TrackListTableView: View {
                                 .padding(.horizontal, colLayout.listOuterPadding)
                                 .padding(.vertical, 6)
                                 .padding(.bottom, 22)
-                                .background(
-                                    GeometryReader { geo in
-                                        Color.clear
-                                            .onAppear {
-                                                if geo.size.width > 1 && abs(geo.size.width - scrollContentWidth) > 0.5 {
-                                                    scrollContentWidth = geo.size.width
-                                                }
+                                .background(alignment: .topLeading) {
+                                    ScrollViewPersistenceBridge(
+                                        session: session,
+                                        scrollKey: scrollKey,
+                                        orderSignature: scrollOrderSignature,
+                                        onViewportWidthChange: { width in
+                                            if abs(width - scrollContentWidth) > 0.5 {
+                                                scrollContentWidth = width
                                             }
-                                            .onChange(of: geo.size.width) { _, w in
-                                                if w > 1 && abs(w - scrollContentWidth) > 0.5 {
-                                                    scrollContentWidth = w
-                                                }
-                                            }
-                                    }
-                                )
+                                        }
+                                    )
+                                    .frame(width: 1, height: 1)
+                                }
                             }
                         }
                     }
@@ -2971,13 +3963,20 @@ public struct TrackListTableView: View {
     }
 
     private func trackRow(_ track: TrackRecord, index: Int, layout: TrackTableColumnLayout) -> some View {
-        TrackRowItemView(
+        let resolveTargets: () -> [TrackRecord] = {
+            TrackRowContextMenuContent.resolveTargets(
+                clickedTrack: track,
+                visibleTracks: tracks,
+                selectedIDs: store.selectedTrackIDs
+            )
+        }
+        return TrackRowItemView(
+            store: store,
+            selection: store.selection,
+            playbackRowState: store.playbackRowState,
             track: track,
             index: index,
             resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
-            isCurrent: store.currentTrack?.id == track.id,
-            isPlaying: store.playbackState == .playing,
-            isSelected: store.selectedTrackIDs.contains(track.id),
             isOffline: track.originType == .remote && (store.sourceReachability[track.sourceId] == .offline),
             isCached: track.originType == .remote && store.isTrackPrefixCached(track),
             palette: palette,
@@ -2990,35 +3989,129 @@ public struct TrackListTableView: View {
             onDoubleClick: {
                 store.commandBus.playTrack(track, inQueue: tracks)
             },
+            onPlayTargets: { targets in
+                if let first = targets.first {
+                    store.commandBus.playTrack(first, inQueue: targets)
+                }
+            },
             onToggleFavorite: {
                 store.commandBus.toggleFavorite(for: track)
             },
             onAddToPlaylist: {
-                let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
-                store.addToPlaylistTrackIDs = ids
+                store.addToPlaylistTrackIDs = resolveTargets().map(\.id)
             },
             onRemoveFromPlaylist: { pid in
-                store.database.removeTrack(track.id, fromPlaylist: pid)
-                store.refreshLibraryState()
+                store.removeTracks([track.id], fromPlaylist: pid)
             },
-            onOpenBatchStudio: {
-                let picked = store.selectedTrackIDs.contains(track.id)
-                    ? tracks.filter { store.selectedTrackIDs.contains($0.id) }
-                    : [track]
-                store.openBatchTagStudio(for: picked)
-            }
+            onResolveTargets: resolveTargets
         )
     }
 }
 
-/// Isolated track row owning its own hover state so mouse movement over 3,933 rows is strictly O(1)!
+/// Shared native macOS Finder / Apple Music batch context menu for both Track Table and Play History rows.
+private struct TrackRowContextMenuContent: View {
+    let store: TapeAmpStore
+    let targets: [TrackRecord]
+    let activeCustomPlaylistID: String?
+    let onPlaySingle: () -> Void
+    let onPlayMultiple: ([TrackRecord]) -> Void
+
+    static func resolveTargets(
+        clickedTrack: TrackRecord,
+        visibleTracks: [TrackRecord],
+        selectedIDs: Set<String>
+    ) -> [TrackRecord] {
+        guard selectedIDs.contains(clickedTrack.id), selectedIDs.count > 1 else {
+            return [clickedTrack]
+        }
+        var seen: Set<String> = []
+        var ordered: [TrackRecord] = []
+        for item in visibleTracks where selectedIDs.contains(item.id) {
+            if seen.insert(item.id).inserted {
+                ordered.append(item)
+            }
+        }
+        return ordered.isEmpty ? [clickedTrack] : ordered
+    }
+
+    var body: some View {
+        let count = targets.count
+        let isMulti = count > 1
+        let allFavorited = !targets.isEmpty && targets.allSatisfy(\.isFavorite)
+        let localURLs = targets
+            .filter { $0.originType == .local }
+            .map { URL(fileURLWithPath: $0.filePath) }
+
+        Button(isMulti ? "播放已选 \(count) 首" : "立即播放") {
+            if isMulti {
+                onPlayMultiple(targets)
+            } else {
+                onPlaySingle()
+            }
+        }
+
+        Button(isMulti ? "下一首播放 (\(count) 首)" : "下一首播放") {
+            store.librarySession.enqueueTracks(targets, playNext: true)
+        }
+
+        Button(isMulti ? "加入播放队列 (\(count) 首)" : "加入播放队列") {
+            store.librarySession.enqueueTracks(targets, playNext: false)
+        }
+
+        Divider()
+
+        if allFavorited {
+            Button(isMulti ? "取消红心收藏 (\(count) 首)" : "取消红心收藏") {
+                store.setFavorite(false, for: targets)
+            }
+        } else {
+            Button(isMulti ? "加入红心收藏 (\(count) 首)" : "加入红心收藏") {
+                store.setFavorite(true, for: targets)
+            }
+        }
+
+        Button("添加到歌单…") {
+            store.addToPlaylistTrackIDs = targets.map(\.id)
+        }
+
+        if let playlistID = activeCustomPlaylistID {
+            Button(role: .destructive) {
+                store.removeTracks(targets.map(\.id), fromPlaylist: playlistID)
+            } label: {
+                Text(isMulti ? "从歌单移出 (\(count) 首)" : "从歌单移出")
+            }
+        }
+
+        Divider()
+
+        Button("编辑元信息… (⌘I)") {
+            store.openTagEditor(for: targets)
+        }
+
+        if !localURLs.isEmpty {
+            Button(localURLs.count > 1 ? "在访达中显示 (\(localURLs.count) 个文件)" : "在访达中显示") {
+                NSWorkspace.shared.activateFileViewerSelecting(localURLs)
+            }
+        }
+
+        if isMulti {
+            Divider()
+            Button("取消选择 (Esc)") {
+                store.clearTrackSelection()
+            }
+        }
+    }
+}
+
+/// Isolated track row observing ONLY `selection` and `playbackRowState` + its own hover state,
+/// so clicking, hovering, or playing across 6,790+ rows is strictly `O(visible rows)`!
 private struct TrackRowItemView: View {
+    let store: TapeAmpStore
+    @ObservedObject var selection: TrackSelectionStore
+    @ObservedObject var playbackRowState: PlaybackRowStateStore
     let track: TrackRecord
     let index: Int
     let resolvedLocalAudioPath: String?
-    let isCurrent: Bool
-    let isPlaying: Bool
-    let isSelected: Bool
     let isOffline: Bool
     let isCached: Bool
     let palette: SkinPalette
@@ -3026,15 +4119,19 @@ private struct TrackRowItemView: View {
     let layout: TrackTableColumnLayout
     let onSingleClick: () -> Void
     let onDoubleClick: () -> Void
+    let onPlayTargets: ([TrackRecord]) -> Void
     let onToggleFavorite: () -> Void
     let onAddToPlaylist: () -> Void
     let onRemoveFromPlaylist: (String) -> Void
-    let onOpenBatchStudio: () -> Void
+    let onResolveTargets: () -> [TrackRecord]
 
     @State private var isHovered = false
     @State private var lastTapTime: CFAbsoluteTime = 0
 
     var body: some View {
+        let isCurrent = (playbackRowState.currentTrackID == track.id)
+        let isPlaying = playbackRowState.isPlaying
+        let isSelected = selection.selectedTrackIDs.contains(track.id)
         let isRemote = track.originType == .remote
         let subtitleText: String? = {
             if layout.showsAlbumColumn {
@@ -3052,8 +4149,11 @@ private struct TrackRowItemView: View {
                     Image(systemName: isPlaying ? "waveform" : "pause.fill")
                         .foregroundColor(palette.accent)
                 } else {
-                    Text("\(index)")
+                    Text(verbatim: String(index))
                         .foregroundColor(palette.secondaryText.opacity(0.65))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
             }
             .font(.system(size: 11, weight: isCurrent ? .bold : .regular, design: .monospaced))
@@ -3195,18 +4295,19 @@ private struct TrackRowItemView: View {
                 onSingleClick()
             }
         }
+        .onDrag {
+            let ids = onResolveTargets().map(\.id)
+            let payload = TrackDragPayload.encode(ids)
+            return NSItemProvider(object: payload as NSString)
+        }
         .contextMenu {
-            Button("立即播放", action: onDoubleClick)
-            Button(track.isFavorite ? "取消红心" : "加入红心收藏", action: onToggleFavorite)
-            Divider()
-            Button("添加到歌单...", action: onAddToPlaylist)
-            Button("编辑元信息…", action: onOpenBatchStudio)
-            if track.originType == .local {
-                Divider()
-                Button("在访达中显示原始文件") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: track.filePath)])
-                }
-            }
+            TrackRowContextMenuContent(
+                store: store,
+                targets: onResolveTargets(),
+                activeCustomPlaylistID: activeCustomPlaylistID,
+                onPlaySingle: onDoubleClick,
+                onPlayMultiple: onPlayTargets
+            )
         }
     }
 }
@@ -3357,13 +4458,14 @@ public struct PlayHistoryView: View {
                 GeometryReader { geo in
                     Color.clear
                         .onAppear {
-                            if geo.size.width > 1 && abs(geo.size.width - outerWidth) > 0.5 {
-                                outerWidth = geo.size.width
+                            let w = geo.size.width
+                            if w > 1 && abs(w - outerWidth) > 0.5 {
+                                DispatchQueue.main.async { outerWidth = w }
                             }
                         }
                         .onChange(of: geo.size.width) { _, w in
                             if w > 1 && abs(w - outerWidth) > 0.5 {
-                                outerWidth = w
+                                DispatchQueue.main.async { outerWidth = w }
                             }
                         }
                 }
@@ -3392,15 +4494,23 @@ public struct PlayHistoryView: View {
                 LayoutIsolationBarrier {
                     ScrollView {
                         LazyVStack(spacing: 2) {
-                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                            ForEach(entries.indices, id: \.self) { idx in
+                                let entry = entries[idx]
                                 let track = entry.track
+                                let resolveTargets: () -> [TrackRecord] = {
+                                    TrackRowContextMenuContent.resolveTargets(
+                                        clickedTrack: track,
+                                        visibleTracks: queueTracks,
+                                        selectedIDs: store.selectedTrackIDs
+                                    )
+                                }
                                 PlayHistoryRowItemView(
+                                    store: store,
+                                    selection: store.selection,
+                                    playbackRowState: store.playbackRowState,
                                     entry: entry,
                                     index: idx + 1,
                                     resolvedLocalAudioPath: store.resolvedLocalAudioPath(for: track),
-                                    isCurrent: store.currentTrack?.id == track.id,
-                                    isPlaying: store.playbackState == .playing,
-                                    isSelected: store.selectedTrackIDs.contains(track.id),
                                     palette: palette,
                                     layout: colLayout,
                                     onSingleClick: {
@@ -3410,40 +4520,37 @@ public struct PlayHistoryView: View {
                                     onDoubleClick: {
                                         bus.playTrack(track, inQueue: queueTracks)
                                     },
+                                    onPlayTargets: { targets in
+                                        if let first = targets.first {
+                                            bus.playTrack(first, inQueue: targets)
+                                        }
+                                    },
                                     onToggleFavorite: {
                                         bus.toggleFavorite(for: track)
                                     },
                                     onAddToPlaylist: {
-                                        let ids = store.selectedTrackIDs.contains(track.id) ? Array(store.selectedTrackIDs) : [track.id]
-                                        store.addToPlaylistTrackIDs = ids
+                                        store.addToPlaylistTrackIDs = resolveTargets().map(\.id)
                                     },
-                                    onOpenBatchStudio: {
-                                        let picked = store.selectedTrackIDs.contains(track.id)
-                                            ? queueTracks.filter { store.selectedTrackIDs.contains($0.id) }
-                                            : [track]
-                                        store.openBatchTagStudio(for: picked)
-                                    }
+                                    onResolveTargets: resolveTargets
                                 )
                             }
                         }
                         .padding(.horizontal, colLayout.listOuterPadding)
                         .padding(.vertical, 6)
                         .padding(.bottom, 22)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear
-                                    .onAppear {
-                                        if geo.size.width > 1 && abs(geo.size.width - scrollContentWidth) > 0.5 {
-                                            scrollContentWidth = geo.size.width
-                                        }
+                        .background(alignment: .topLeading) {
+                            ScrollViewPersistenceBridge(
+                                session: nil,
+                                scrollKey: nil,
+                                orderSignature: "",
+                                onViewportWidthChange: { width in
+                                    if abs(width - scrollContentWidth) > 0.5 {
+                                        scrollContentWidth = width
                                     }
-                                    .onChange(of: geo.size.width) { _, w in
-                                        if w > 1 && abs(w - scrollContentWidth) > 0.5 {
-                                            scrollContentWidth = w
-                                        }
-                                    }
-                            }
-                        )
+                                }
+                            )
+                            .frame(width: 1, height: 1)
+                        }
                     }
                 }
             }
@@ -3452,25 +4559,29 @@ public struct PlayHistoryView: View {
 }
 
 private struct PlayHistoryRowItemView: View {
+    let store: TapeAmpStore
+    @ObservedObject var selection: TrackSelectionStore
+    @ObservedObject var playbackRowState: PlaybackRowStateStore
     let entry: PlayHistoryEntry
     let index: Int
     let resolvedLocalAudioPath: String?
-    let isCurrent: Bool
-    let isPlaying: Bool
-    let isSelected: Bool
     let palette: SkinPalette
     let layout: TrackTableColumnLayout
     let onSingleClick: () -> Void
     let onDoubleClick: () -> Void
+    let onPlayTargets: ([TrackRecord]) -> Void
     let onToggleFavorite: () -> Void
     let onAddToPlaylist: () -> Void
-    let onOpenBatchStudio: () -> Void
+    let onResolveTargets: () -> [TrackRecord]
 
     @State private var isHovered = false
     @State private var lastTapTime: CFAbsoluteTime = 0
 
     var body: some View {
         let track = entry.track
+        let isCurrent = (playbackRowState.currentTrackID == track.id)
+        let isPlaying = playbackRowState.isPlaying
+        let isSelected = selection.selectedTrackIDs.contains(track.id)
         let subtitleText: String? = {
             if layout.showsAlbumColumn {
                 return layout.showsArtistColumn ? nil : track.artist
@@ -3487,8 +4598,11 @@ private struct PlayHistoryRowItemView: View {
                     Image(systemName: isPlaying ? "waveform" : "pause.fill")
                         .foregroundColor(palette.accent)
                 } else {
-                    Text("\(index)")
+                    Text(verbatim: String(index))
                         .foregroundColor(palette.secondaryText.opacity(0.65))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
             }
             .font(.system(size: 11, weight: isCurrent ? .bold : .regular, design: .monospaced))
@@ -3597,18 +4711,19 @@ private struct PlayHistoryRowItemView: View {
                 onSingleClick()
             }
         }
+        .onDrag {
+            let ids = onResolveTargets().map(\.id)
+            let payload = TrackDragPayload.encode(ids)
+            return NSItemProvider(object: payload as NSString)
+        }
         .contextMenu {
-            Button("立即播放", action: onDoubleClick)
-            Button(track.isFavorite ? "取消红心" : "加入红心收藏", action: onToggleFavorite)
-            Divider()
-            Button("添加到歌单...", action: onAddToPlaylist)
-            Button("编辑元信息…", action: onOpenBatchStudio)
-            if track.originType == .local {
-                Divider()
-                Button("在访达中显示原始文件") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: track.filePath)])
-                }
-            }
+            TrackRowContextMenuContent(
+                store: store,
+                targets: onResolveTargets(),
+                activeCustomPlaylistID: nil,
+                onPlaySingle: onDoubleClick,
+                onPlayMultiple: onPlayTargets
+            )
         }
     }
 }

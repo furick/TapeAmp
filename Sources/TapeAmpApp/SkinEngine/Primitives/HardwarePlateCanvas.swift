@@ -345,7 +345,9 @@ public struct PlateCalibrationSupportModifier: ViewModifier {
             .allowsHitTesting(false)
         )
         .onAppear {
-            controller.reloadPlate(force: false)
+            DispatchQueue.main.async {
+                controller.reloadPlate(force: false)
+            }
         }
     }
 }

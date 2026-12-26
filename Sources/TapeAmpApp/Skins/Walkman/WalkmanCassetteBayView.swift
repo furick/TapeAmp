@@ -23,7 +23,7 @@ struct WalkmanCassetteDisplayInfo {
         artwork: nil,
         primaryColor: Color(red: 0.16, green: 0.22, blue: 0.34),
         title: "未装入磁带",
-        subtitle: "点击 ⏏ 展开磁带库",
+        subtitle: "拖入音频或打开曲库装带",
         specTag: "SIDE A · CrO₂",
         albumKey: ""
     )
@@ -1136,55 +1136,123 @@ struct WalkmanCassetteGlassOverlay: View {
     }
 }
 
-// MARK: - 6. Upper-Left Operation / Power LED Indicator
+// MARK: - 6. Upper-Left Operation / Power LED Indicator (Vintage 1979 Warm Ruby, 0 Hz Idle)
 
 struct WalkmanStatusLEDView: View {
     let playbackState: PlaybackState
     let isDay: Bool
     let diameter: CGFloat
 
-    var body: some View {
-        let isPlaying = (playbackState == .playing)
-        let isPaused = (playbackState == .paused)
-        let d = max(6.5, diameter)
+    /// One-shot power-on warm-up envelope (`0.0` dark -> gentle analog startup glow -> `1.0` steady, then 0 Hz).
+    @State private var powerOnFactor: Double = 0.0
+    @State private var startupSurge: Double = 0.0
+    @State private var startupTask: Task<Void, Never>?
 
-        let activeCore: Color = isDay ? Color(hex: "#38bdf8") : Color(hex: "#fbbf24")
-        let activeHalo: Color = isDay ? Color(hex: "#2563eb") : Color(hex: "#f59e0b")
-        let pausedCore: Color = isDay ? Color(hex: "#1e40af").opacity(0.60) : Color(hex: "#92400e").opacity(0.65)
+    private var targetSteadyLevel: Double {
+        switch playbackState {
+        case .playing, .buffering:
+            return 1.0
+        case .paused:
+            return 0.68
+        case .stopped:
+            return 0.56
+        }
+    }
+
+    var body: some View {
+        let d = max(6.5, diameter)
+        let effectiveLevel = min(1.08, powerOnFactor * targetSteadyLevel + startupSurge)
+
+        // Authentic 1979 GaAsP warm ruby-crimson LED — soft & easy on the eyes, never neon/glaring.
+        let unlitRuby = Color(hex: "#451113")
+        let warmCrimson = isDay ? Color(hex: "#dc2626") : Color(hex: "#e12d2d")
+        let softAmberCore = isDay ? Color(hex: "#fca5a5") : Color(hex: "#fdba74")
+        let haloColor = Color(hex: "#dc2626")
+
+        let haloOpacity = max(0, min(0.42, effectiveLevel * (isDay ? 0.34 : 0.40)))
+        let coreOpacity = max(0, min(1.0, effectiveLevel))
 
         ZStack {
-            if isPlaying {
+            // Restrained close-range soft halo (never glaring or oversized)
+            if haloOpacity > 0.01 {
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [activeHalo.opacity(0.85), activeHalo.opacity(0.24), Color.clear],
+                            colors: [
+                                haloColor.opacity(haloOpacity),
+                                haloColor.opacity(haloOpacity * 0.30),
+                                Color.clear
+                            ],
                             center: .center,
-                            startRadius: 0,
-                            endRadius: d * 1.9
+                            startRadius: d * 0.25,
+                            endRadius: d * 1.25
                         )
                     )
-                    .frame(width: d * 3.8, height: d * 3.8)
+                    .frame(width: d * 2.5, height: d * 2.5)
             }
 
-            Circle()
-                .fill(
-                    isPlaying
-                        ? activeCore
-                        : (isPaused ? pausedCore : Color.black.opacity(isDay ? 0.45 : 0.55))
-                )
-                .overlay(
-                    Circle()
-                        .fill(Color.white.opacity(isPlaying ? 0.78 : 0.16))
-                        .frame(width: d * 0.36, height: d * 0.36)
-                        .offset(x: -d * 0.15, y: -d * 0.15)
-                )
-                .overlay(
-                    Circle()
-                        .stroke(Color.black.opacity(0.45), lineWidth: 0.7)
-                )
-                .frame(width: d, height: d)
+            // Recessed ruby glass jewel body
+            ZStack {
+                Circle()
+                    .fill(unlitRuby)
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                softAmberCore.opacity(0.85 * coreOpacity),
+                                warmCrimson.opacity(0.95 * coreOpacity),
+                                Color(hex: "#7f1d1d").opacity(0.92 * coreOpacity)
+                            ],
+                            center: UnitPoint(x: 0.42, y: 0.40),
+                            startRadius: 0,
+                            endRadius: d * 0.55
+                        )
+                    )
+
+                // Subtle specular glass highlight (stays crisp even while warming up)
+                Circle()
+                    .fill(Color.white.opacity(0.18 + 0.38 * coreOpacity))
+                    .frame(width: d * 0.32, height: d * 0.32)
+                    .offset(x: -d * 0.16, y: -d * 0.16)
+            }
+            .overlay(
+                Circle()
+                    .stroke(Color.black.opacity(0.48), lineWidth: 0.7)
+            )
+            .frame(width: d, height: d)
         }
+        .animation(.easeInOut(duration: 0.26), value: playbackState)
         .allowsHitTesting(false)
+        .onAppear {
+            triggerPowerOnSequence()
+        }
+        .onDisappear {
+            startupTask?.cancel()
+            startupTask = nil
+        }
+    }
+
+    private func triggerPowerOnSequence() {
+        startupTask?.cancel()
+        powerOnFactor = 0.0
+        startupSurge = 0.0
+        startupTask = Task { @MainActor in
+            // Brief 90ms relay click delay before analog rail charges
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.42)) {
+                powerOnFactor = 1.0
+                startupSurge = 0.22
+            }
+            // Gently settle from warm power-on bloom down to calm steady glow (then strictly 0 Hz!)
+            try? await Task.sleep(nanoseconds: 420_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.36)) {
+                startupSurge = 0.0
+            }
+            startupTask = nil
+        }
     }
 }
 

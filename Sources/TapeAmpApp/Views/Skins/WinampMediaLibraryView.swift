@@ -104,10 +104,14 @@ public struct WinampMediaLibraryView: View {
             }
         }
         .onAppear {
-            session.syncWithStore(store)
+            DispatchQueue.main.async {
+                session.syncWithStore(store)
+            }
         }
         .onChange(of: sessionSyncKey) { _, _ in
-            session.syncWithStore(store)
+            DispatchQueue.main.async {
+                session.syncWithStore(store)
+            }
         }
         .alert("重命名歌单", isPresented: $session.isRenamePlaylistPresented) {
             TextField("歌单名称", text: $session.renamePlaylistDraft)
@@ -895,22 +899,35 @@ public struct WinampMediaLibraryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    let cols = [GridItem(.adaptive(minimum: 128, maximum: 156), spacing: 10)]
-                    LazyVGrid(columns: cols, spacing: 12) {
-                        ForEach(albums) { album in
-                            let isCurrent = store.currentTrack?.album == album.album
-                                && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
-                            WinampMLAlbumCard(
-                                album: album,
-                                isCurrent: isCurrent,
-                                onPlay: { store.commandBus.playAlbum(album, shuffled: false, triggerSwap: false) },
-                                onOpen: { session.selectAlbum(album) },
-                                onScrape: { session.scrapeAlbum(album) }
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        let cols = [GridItem(.adaptive(minimum: 128, maximum: 156), spacing: 10)]
+                        LazyVGrid(columns: cols, spacing: 12) {
+                            ForEach(albums) { album in
+                                let isCurrent = store.currentTrack.map { album.matches(track: $0) } ?? false
+                                WinampMLAlbumCard(
+                                    album: album,
+                                    isCurrent: isCurrent,
+                                    onPlay: { store.commandBus.playAlbum(album, shuffled: false, triggerSwap: false) },
+                                    onOpen: { session.selectAlbum(album) },
+                                    onScrape: { session.scrapeAlbum(album) }
+                                )
+                                .id(album.id)
+                            }
+                        }
+                        .padding(10)
+                        .background(alignment: .topLeading) {
+                            ScrollViewPersistenceBridge(
+                                session: session,
+                                scrollKey: "albums",
+                                orderSignature: session.albumScrollOrderSignature(for: store),
+                                onFallbackScrollToID: { anchorID in
+                                    scrollProxy.scrollTo(anchorID, anchor: .center)
+                                }
                             )
+                            .frame(width: 1, height: 1)
                         }
                     }
-                    .padding(10)
                 }
             }
         }
@@ -950,7 +967,7 @@ public struct WinampMediaLibraryView: View {
                                 .background(Winamp2Theme.hiResAmber)
                         }
                     }
-                    Text("\(album.albumArtist) | \(album.year > 0 ? "\(album.year) | " : "")\(album.trackCount) TRACKS | \(formatClock(album.totalDuration))")
+                    Text(verbatim: "\(album.albumArtist) | \(album.year > 0 ? "\(String(album.year)) | " : "")\(album.trackCount) TRACKS | \(formatClock(album.totalDuration))")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.82))
                         .lineLimit(1)
@@ -987,16 +1004,30 @@ public struct WinampMediaLibraryView: View {
             if artists.isEmpty {
                 crtMessageState(title: "NO MATCHING ARTISTS", detail: "当前检索条件下暂无艺术家")
             } else {
-                ScrollView {
-                    let cols = [GridItem(.adaptive(minimum: 120, maximum: 148), spacing: 10)]
-                    LazyVGrid(columns: cols, spacing: 12) {
-                        ForEach(artists) { artist in
-                            WinampMLArtistCard(artist: artist) {
-                                session.selectArtist(artist)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        let cols = [GridItem(.adaptive(minimum: 120, maximum: 148), spacing: 10)]
+                        LazyVGrid(columns: cols, spacing: 12) {
+                            ForEach(artists) { artist in
+                                WinampMLArtistCard(artist: artist) {
+                                    session.selectArtist(artist)
+                                }
+                                .id(artist.id)
                             }
                         }
+                        .padding(10)
+                        .background(alignment: .topLeading) {
+                            ScrollViewPersistenceBridge(
+                                session: session,
+                                scrollKey: "artists",
+                                orderSignature: session.artistScrollOrderSignature(for: store),
+                                onFallbackScrollToID: { anchorID in
+                                    scrollProxy.scrollTo(anchorID, anchor: .center)
+                                }
+                            )
+                            .frame(width: 1, height: 1)
+                        }
                     }
-                    .padding(10)
                 }
             }
         }
@@ -1072,8 +1103,7 @@ public struct WinampMediaLibraryView: View {
                         let cols = [GridItem(.adaptive(minimum: 128, maximum: 156), spacing: 10)]
                         LazyVGrid(columns: cols, spacing: 12) {
                             ForEach(artistAlbums) { album in
-                                let isCurrent = store.currentTrack?.album == album.album
-                                    && store.currentTrack?.effectiveAlbumArtist == album.albumArtist
+                                let isCurrent = store.currentTrack.map { album.matches(track: $0) } ?? false
                                 WinampMLAlbumCard(
                                     album: album,
                                     isCurrent: isCurrent,
@@ -1126,7 +1156,7 @@ public struct WinampMediaLibraryView: View {
                                 .background(Winamp2Theme.hiResAmber)
                         }
                     }
-                    Text("\(album.albumArtist) | \(album.year > 0 ? "\(album.year) | " : "")\(album.trackCount) TRACKS | \(formatClock(album.totalDuration))")
+                    Text(verbatim: "\(album.albumArtist) | \(album.year > 0 ? "\(String(album.year)) | " : "")\(album.trackCount) TRACKS | \(formatClock(album.totalDuration))")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(Winamp2Theme.lcdGreen.opacity(0.82))
                         .lineLimit(1)
@@ -1236,11 +1266,7 @@ public struct WinampMediaLibraryView: View {
                     .padding(.horizontal, 8)
                 } else {
                     HStack(spacing: 7) {
-                        if store.selectedTrackIDs.count >= 2 {
-                            Text("\(store.selectedTrackIDs.count) SELECTED")
-                                .foregroundColor(Winamp2Theme.hiResAmber)
-                            Text("|").foregroundColor(Winamp2Theme.titleGold.opacity(0.65))
-                        }
+                        WinampMLSelectionBadge(selection: store.selection)
                         Text(itemCountText)
                             .foregroundColor(Winamp2Theme.lcdGreen)
                         Text("|").foregroundColor(Winamp2Theme.titleGold.opacity(0.65))
@@ -1322,8 +1348,20 @@ private struct WinampMLTreeRow: View {
 // Subcomponent 2: High-Density Winamp 2.9 CRT Track Table
 // ============================================================================
 
+private struct WinampMLSelectionBadge: View {
+    @ObservedObject var selection: TrackSelectionStore
+
+    var body: some View {
+        if selection.selectedTrackIDs.count >= 2 {
+            Text(verbatim: "\(selection.selectedTrackIDs.count) SELECTED")
+                .foregroundColor(Winamp2Theme.hiResAmber)
+            Text("|").foregroundColor(Winamp2Theme.titleGold.opacity(0.65))
+        }
+    }
+}
+
 private struct WinampMLTrackTable: View {
-    @ObservedObject var store: TapeAmpStore
+    let store: TapeAmpStore
     let tracks: [TrackRecord]
     let activeCustomPlaylistID: String?
     let onPlayNext: (TrackRecord) -> Void
@@ -1339,7 +1377,7 @@ private struct WinampMLTrackTable: View {
 
         init(totalWidth: CGFloat) {
             let usable = max(360, totalWidth - 6) // account for 6x 1px column dividers
-            self.indexW = 36
+            self.indexW = 42
             self.timeW = 46
             self.heartW = 26
             self.specW = usable >= 600 ? 108 : 88
@@ -1370,11 +1408,10 @@ private struct WinampMLTrackTable: View {
                                 if idx < tracks.count {
                                     let track = tracks[idx]
                                     WinampMLTrackRow(
+                                        selection: store.selection,
+                                        playbackRowState: store.playbackRowState,
                                         track: track,
                                         index: idx + 1,
-                                        isCurrent: store.currentTrack?.id == track.id,
-                                        isPlaying: store.playbackState == .playing,
-                                        isSelected: store.selectedTrackIDs.contains(track.id),
                                         isOffline: track.originType == .remote && (store.sourceReachability[track.sourceId] == .offline),
                                         cols: cols,
                                         activeCustomPlaylistID: activeCustomPlaylistID,
@@ -1466,13 +1503,12 @@ private struct WinampMLTrackTable: View {
             .frame(width: width, alignment: alignment)
     }
 
-    // Isolated row owning its own hover & double-click timestamp state for O(1) diffing!
+    // Isolated row observing ONLY selection & playbackRowState + hover/double-click timestamp for O(visible rows) diffing!
     private struct WinampMLTrackRow: View {
+        @ObservedObject var selection: TrackSelectionStore
+        @ObservedObject var playbackRowState: PlaybackRowStateStore
         let track: TrackRecord
         let index: Int
-        let isCurrent: Bool
-        let isPlaying: Bool
-        let isSelected: Bool
         let isOffline: Bool
         let cols: ColumnWidths
         let activeCustomPlaylistID: String?
@@ -1486,6 +1522,10 @@ private struct WinampMLTrackTable: View {
 
         @State private var isHovered: Bool = false
         @State private var lastTapTime: CFAbsoluteTime = 0
+
+        private var isCurrent: Bool { playbackRowState.currentTrackID == track.id }
+        private var isPlaying: Bool { playbackRowState.isPlaying }
+        private var isSelected: Bool { selection.selectedTrackIDs.contains(track.id) }
 
         private var rowBackground: Color {
             if isSelected { return Winamp2Theme.plSelectBlue }
@@ -1523,9 +1563,11 @@ private struct WinampMLTrackTable: View {
                             .font(.system(size: 9.5, weight: .black, design: .monospaced))
                             .foregroundColor(Winamp2Theme.titleGold)
                     } else {
-                        Text("\(index).")
+                        Text(verbatim: "\(index).")
                             .font(.system(size: 10.5, weight: isSelected ? .bold : .regular, design: .monospaced))
                             .foregroundColor(isSelected ? .white : Winamp2Theme.lcdGreen.opacity(0.85))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.78)
                     }
                 }
                 .padding(.horizontal, 6)
@@ -1730,7 +1772,7 @@ private struct WinampMLAlbumCard: View {
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundColor(Color(hex: "#6E9C7B"))
                     .lineLimit(1)
-                Text(album.year > 0 ? "\(album.year) · \(album.trackCount) TRK" : "\(album.trackCount) TRK")
+                Text(verbatim: album.year > 0 ? "\(String(album.year)) · \(album.trackCount) TRK" : "\(album.trackCount) TRK")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundColor(Winamp2Theme.titleGold.opacity(0.8))
                     .lineLimit(1)

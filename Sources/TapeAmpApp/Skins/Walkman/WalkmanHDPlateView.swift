@@ -14,6 +14,15 @@ import TapeAmpLibrary
 // - Unified `DeckCommandBus`, `MediaSwapCoordinator`, `.deckContextMenu`, `.plateCalibrationSupport`
 // ============================================================================
 
+private enum WalkmanDoorState: Equatable {
+    case closedEmpty
+    case closedLoaded
+    case ejecting
+    case openEmpty
+    case inserting
+    case swapping
+}
+
 public struct WalkmanHDPlateDeckView: View {
     @ObservedObject var store: TapeAmpStore
 
@@ -29,17 +38,31 @@ public struct WalkmanHDPlateDeckView: View {
     )
 
     @State private var displayedCassette: WalkmanCassetteDisplayInfo = .empty
-    @State private var isDoorOpen: Bool = false
+    @State private var doorState: WalkmanDoorState = .closedEmpty
     @State private var isDoorDetached: Bool = false
+    @State private var headEngaged: Bool = false
     @State private var doorAngleDeg: Double = 0.0
     @State private var cassetteSlideYRatio: CGFloat = 0.0
     @State private var cassetteOpacity: Double = 1.0
-    @State private var isRunningSwapRitual: Bool = false
     @State private var doorChoreographyTask: Task<Void, Never>?
+    @State private var choreographyGeneration: UInt64 = 0
     @State private var lastWindowTapTime: CFAbsoluteTime = 0
+    /// Cumulative virtual angle (in knurl ridge pitches) driving the 0-Hz right-edge thumbwheel.
+    @State private var thumbwheelPhase: Double = 0
+    @State private var lastThumbwheelHapticStep: Int = -1
+    @State private var lastObservedVolume: Float = -1
+    @State private var isThumbwheelHovered: Bool = false
 
     public init(store: TapeAmpStore) {
         self.store = store
+    }
+
+    private var isDoorVisiblyOpen: Bool {
+        doorState == .openEmpty || doorState == .ejecting
+    }
+
+    private var isChoreographyBusy: Bool {
+        doorState == .ejecting || doorState == .inserting || doorState == .swapping
     }
 
     private var isDay: Bool {
@@ -58,9 +81,20 @@ public struct WalkmanHDPlateDeckView: View {
         let calibration = activeCalibration
         let rects = calibrationRectItems
         let points = calibrationPointItems
+        let rawPlate = calibration.plateImage
+        // Punch out ONLY the protruding top-right orange EQ button above the roof seam when not calibrating
+        // so pressing it literally plunges the real orange keycap into the chassis with zero ghosting!
+        let displayPlate: NSImage? = {
+            guard !calibration.isActive, let rawPlate else { return rawPlate }
+            return WalkmanPlateSliceCache.shared.plateWithCutout(
+                from: rawPlate,
+                cutoutID: "eqTopPlunger",
+                normalizedRect: layout.eqButton
+            ) ?? rawPlate
+        }()
 
         HardwarePlateCanvas(
-            plateImage: calibration.plateImage,
+            plateImage: displayPlate,
             fallbackAspectRatio: layout.plateAspectRatio,
             mode: .cutoutWindow,
             calibration: calibration,
@@ -80,26 +114,26 @@ public struct WalkmanHDPlateDeckView: View {
                     isDay: isDay,
                     isPlaying: store.playbackState == .playing,
                     shouldAnimate: store.shouldAnimateVisuals,
-                    isSwapping: isRunningSwapRitual,
+                    isSwapping: isChoreographyBusy,
                     isDoorDetached: isDoorDetached,
-                    headEngaged: !isDoorOpen && !isRunningSwapRitual
+                    headEngaged: headEngaged
                 )
                 .frame(width: windowFrame.width, height: windowFrame.height)
                 .position(windowFrame.centerPoint)
             },
             overlayLayer: { plateSize in
-                topInteractiveAndGlassLayer(plateSize: plateSize)
+                topInteractiveAndGlassLayer(plateSize: plateSize, rawPlateImage: rawPlate)
             }
         )
         .shadow(color: .black.opacity(isDay ? 0.24 : 0.48), radius: 14, x: 0, y: 7)
         .shadow(color: .black.opacity(isDay ? 0.12 : 0.24), radius: 3.5, x: 0, y: 2)
         .deckContextMenu(store: store) {
-            Button(isDoorOpen ? "合上磁带仓门 (⏏)" : "打开磁带仓门 (⏏)") {
-                toggleCassetteDoor(toggleLibraryIfOpening: false)
+            Button(isDoorVisiblyOpen ? "合上磁带仓门 (⏏)" : "弹出磁带 (⏏)") {
+                handleEjectAction()
             }
 
             Button("开盖换带演示") {
-                runFullOpenDoorCassetteSwap(forceDemo: true)
+                beginAlbumSwap(forceDemo: true)
             }
 
             Divider()
@@ -144,12 +178,17 @@ public struct WalkmanHDPlateDeckView: View {
         )
         .onAppear {
             activeCalibration.reloadPlate(force: false)
-            displayedCassette = .from(store: store)
+            resetDoorStateFromStore()
             swapCoordinator.seedAlbum(store.currentTrack?.album)
+            lastObservedVolume = store.volume
+            thumbwheelPhase = Double(store.volume) * 16.0
+            lastThumbwheelHapticStep = Int((Double(store.volume) * 25.0).rounded())
+        }
+        .onChange(of: store.volume) { _, newVol in
+            syncThumbwheelToVolume(newVol, animated: true, fireHaptic: false)
         }
         .onDisappear {
-            doorChoreographyTask?.cancel()
-            doorChoreographyTask = nil
+            _ = cancelChoreography()
             swapCoordinator.cancelAll()
             if store.isWalkmanDoorOpen {
                 store.isWalkmanDoorOpen = false
@@ -166,35 +205,84 @@ public struct WalkmanHDPlateDeckView: View {
             }
             nextController.reloadPlate(force: false)
         }
-        .onChange(of: store.currentTrack?.album) { _, newAlbum in
-            guard let newAlbum, !newAlbum.isEmpty else {
-                displayedCassette = .from(store: store)
-                return
-            }
-            if !displayedCassette.albumKey.isEmpty && displayedCassette.albumKey != newAlbum {
-                runFullOpenDoorCassetteSwap(forceDemo: false)
-            } else {
-                displayedCassette = .from(store: store)
-            }
-        }
-        .onChange(of: store.hardwareSwapTrigger) { _, _ in
-            runFullOpenDoorCassetteSwap(forceDemo: false)
-        }
-        .onChange(of: store.currentTrack?.id) { _, _ in
-            if !isRunningSwapRitual {
-                displayedCassette = .from(store: store)
-                if isDoorOpen {
-                    closeCassetteDoor()
+        .onChange(of: store.playbackState) { _, newState in
+            // Invariant 1: audio can never play or buffer while the cassette door is open or ejecting.
+            if newState == .playing || newState == .buffering {
+                if doorState == .openEmpty || doorState == .ejecting || doorState == .closedEmpty {
+                    beginInsertCassette(fromStore: true)
                 }
             }
         }
+        .onChange(of: store.currentTrack?.id) { _, newID in
+            // Invariant 2: converge door state whenever active track appears or clears.
+            guard let newID, !newID.isEmpty else {
+                if doorState == .closedLoaded {
+                    displayedCassette = .empty
+                    headEngaged = false
+                    doorState = .closedEmpty
+                } else if doorState == .closedEmpty {
+                    displayedCassette = .empty
+                }
+                return
+            }
+
+            switch doorState {
+            case .openEmpty, .ejecting, .closedEmpty:
+                beginInsertCassette(fromStore: true)
+            case .closedLoaded:
+                let newAlbum = store.currentTrack?.album ?? ""
+                if !newAlbum.isEmpty && !displayedCassette.albumKey.isEmpty && displayedCassette.albumKey != newAlbum {
+                    beginAlbumSwap(forceDemo: false)
+                } else {
+                    displayedCassette = .from(store: store)
+                    headEngaged = true
+                }
+            case .inserting:
+                displayedCassette = .from(store: store)
+            case .swapping:
+                break
+            }
+        }
+        .onChange(of: store.currentTrack?.album) { _, newAlbum in
+            // Invariant 3: if already openEmpty/ejecting, short-circuit straight to inserting instead of double-ejecting.
+            guard let newAlbum, !newAlbum.isEmpty else {
+                if store.currentTrack == nil {
+                    displayedCassette = .empty
+                    if doorState == .closedLoaded {
+                        headEngaged = false
+                        doorState = .closedEmpty
+                    }
+                }
+                return
+            }
+
+            switch doorState {
+            case .openEmpty, .ejecting, .closedEmpty:
+                beginInsertCassette(fromStore: true)
+            case .closedLoaded:
+                if !displayedCassette.albumKey.isEmpty && displayedCassette.albumKey != newAlbum {
+                    beginAlbumSwap(forceDemo: false)
+                } else {
+                    displayedCassette = .from(store: store)
+                }
+            case .inserting:
+                displayedCassette = .from(store: store)
+            case .swapping:
+                break
+            }
+        }
+        .onChange(of: store.hardwareSwapTrigger) { _, _ in
+            if doorState != .swapping && doorState != .inserting {
+                beginAlbumSwap(forceDemo: false)
+            }
+        }
         .onChange(of: store.currentArtworkImage) { _, _ in
-            if !isRunningSwapRitual {
+            if doorState == .closedLoaded {
                 displayedCassette = .from(store: store)
             }
         }
         .onChange(of: store.ambientPrimaryColor) { _, _ in
-            if !isRunningSwapRitual {
+            if doorState == .closedLoaded {
                 displayedCassette = .from(store: store)
             }
         }
@@ -203,12 +291,13 @@ public struct WalkmanHDPlateDeckView: View {
     // MARK: - Top Layer (3D Flip-Open Door & Glass, LED, Invisible Hotspots, Recessed Scrubber)
 
     @ViewBuilder
-    private func topInteractiveAndGlassLayer(plateSize: CGSize) -> some View {
+    private func topInteractiveAndGlassLayer(plateSize: CGSize, rawPlateImage: NSImage?) -> some View {
         let bus = store.commandBus
         let glassFrame = layout.glassWindowRect.denormalized(in: plateSize)
         let ledPos = layout.ledPoint.denormalized(in: plateSize)
         let scrubberFrame = layout.scrubberBayRect.denormalized(in: plateSize)
         let rockerFullFrame = layout.volumeRockerFull.denormalized(in: plateSize)
+        let wheelFrame = layout.volumeWheelRect.denormalized(in: plateSize)
         let calibrating = activeCalibration.isActive
 
         ZStack {
@@ -219,7 +308,7 @@ public struct WalkmanHDPlateDeckView: View {
                 isDay: isDay,
                 isPlaying: store.playbackState == .playing,
                 shouldAnimate: store.shouldAnimateVisuals,
-                isSwapping: isRunningSwapRitual,
+                isSwapping: isChoreographyBusy,
                 isDoorDetached: isDoorDetached,
                 doorAngleDeg: doorAngleDeg,
                 cassetteSlideYRatio: cassetteSlideYRatio,
@@ -229,7 +318,7 @@ public struct WalkmanHDPlateDeckView: View {
             .position(glassFrame.centerPoint)
             .zIndex(isDoorDetached ? 12 : 1)
 
-            // Double-click closed window to flip door open (or single-click open lid to snap shut)
+            // Double-click closed window to eject tape (or single-click open lid to snap shut)
             if !calibrating {
                 Color.clear
                     .frame(width: glassFrame.width, height: glassFrame.height)
@@ -238,25 +327,25 @@ public struct WalkmanHDPlateDeckView: View {
                     .onTapGesture {
                         guard !store.isSkinTransitionInputGuarded else { return }
                         let now = CFAbsoluteTimeGetCurrent()
-                        if isDoorOpen && !isRunningSwapRitual {
+                        if doorState == .openEmpty || doorState == .ejecting {
                             lastWindowTapTime = 0
-                            closeCassetteDoor()
+                            beginCloseToEmpty()
                         } else if now - lastWindowTapTime <= NSEvent.doubleClickInterval {
                             lastWindowTapTime = 0
-                            toggleCassetteDoor(toggleLibraryIfOpening: true)
+                            handleEjectAction()
                         } else {
                             lastWindowTapTime = now
                         }
                     }
-                    .help(isDoorOpen ? "点击合上磁带仓门" : "双击开盖换带并展开磁带库")
+                    .help(isDoorVisiblyOpen ? "点击合上磁带仓门" : "双击弹出磁带")
                     .zIndex(2)
             }
 
-            // 2. Upper-left power/operation LED dot
+            // 2. Upper-left power/operation LED dot (subtle 1979 ruby power-on warm-up)
             WalkmanStatusLEDView(
                 playbackState: store.playbackState,
                 isDay: isDay,
-                diameter: plateSize.width * 0.017
+                diameter: plateSize.width * 0.0185
             )
             .position(ledPos)
             .zIndex(3)
@@ -272,103 +361,147 @@ public struct WalkmanHDPlateDeckView: View {
             .allowsHitTesting(!calibrating)
             .zIndex(4)
 
-            // 4. Invisible tactile metallic hardware button hotspots (ZERO printed labels!)
+            // 4. Tactile Mechanical Keys (Live Cropped Metal Keycaps + Press Travel + TPS-L2 Latching!)
             if !calibrating {
-                // 5 Physical Transport Buttons
-                NormalizedHotspotButton(
+                // 5 Physical Mechanical Piano Keys
+                WalkmanTactileKeyButton(
+                    keyID: "previous",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.previous,
                     plateSize: plateSize,
                     tooltip: "上一曲",
-                    shape: .roundedRect(6)
+                    style: .pianoKey(cornerRadius: 4.5, pressDepth: 2.8, latchDepth: 0),
+                    isLatched: false
                 ) {
                     bus.previousTrack()
                 }
                 .zIndex(5)
 
-                NormalizedHotspotButton(
+                // Classic 1979 TPS-L2 Latching Play/Pause Key: stays physically semi-depressed while playing!
+                WalkmanTactileKeyButton(
+                    keyID: "playPause",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.playPause,
                     plateSize: plateSize,
                     tooltip: bus.isPlaying ? "暂停" : "播放",
-                    shape: .roundedRect(5)
+                    style: .pianoKey(cornerRadius: 4.5, pressDepth: 3.2, latchDepth: 1.8),
+                    isLatched: store.playbackState == .playing,
+                    latchAccentColor: Color(hex: "#f97316")
                 ) {
-                    if isDoorOpen && !isRunningSwapRitual {
-                        closeCassetteDoor()
+                    guard !store.isSkinTransitionInputGuarded else { return }
+                    if (doorState == .openEmpty || doorState == .ejecting || doorState == .closedEmpty),
+                       (store.currentTrack != nil || !store.playQueue.isEmpty) {
+                        beginInsertCassette(fromStore: true)
                     }
                     bus.playPause()
                 }
-                .zIndex(5)
+                .zIndex(5.2)
 
-                NormalizedHotspotButton(
+                WalkmanTactileKeyButton(
+                    keyID: "stop",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.stop,
                     plateSize: plateSize,
                     tooltip: "停止",
-                    shape: .roundedRect(5)
+                    style: .pianoKey(cornerRadius: 4.5, pressDepth: 2.8, latchDepth: 0),
+                    isLatched: false
                 ) {
                     bus.stop()
                 }
                 .zIndex(5)
 
-                NormalizedHotspotButton(
+                WalkmanTactileKeyButton(
+                    keyID: "next",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.next,
                     plateSize: plateSize,
                     tooltip: "下一曲",
-                    shape: .roundedRect(5)
+                    style: .pianoKey(cornerRadius: 4.5, pressDepth: 2.8, latchDepth: 0),
+                    isLatched: false
                 ) {
                     bus.nextTrack()
                 }
                 .zIndex(5)
 
-                NormalizedHotspotButton(
+                WalkmanTactileKeyButton(
+                    keyID: "eject",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.eject,
                     plateSize: plateSize,
-                    tooltip: isDoorOpen ? "合上磁带仓门" : "弹出开盖 · 展开磁带库",
-                    shape: .roundedRect(6)
+                    tooltip: isDoorVisiblyOpen ? "合上磁带仓门 (⏏)" : "弹出磁带 (⏏)",
+                    style: .pianoKey(cornerRadius: 4.5, pressDepth: 3.0, latchDepth: 1.5),
+                    isLatched: isDoorVisiblyOpen
                 ) {
-                    toggleCassetteDoor(toggleLibraryIfOpening: true)
+                    handleEjectAction()
                 }
                 .zIndex(5)
 
-                // 2 Lower Circular Utility Buttons
-                NormalizedHotspotButton(
+                // Iconic Top-Right Protruding Vermilion-Orange Hot-Key (EQ): physically plunges into the top roof!
+                WalkmanTactileKeyButton(
+                    keyID: "eqTopPlunger",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.eqButton,
                     plateSize: plateSize,
                     tooltip: store.isEQEnabled ? "均衡器 · \(store.activeEQShortLabel)" : "均衡器",
-                    shape: .circle
+                    style: .topPlunger(cornerRadius: 4, pressDepth: 4.2, latchDepth: 1.8),
+                    isLatched: store.isEQEnabled,
+                    latchAccentColor: Color(hex: "#fb923c")
                 ) {
                     bus.openEQ()
                 }
-                .zIndex(5)
+                .zIndex(5.3)
 
-                NormalizedHotspotButton(
+                // Bottom-Right Circular Mode Button
+                WalkmanTactileKeyButton(
+                    keyID: "modeButton",
+                    rawPlateImage: rawPlateImage,
                     normalizedRect: layout.modeButton,
                     plateSize: plateSize,
                     tooltip: store.combinedPlaybackModeLabel,
-                    shape: .circle
+                    style: .circular(pressDepth: 1.7),
+                    isLatched: false
                 ) {
                     bus.cycleCombinedPlaybackMode()
                 }
                 .zIndex(5)
 
-                // Right-Side Metallic Volume Rocker (+ / -)
+                // 5. Right-Side Knurled Rotating Metallic Volume Thumbwheel (0 Hz idle, rotates on scroll / +/- / system volume!)
+                WalkmanKnurledThumbwheelView(
+                    phase: thumbwheelPhase,
+                    isDay: isDay,
+                    isActive: isThumbwheelHovered || swapCoordinator.volumeOSDVisible
+                )
+                .frame(width: wheelFrame.width, height: wheelFrame.height)
+                .position(wheelFrame.centerPoint)
+                .allowsHitTesting(false)
+                .zIndex(4.8)
+
+                // Right-Side Metallic Volume Rocker Click Targets (+ / -)
                 NormalizedHotspotButton(
                     normalizedRect: layout.volumeUp,
                     plateSize: plateSize,
-                    tooltip: "音量 +",
+                    tooltip: "音量 +（支持滚轮）",
                     shape: .roundedRect(4)
                 ) {
-                    bus.adjustVolume(delta: 0.06)
-                    swapCoordinator.showVolumeOSD(bus.volume)
+                    nudgeVolumeWithWheel(delta: 0.06, phaseKick: 1.4, bus: bus)
+                }
+                .onHover { hovering in
+                    if hovering { isThumbwheelHovered = true }
+                    else { isThumbwheelHovered = false }
                 }
                 .zIndex(5)
 
                 NormalizedHotspotButton(
                     normalizedRect: layout.volumeDown,
                     plateSize: plateSize,
-                    tooltip: "音量 -",
+                    tooltip: "音量 -（支持滚轮）",
                     shape: .roundedRect(4)
                 ) {
-                    bus.adjustVolume(delta: -0.06)
-                    swapCoordinator.showVolumeOSD(bus.volume)
+                    nudgeVolumeWithWheel(delta: -0.06, phaseKick: -1.4, bus: bus)
+                }
+                .onHover { hovering in
+                    if hovering { isThumbwheelHovered = true }
+                    else { isThumbwheelHovered = false }
                 }
                 .zIndex(5)
 
@@ -376,8 +509,7 @@ public struct WalkmanHDPlateDeckView: View {
                 WalkmanScrollWheelRegionOverlay(
                     isEnabled: true,
                     onScrollDelta: { delta in
-                        bus.adjustVolume(delta: Float(delta))
-                        swapCoordinator.showVolumeOSD(bus.volume)
+                        nudgeVolumeWithWheel(delta: Float(delta), phaseKick: delta * 18.0, bus: bus)
                     }
                 )
                 .frame(width: rockerFullFrame.width, height: rockerFullFrame.height)
@@ -388,82 +520,256 @@ public struct WalkmanHDPlateDeckView: View {
         .frame(width: plateSize.width, height: plateSize.height)
     }
 
-    // MARK: - Iconic 3D Flip-Open Door & Physical Cassette Eject / Insert Choreography
+    private func nudgeVolumeWithWheel(delta: Float, phaseKick: Double, bus: DeckCommandBus) {
+        let prev = bus.volume
+        bus.adjustVolume(delta: delta)
+        let updated = bus.volume
+        swapCoordinator.showVolumeOSD(updated)
+        let actualDelta = Double(updated - prev)
+        // Even at 0%/100% hard stops give subtle physical detent nudge so user feels the wheel resistance
+        let effectiveKick = abs(actualDelta) > 0.0005 ? (actualDelta * 16.0) : (phaseKick * 0.18)
+        lastObservedVolume = updated
+        withAnimation(.interactiveSpring(response: 0.14, dampingFraction: 0.84)) {
+            thumbwheelPhase += effectiveKick
+        }
+        let step = Int((Double(updated) * 25.0).rounded())
+        if step != lastThumbwheelHapticStep {
+            lastThumbwheelHapticStep = step
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        }
+    }
+
+    private func syncThumbwheelToVolume(_ newVol: Float, animated: Bool, fireHaptic: Bool) {
+        guard abs(newVol - lastObservedVolume) > 0.001 else { return }
+        let delta = Double(newVol - (lastObservedVolume < 0 ? newVol : lastObservedVolume))
+        lastObservedVolume = newVol
+        if animated {
+            withAnimation(.easeOut(duration: 0.12)) {
+                thumbwheelPhase += delta * 16.0
+            }
+        } else {
+            thumbwheelPhase += delta * 16.0
+        }
+        if fireHaptic {
+            let step = Int((Double(newVol) * 25.0).rounded())
+            if step != lastThumbwheelHapticStep {
+                lastThumbwheelHapticStep = step
+                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            }
+        }
+    }
+
+    // MARK: - Walkman Pure Local Eject & Insert Finite State Machine (Option A)
 
     private func fireDoorHaptic() {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
-    private func toggleCassetteDoor(toggleLibraryIfOpening: Bool) {
-        guard !store.isSkinTransitionInputGuarded else { return }
+    @discardableResult
+    private func cancelChoreography() -> UInt64 {
         doorChoreographyTask?.cancel()
         doorChoreographyTask = nil
-        isRunningSwapRitual = false
+        choreographyGeneration &+= 1
+        return choreographyGeneration
+    }
 
-        if isDoorOpen {
-            closeCassetteDoor()
-        } else {
-            fireDoorHaptic()
-            isDoorDetached = true
-            isDoorOpen = true
-            store.isWalkmanDoorOpen = true
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
-                doorAngleDeg = -38.0
-                cassetteSlideYRatio = -0.14
-                cassetteOpacity = 1.0
-            }
-            if toggleLibraryIfOpening {
-                if !store.commandBus.isLibraryVisible {
-                    store.destination = .albums
-                    store.commandBus.openLibrary()
-                }
-            }
+    /// Invariant 5: deterministic initial state synchronized cleanly with `store.currentTrack`.
+    private func resetDoorStateFromStore() {
+        _ = cancelChoreography()
+        let hasTrack = (store.currentTrack != nil)
+        displayedCassette = hasTrack ? .from(store: store) : .empty
+        doorState = hasTrack ? .closedLoaded : .closedEmpty
+        headEngaged = hasTrack
+        isDoorDetached = false
+        doorAngleDeg = 0.0
+        cassetteSlideYRatio = 0.0
+        cassetteOpacity = 1.0
+        if store.isWalkmanDoorOpen {
+            store.isWalkmanDoorOpen = false
         }
     }
 
-    private func closeCassetteDoor() {
-        doorChoreographyTask?.cancel()
-        isRunningSwapRitual = false
-        fireDoorHaptic()
-        isDoorOpen = false
-        store.isWalkmanDoorOpen = false
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
-            doorAngleDeg = 0.0
-            cassetteSlideYRatio = 0.0
-            cassetteOpacity = 1.0
-        }
-        doorChoreographyTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 310_000_000)
-            guard !Task.isCancelled else { return }
-            if !isDoorOpen && !isRunningSwapRitual {
-                isDoorDetached = false
+    /// Option A pure local `⏏` action: stops playback and ejects cleanly in place (never opens Library),
+    /// or snaps the empty door shut if already `.openEmpty` / `.ejecting`.
+    private func handleEjectAction() {
+        guard !store.isSkinTransitionInputGuarded else { return }
+        switch doorState {
+        case .openEmpty, .ejecting:
+            beginCloseToEmpty()
+        case .closedLoaded:
+            store.commandBus.stop()
+            beginEjectToOpenEmpty(hasTapeToSlideOut: true)
+        case .closedEmpty:
+            if store.playbackState == .playing || store.playbackState == .buffering {
+                store.commandBus.stop()
             }
-            doorChoreographyTask = nil
+            beginEjectToOpenEmpty(hasTapeToSlideOut: false)
+        case .inserting, .swapping:
+            store.commandBus.stop()
+            beginEjectToOpenEmpty(hasTapeToSlideOut: cassetteOpacity > 0.2)
         }
     }
 
-    /// 4-Stage Mechanical Ritual: Open 3D Hinged Door -> Eject Outgoing Tape Upward ->
-    /// Drop Incoming Album Tape Into Tilted Pocket -> Snap Door Shut & Engage Magnetic Head!
-    private func runFullOpenDoorCassetteSwap(forceDemo: Bool) {
-        doorChoreographyTask?.cancel()
-        isRunningSwapRitual = true
+    private func beginEjectToOpenEmpty(hasTapeToSlideOut: Bool) {
+        let gen = cancelChoreography()
+        doorState = .ejecting
+        headEngaged = false
         isDoorDetached = true
+        store.isWalkmanDoorOpen = true
 
-        let wasAlreadyOpen = isDoorOpen
+        if !hasTapeToSlideOut {
+            displayedCassette = .empty
+            cassetteSlideYRatio = -0.56
+            cassetteOpacity = 0.0
+        }
+
         doorChoreographyTask = Task { @MainActor in
-            // Stage 1: Flip open the bottom-hinged 3D acrylic door (-38°), unlocking cassette from head
-            if !wasAlreadyOpen {
-                fireDoorHaptic()
-                isDoorOpen = true
-                store.isWalkmanDoorOpen = true
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+            fireDoorHaptic()
+            if hasTapeToSlideOut {
+                // Step 1: Retract Permalloy magnetic head before swinging the door open
+                try? await Task.sleep(nanoseconds: 85_000_000)
+                guard !Task.isCancelled && choreographyGeneration == gen else { return }
+
+                // Step 2: Swing bottom-hinged 3D acrylic door outward (-38°)
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
                     doorAngleDeg = -38.0
                     cassetteSlideYRatio = -0.10
                     cassetteOpacity = 1.0
                 }
-                try? await Task.sleep(nanoseconds: 240_000_000)
-                guard !Task.isCancelled else { return }
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled && choreographyGeneration == gen else { return }
+
+                // Step 3: Slide tape cleanly up & out of the tilted door pocket
+                withAnimation(.easeIn(duration: 0.24)) {
+                    cassetteSlideYRatio = -0.56
+                    cassetteOpacity = 0.0
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled && choreographyGeneration == gen else { return }
+            } else {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                    doorAngleDeg = -38.0
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled && choreographyGeneration == gen else { return }
             }
+
+            displayedCassette = .empty
+            doorState = .openEmpty
+            doorChoreographyTask = nil
+        }
+    }
+
+    private func beginCloseToEmpty() {
+        let gen = cancelChoreography()
+        fireDoorHaptic()
+        headEngaged = false
+        isDoorDetached = true
+        store.isWalkmanDoorOpen = false
+        cassetteOpacity = 0.0
+        cassetteSlideYRatio = -0.56
+
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+            doorAngleDeg = 0.0
+        }
+
+        doorChoreographyTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
+            displayedCassette = .empty
+            cassetteSlideYRatio = 0.0
+            cassetteOpacity = 1.0
+            isDoorDetached = false
+            doorState = .closedEmpty
+            doorChoreographyTask = nil
+        }
+    }
+
+    private func beginInsertCassette(fromStore: Bool) {
+        let wasAlreadyOpen = (doorAngleDeg < -10.0)
+        let gen = cancelChoreography()
+        doorState = .inserting
+        headEngaged = false
+        isDoorDetached = true
+        store.isWalkmanDoorOpen = true
+        if fromStore {
+            displayedCassette = .from(store: store)
+        }
+
+        doorChoreographyTask = Task { @MainActor in
+            if !wasAlreadyOpen {
+                cassetteSlideYRatio = -0.56
+                cassetteOpacity = 0.0
+                fireDoorHaptic()
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                    doorAngleDeg = -38.0
+                }
+                try? await Task.sleep(nanoseconds: 210_000_000)
+                guard !Task.isCancelled && choreographyGeneration == gen else { return }
+            }
+
+            // Slide incoming cassette down into the tilted door pocket
+            cassetteSlideYRatio = -0.56
+            cassetteOpacity = 0.0
+            fireDoorHaptic()
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                cassetteSlideYRatio = -0.06
+                cassetteOpacity = 1.0
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
+
+            // Close hinged 3D door cleanly to 0°
+            fireDoorHaptic()
+            store.isWalkmanDoorOpen = false
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                doorAngleDeg = 0.0
+                cassetteSlideYRatio = 0.0
+                cassetteOpacity = 1.0
+            }
+            try? await Task.sleep(nanoseconds: 290_000_000)
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
+
+            let hasTrack = (store.currentTrack != nil)
+            if fromStore {
+                displayedCassette = hasTrack ? .from(store: store) : .empty
+            }
+            headEngaged = hasTrack
+            isDoorDetached = false
+            doorState = hasTrack ? .closedLoaded : .closedEmpty
+            doorChoreographyTask = nil
+        }
+    }
+
+    /// 4-Stage Mechanical Ritual: Retract Head & Open 3D Hinged Door -> Eject Outgoing Tape Upward ->
+    /// Drop Incoming Album Tape Into Tilted Pocket -> Snap Door Shut & Engage Magnetic Head!
+    /// Short-circuits directly to `.inserting` if already `.openEmpty`, `.ejecting`, or `.closedEmpty`.
+    private func beginAlbumSwap(forceDemo: Bool) {
+        if !forceDemo && (doorState == .openEmpty || doorState == .ejecting || doorState == .closedEmpty) {
+            beginInsertCassette(fromStore: true)
+            return
+        }
+        if forceDemo && (doorState == .openEmpty || doorState == .ejecting) {
+            beginInsertCassette(fromStore: false)
+            return
+        }
+
+        let gen = cancelChoreography()
+        doorState = .swapping
+        headEngaged = false
+        isDoorDetached = true
+        store.isWalkmanDoorOpen = true
+
+        doorChoreographyTask = Task { @MainActor in
+            // Stage 1: Flip open the bottom-hinged 3D acrylic door (-38°), unlocking cassette from head
+            fireDoorHaptic()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                doorAngleDeg = -38.0
+                cassetteSlideYRatio = -0.10
+                cassetteOpacity = 1.0
+            }
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
 
             // Stage 2: Slide outgoing cassette cleanly UP & OUT of the tilted open door pocket
             //          (calibrated to -0.56h so it glides right to the top Walkman rim with zero NSWindow clipping!)
@@ -472,7 +778,7 @@ public struct WalkmanHDPlateDeckView: View {
                 cassetteOpacity = 0.0
             }
             try? await Task.sleep(nanoseconds: 260_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
 
             // Stage 3: Swap cassette label/artwork while chamber spindles & Permalloy head gleam exposed,
             //          then glide incoming cassette smoothly DOWN from above into the angled pocket
@@ -487,11 +793,10 @@ public struct WalkmanHDPlateDeckView: View {
                 cassetteOpacity = 1.0
             }
             try? await Task.sleep(nanoseconds: 340_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
 
             // Stage 4: Snap hinged 3D acrylic door shut (0°), seating cassette & engaging Permalloy head
             fireDoorHaptic()
-            isDoorOpen = false
             store.isWalkmanDoorOpen = false
             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
                 doorAngleDeg = 0.0
@@ -499,10 +804,15 @@ public struct WalkmanHDPlateDeckView: View {
                 cassetteOpacity = 1.0
             }
             try? await Task.sleep(nanoseconds: 310_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled && choreographyGeneration == gen else { return }
 
-            isRunningSwapRitual = false
+            let hasTrack = (store.currentTrack != nil)
+            if !forceDemo {
+                displayedCassette = hasTrack ? .from(store: store) : .empty
+            }
+            headEngaged = hasTrack
             isDoorDetached = false
+            doorState = hasTrack ? .closedLoaded : .closedEmpty
             doorChoreographyTask = nil
         }
     }
@@ -540,12 +850,14 @@ private struct WalkmanRecessedScrubberBay: View {
     let isDay: Bool
 
     var body: some View {
-        let accent = isDay ? Color(hex: "#2563eb") : Color(hex: "#d4af37")
-        let primaryInk = isDay ? Color(hex: "#1e293b") : Color(hex: "#e5e7eb")
-        let mutedInk = isDay ? Color(hex: "#475569") : Color.white.opacity(0.54)
-        let grooveBg = isDay ? Color.black.opacity(0.16) : Color.white.opacity(0.12)
-        let trayFillTop = isDay ? Color.black.opacity(0.085) : Color.black.opacity(0.56)
-        let trayFillBottom = isDay ? Color.black.opacity(0.035) : Color.black.opacity(0.36)
+        // Both Day (Cobalt Blue) and Night (Obsidian) plates feature a dark gunmetal recessed trough,
+        // so use crisp high-contrast luminous micro-OLED typography on both finishes.
+        let accent = isDay ? Color(hex: "#60a5fa") : Color(hex: "#eab308")
+        let primaryInk = isDay ? Color(hex: "#eef4ff") : Color(hex: "#f3ede0")
+        let mutedInk = isDay ? Color(hex: "#cbd5e1").opacity(0.76) : Color.white.opacity(0.58)
+        let grooveBg = Color.white.opacity(isDay ? 0.16 : 0.14)
+        let trayFillTop = Color.black.opacity(isDay ? 0.32 : 0.42)
+        let trayFillBottom = Color.black.opacity(isDay ? 0.16 : 0.24)
 
         ProgressControlSlot(
             clock: store.clock,
@@ -578,7 +890,7 @@ private struct WalkmanRecessedScrubberBay: View {
                             )
                     )
 
-                VStack(spacing: 4) {
+                VStack(spacing: 2) {
                     // Top micro readout row: switches smoothly into transient Volume OSD when rocker moves
                     if swapCoordinator.volumeOSDVisible, let osdVol = swapCoordinator.volumeOSDValue {
                         let pct = Int((Double(max(0, min(1, osdVol))) * 100.0).rounded())
@@ -669,10 +981,10 @@ private struct WalkmanRecessedScrubberBay: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(height: 8)
+                    .frame(height: 6.5)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
+                .padding(.vertical, 2)
                 .animation(.easeOut(duration: 0.14), value: swapCoordinator.volumeOSDVisible)
             }
         }
@@ -942,7 +1254,7 @@ public struct WalkmanHDMiniPlayerView: View {
                         .foregroundColor(.white)
                         .lineLimit(1)
 
-                    Text(store.currentTrack?.artist ?? "点击展开曲库")
+                    Text(store.currentTrack?.artist ?? "拖入音频或打开曲库")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.white.opacity(0.66))
                         .lineLimit(1)
@@ -1162,5 +1474,441 @@ public struct WalkmanHDMiniPlayerView: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+// ============================================================================
+// 5. Tactile Hardware Micro-Interactions (0 Hz Idle!)
+// - `WalkmanPlateSliceCache`: crops crisp keycap sprites & masks the top
+//   protruding orange EQ plunger directly from the loaded HD Day/Night plate.
+// - `WalkmanTactileKeyButton`: real mechanical travel, TPS-L2 latching Play/EQ
+//   depressed hold, recessed dark key well, inner cast shadow & haptic feedback.
+// - `WalkmanKnurledThumbwheelView`: Animatable 3D-shaded rotating metal knurl
+//   drum synced to scroll wheel, +/- clicks & system volume (strictly 0 Hz idle).
+// ============================================================================
+
+@MainActor
+private final class WalkmanPlateSliceCache {
+    static let shared = WalkmanPlateSliceCache()
+
+    private var lastSourceID: ObjectIdentifier?
+    private var keySlices: [String: NSImage] = [:]
+    private var maskedPlates: [String: NSImage] = [:]
+
+    private func resetIfSourceChanged(_ plate: NSImage) {
+        let oid = ObjectIdentifier(plate)
+        if lastSourceID != oid {
+            lastSourceID = oid
+            keySlices.removeAll(keepingCapacity: true)
+            maskedPlates.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func keySlice(from plate: NSImage, keyID: String, normalizedRect: CGRect) -> NSImage? {
+        resetIfSourceChanged(plate)
+        if let cached = keySlices[keyID] { return cached }
+        guard let cg = plate.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let pw = CGFloat(cg.width)
+        let ph = CGFloat(cg.height)
+        let cropRect = CGRect(
+            x: max(0, (normalizedRect.minX * pw).rounded(.down)),
+            y: max(0, (normalizedRect.minY * ph).rounded(.down)),
+            width: min(pw, max(1, (normalizedRect.width * pw).rounded(.up))),
+            height: min(ph, max(1, (normalizedRect.height * ph).rounded(.up)))
+        ).intersection(CGRect(x: 0, y: 0, width: pw, height: ph))
+        guard !cropRect.isEmpty, let cropped = cg.cropping(to: cropRect) else { return nil }
+        let out = NSImage(cgImage: cropped, size: NSSize(width: cropRect.width, height: cropRect.height))
+        keySlices[keyID] = out
+        return out
+    }
+
+    /// Returns a copy of `plate` with the protruding top button area above the roof seam cleared to alpha = 0,
+    /// allowing `WalkmanTactileKeyButton(.topPlunger)` to plunge downward into the Walkman chassis with zero ghosting.
+    func plateWithCutout(from plate: NSImage, cutoutID: String, normalizedRect: CGRect) -> NSImage? {
+        resetIfSourceChanged(plate)
+        if let cached = maskedPlates[cutoutID] { return cached }
+        guard let cg = plate.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let w = cg.width
+        let h = cg.height
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        // CGContext origin is bottom-left: clear slightly wider horizontally and all the way to the top edge,
+        // while keeping the bottom seam 1px intact so the metallic roof bevel stays razor-sharp.
+        let pw = CGFloat(w)
+        let ph = CGFloat(h)
+        let clearX = max(0, floor(normalizedRect.minX * pw) - 2)
+        let clearW = min(pw - clearX, ceil(normalizedRect.width * pw) + 4)
+        let bottomFromTop = max(1, floor(normalizedRect.maxY * ph) - 1)
+        let clearY = ph - bottomFromTop
+        let clearH = bottomFromTop
+        ctx.clear(CGRect(x: clearX, y: clearY, width: clearW, height: clearH))
+
+        guard let maskedCG = ctx.makeImage() else { return nil }
+        let out = NSImage(cgImage: maskedCG, size: plate.size)
+        maskedPlates[cutoutID] = out
+        return out
+    }
+}
+
+private enum WalkmanTactileKeyStyle {
+    case pianoKey(cornerRadius: CGFloat, pressDepth: CGFloat, latchDepth: CGFloat)
+    case topPlunger(cornerRadius: CGFloat, pressDepth: CGFloat, latchDepth: CGFloat)
+    case circular(pressDepth: CGFloat)
+}
+
+private struct WalkmanTactileKeyButton: View {
+    let keyID: String
+    let rawPlateImage: NSImage?
+    let normalizedRect: CGRect
+    let plateSize: CGSize
+    let tooltip: String
+    let style: WalkmanTactileKeyStyle
+    let isLatched: Bool
+    var latchAccentColor: Color? = nil
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+    @State private var isPressed: Bool = false
+    @State private var pushedCursor: Bool = false
+
+    private var travelY: CGFloat {
+        switch style {
+        case .pianoKey(_, let pressDepth, let latchDepth):
+            return isPressed ? pressDepth : (isLatched ? latchDepth : 0)
+        case .topPlunger(_, let pressDepth, let latchDepth):
+            return isPressed ? pressDepth : (isLatched ? latchDepth : 0)
+        case .circular(let pressDepth):
+            return isPressed ? pressDepth : 0
+        }
+    }
+
+    private var isTopPlunger: Bool {
+        if case .topPlunger = style { return true }
+        return false
+    }
+
+    private var isCircular: Bool {
+        if case .circular = style { return true }
+        return false
+    }
+
+    private var cornerRadius: CGFloat {
+        switch style {
+        case .pianoKey(let cr, _, _): return cr
+        case .topPlunger(let cr, _, _): return cr
+        case .circular: return 999
+        }
+    }
+
+    var body: some View {
+        let frame = normalizedRect.denormalized(in: plateSize)
+        let slice = rawPlateImage.flatMap {
+            WalkmanPlateSliceCache.shared.keySlice(from: $0, keyID: keyID, normalizedRect: normalizedRect)
+        }
+        let travel = travelY
+        let isEngaged = isPressed || isLatched
+        let pressAnimation: Animation = isPressed
+            ? .easeOut(duration: 0.055)
+            : .spring(response: 0.16, dampingFraction: 0.72)
+
+        ZStack {
+            if isTopPlunger {
+                // Top orange plunger: clipped at the chassis roof seam (bottom of frame) so pressing
+                // sinks the real orange cap directly into the metallic roof with transparent sky above!
+                ZStack {
+                    if let slice {
+                        Image(nsImage: slice)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: frame.width, height: frame.height)
+                    } else {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(Color(hex: "#e85420"))
+                    }
+
+                    // Subtle hover gleam & pressed/latched inner roof shadow
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(isHovered && !isPressed ? 0.16 : 0.0),
+                                    Color.black.opacity(isPressed ? 0.24 : (isLatched ? 0.10 : 0.0))
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .allowsHitTesting(false)
+
+                    if isLatched, let accent = latchAccentColor {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(accent.opacity(0.65), lineWidth: 1.0)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .offset(y: travel)
+                .brightness(isPressed ? -0.06 : (isHovered ? 0.04 : 0))
+                .animation(pressAnimation, value: isPressed)
+                .animation(.spring(response: 0.20, dampingFraction: 0.76), value: isLatched)
+                .clipped()
+            } else if isCircular {
+                // Bottom-right circular mode button: dark recessed circular socket + moving cropped cap
+                ZStack {
+                    Circle()
+                        .fill(Color.black.opacity(isEngaged ? 0.62 : 0.0))
+                        .animation(pressAnimation, value: isPressed)
+
+                    if let slice {
+                        Image(nsImage: slice)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: frame.width, height: frame.height)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [
+                                                Color.black.opacity(isPressed ? 0.26 : 0),
+                                                Color.white.opacity(isHovered && !isPressed ? 0.12 : 0)
+                                            ],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    )
+                            )
+                            .scaleEffect(isPressed ? 0.94 : 1.0)
+                            .offset(y: travel)
+                            .brightness(isPressed ? -0.08 : (isHovered ? 0.04 : 0))
+                            .animation(pressAnimation, value: isPressed)
+                    }
+                }
+                .clipShape(Circle())
+            } else {
+                // Mechanical piano key inside metallic trough:
+                // Dark machined key well sits underneath; real cropped keycap moves down into the trough
+                // exposing a physical recessed top shadow gap & cast bezel shadow!
+                ZStack {
+                    // Recessed dark key-well backing (revealed as the keycap travels downward)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.black.opacity(isEngaged ? 0.84 : 0.0),
+                                    Color.black.opacity(isEngaged ? 0.56 : 0.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .animation(pressAnimation, value: isPressed)
+                        .animation(.spring(response: 0.20, dampingFraction: 0.76), value: isLatched)
+
+                    if let slice {
+                        Image(nsImage: slice)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: frame.width, height: frame.height)
+                            .overlay(
+                                // Cast shadow from the upper metallic trough lip onto the sunken keycap
+                                LinearGradient(
+                                    colors: [
+                                        Color.black.opacity(isPressed ? 0.44 : (isLatched ? 0.26 : 0.0)),
+                                        Color.black.opacity(isPressed ? 0.14 : (isLatched ? 0.06 : 0.0)),
+                                        Color.clear
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                    .stroke(
+                                        isHovered && !isPressed
+                                            ? Color.white.opacity(0.28)
+                                            : (isLatched ? (latchAccentColor ?? Color.white).opacity(0.32) : Color.clear),
+                                        lineWidth: 0.9
+                                    )
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                            .scaleEffect(
+                                x: isPressed ? 0.988 : (isLatched ? 0.994 : 1.0),
+                                y: isPressed ? 0.968 : (isLatched ? 0.982 : 1.0),
+                                anchor: .bottom
+                            )
+                            .offset(y: travel)
+                            .brightness(isPressed ? -0.09 : (isLatched ? -0.035 : (isHovered ? 0.035 : 0)))
+                            .animation(pressAnimation, value: isPressed)
+                            .animation(.spring(response: 0.20, dampingFraction: 0.76), value: isLatched)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            }
+        }
+        .frame(width: max(8, frame.width), height: max(8, frame.height))
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let inside = CGRect(origin: .zero, size: frame.size).insetBy(dx: -8, dy: -8).contains(value.location)
+                    if isPressed != inside {
+                        isPressed = inside
+                        if inside {
+                            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                        }
+                    }
+                }
+                .onEnded { value in
+                    let wasPressed = isPressed
+                    isPressed = false
+                    guard wasPressed else { return }
+                    let inside = CGRect(origin: .zero, size: frame.size).insetBy(dx: -8, dy: -8).contains(value.location)
+                    if inside {
+                        action()
+                    }
+                }
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if hovering && !pushedCursor {
+                pushedCursor = true
+                NSCursor.pointingHand.push()
+            } else if !hovering && pushedCursor {
+                pushedCursor = false
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            if pushedCursor {
+                pushedCursor = false
+                NSCursor.pop()
+            }
+        }
+        .overlay(alignment: isTopPlunger ? .bottom : .top) {
+            if isHovered && !tooltip.isEmpty {
+                Text(tooltip)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.84))
+                            .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                    )
+                    .shadow(color: .black.opacity(0.42), radius: 5, y: 2)
+                    .offset(y: isTopPlunger ? 26 : -26)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .position(frame.centerPoint)
+    }
+}
+
+/// 0-Hz Animatable 3D-shaded rotating knurled volume thumbwheel overlay.
+/// Interpolates `phase` smoothly during scroll / +/- / system volume changes and drops to 0% CPU at rest.
+private struct WalkmanKnurledThumbwheelView: View, Animatable {
+    var phase: Double
+    let isDay: Bool
+    let isActive: Bool
+
+    var animatableData: Double {
+        get { phase }
+        set { phase = newValue }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(6, geo.size.width)
+            let h = max(16, geo.size.height)
+            let pitch: CGFloat = 4.2
+            // Normalize phase fraction into [0, 1) — rolling volume UP moves ridges UP visually
+            let frac = ((-phase).truncatingRemainder(dividingBy: 1.0) + 1.0).truncatingRemainder(dividingBy: 1.0)
+            let ridgeCount = Int(ceil(h / pitch)) + 2
+
+            let baseTop = isDay ? Color(hex: "#b2b8c2") : Color(hex: "#8e826e")
+            let baseMid = isDay ? Color(hex: "#e2e6ec") : Color(hex: "#d6cab2")
+            let baseBot = isDay ? Color(hex: "#8a919c") : Color(hex: "#665c4b")
+            let ridgeLight = isDay ? Color.white.opacity(0.72) : Color(hex: "#fff4dc").opacity(0.58)
+            let ridgeDark = Color.black.opacity(isDay ? 0.56 : 0.66)
+
+            ZStack(alignment: .topLeading) {
+                // Curved brushed-metal cylinder core
+                LinearGradient(
+                    colors: [baseTop, baseMid, baseMid.opacity(0.92), baseBot],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                // Moving horizontal knurl grooves & machined highlights
+                ForEach(0..<ridgeCount, id: \.self) { idx in
+                    let yPos = (CGFloat(idx) + CGFloat(frac) - 1.0) * pitch
+                    let normY = (yPos / h) * 2.0 - 1.0 // -1 (top pole) .. +1 (bottom pole)
+                    let curveWeight = max(0.0, cos(normY * .pi * 0.46))
+
+                    VStack(spacing: 0) {
+                        Rectangle()
+                            .fill(ridgeDark.opacity(0.35 + 0.65 * curveWeight))
+                            .frame(height: 1.45)
+                        Rectangle()
+                            .fill(ridgeLight.opacity(0.25 + 0.75 * curveWeight))
+                            .frame(height: 1.15)
+                    }
+                    .frame(width: w)
+                    .offset(y: yPos)
+                }
+
+                // Horizontal cylindrical cross-lighting (dark recessed slot on left, bright metallic rim on right)
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.55),
+                        Color.clear,
+                        Color.white.opacity(isActive ? 0.24 : 0.14),
+                        Color.black.opacity(0.32)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+
+                // Vertical pole shading (simulates top/bottom drum curvature disappearing into housing)
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.62),
+                        Color.black.opacity(0.10),
+                        Color.clear,
+                        Color.black.opacity(0.14),
+                        Color.black.opacity(0.66)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 3.0, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 3.0, style: .continuous)
+                    .stroke(
+                        isActive
+                            ? (isDay ? Color.white.opacity(0.45) : Color(hex: "#f5d08a").opacity(0.45))
+                            : Color.black.opacity(0.38),
+                        lineWidth: 0.75
+                    )
+            )
+            .shadow(color: .black.opacity(0.25), radius: 1.5, x: 1, y: 0)
+        }
     }
 }

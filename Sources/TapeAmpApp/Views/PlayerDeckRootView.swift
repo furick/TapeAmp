@@ -123,13 +123,18 @@ public struct PlayerDeckRootView: View {
         .preferredColorScheme(preferredWindowScheme)
         .modifier(TapeAmpGlobalModalsModifier(store: store, dropIntoLibrary: store.activeSkin.isModernDeck))
         .onAppear {
-            store.syncSystemAppearanceIfNeeded(systemColorScheme)
+            let scheme = systemColorScheme
+            DispatchQueue.main.async {
+                store.syncSystemAppearanceIfNeeded(scheme)
+            }
         }
         .onDisappear {
             chassisHoverExitTask?.cancel()
         }
         .onChange(of: systemColorScheme) { _, newScheme in
-            store.syncSystemAppearanceIfNeeded(newScheme)
+            DispatchQueue.main.async {
+                store.syncSystemAppearanceIfNeeded(newScheme)
+            }
         }
     }
 

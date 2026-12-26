@@ -76,8 +76,13 @@ private final class GlobalModalHostRegistry: ObservableObject {
 
     func unregister(id: UUID) {
         hosts.removeAll { $0.id == id }
-        for (slot, owner) in activeOwnerBySlot where owner == id {
-            activeOwnerBySlot.removeValue(forKey: slot)
+        let ownedSlots = activeOwnerBySlot.compactMap { $0.value == id ? $0.key : nil }
+        guard !ownedSlots.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for slot in ownedSlots where self.activeOwnerBySlot[slot] == id {
+                self.activeOwnerBySlot.removeValue(forKey: slot)
+            }
         }
     }
 
@@ -109,8 +114,10 @@ private final class GlobalModalHostRegistry: ObservableObject {
     }
 
     func release(slot: String, hostID: UUID) {
-        if activeOwnerBySlot[slot] == hostID {
-            activeOwnerBySlot.removeValue(forKey: slot)
+        guard activeOwnerBySlot[slot] == hostID else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeOwnerBySlot[slot] == hostID else { return }
+            self.activeOwnerBySlot.removeValue(forKey: slot)
         }
     }
 
@@ -255,7 +262,7 @@ public struct TapeAmpGlobalModalsModifier: ViewModifier {
                         Image(systemName: dropIntoLibrary ? "folder.badge.plus" : "music.note.list")
                             .font(.system(size: 36))
                             .foregroundColor(accentColor)
-                        Text(dropIntoLibrary ? "松开以导入文件夹到永久曲库" : "松开以加入临时播放列表（不改动曲库）")
+                        Text(dropIntoLibrary ? "松开以导入文件夹到永久曲库" : "松开即可加入播放队列")
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 12)
@@ -498,6 +505,7 @@ public struct PlayerSideTabDrawer: View {
     @State private var activeTab: DrawerTab = .lyrics
     @State private var queueSearchQuery: String = ""
     @FocusState private var isQueueSearchFocused: Bool
+    @StateObject private var searchQueueSelection = PlayQueueSelectionStore()
 
     public init(store: TapeAmpStore, palette: SkinPalette) {
         self.store = store
@@ -625,7 +633,7 @@ public struct PlayerSideTabDrawer: View {
                         Text("当前队列中无匹配曲目")
                             .font(.system(size: 12))
                             .foregroundColor(palette.secondaryText)
-                        Button("在独立曲库中查找 (⌘L)") {
+                        Button("在曲库中查找 (⌘L)") {
                             store.searchQuery = queueSearchQuery
                             store.onOpenLibraryWindow?()
                         }
@@ -638,39 +646,35 @@ public struct PlayerSideTabDrawer: View {
                         ScrollView {
                             LazyVStack(spacing: 3) {
                                 ForEach(hits, id: \.offset) { idx, t in
-                                    let isCur = idx == store.queueIndex
-                                    HStack(spacing: 9) {
-                                        Text(isCur ? "♫" : "\(idx + 1)")
-                                            .font(.system(size: 10.5, weight: isCur ? .bold : .regular, design: .monospaced))
-                                            .foregroundColor(isCur ? palette.accent : palette.secondaryText.opacity(0.6))
-                                            .frame(width: 22, alignment: .trailing)
-                                        AsyncArtworkView(
-                                            artworkKey: t.artworkKey,
-                                            localAudioPath: t.originType == .local ? t.filePath : nil,
-                                            size: 30,
-                                            cornerRadius: 5
-                                        )
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(t.title)
-                                                .font(.system(size: 12, weight: isCur ? .semibold : .regular))
-                                                .foregroundColor(isCur ? palette.accent : palette.primaryText)
-                                                .lineLimit(1)
-                                            Text(t.artist)
-                                                .font(.system(size: 10.5))
-                                                .foregroundColor(palette.secondaryText)
-                                                .lineLimit(1)
+                                    PlayQueueRowView(
+                                        queueSelection: searchQueueSelection,
+                                        index: idx,
+                                        title: t.title,
+                                        artist: t.artist,
+                                        artworkKey: t.artworkKey,
+                                        localAudioPath: t.originType == .local ? t.filePath : nil,
+                                        isRemote: t.originType == .remote,
+                                        isCached: t.originType == .remote && store.isTrackPrefixCached(t),
+                                        isCurrent: idx == store.queueIndex,
+                                        isLCDMonochrome: palette.isLCDMonochrome,
+                                        paletteSignature: "\(store.activeSkin.rawValue)|\(palette.isLight)|\(store.walkmanColorway.rawValue)|\(store.ipodClassicFinish.rawValue)",
+                                        accent: palette.accent,
+                                        primaryText: palette.primaryText,
+                                        secondaryText: palette.secondaryText,
+                                        invertedHighlightBg: palette.invertedHighlightBg,
+                                        invertedHighlightText: palette.invertedHighlightText,
+                                        compactHeader: false,
+                                        onSelect: {
+                                            searchQueueSelection.selectedQueueIndex = idx
+                                        },
+                                        onPlay: {
+                                            guard !store.isSkinTransitionInputGuarded else { return }
+                                            searchQueueSelection.selectedQueueIndex = idx
+                                            store.queueIndex = idx
+                                            store.commandBus.playTrack(t, inQueue: store.playQueue)
                                         }
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 42)
-                                    .background(RoundedRectangle(cornerRadius: 8).fill(isCur ? palette.accent.opacity(0.14) : Color.clear))
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        guard !store.isSkinTransitionInputGuarded else { return }
-                                        store.queueIndex = idx
-                                        store.commandBus.playTrack(t, inQueue: store.playQueue)
-                                    }
+                                    )
+                                    .equatable()
                                 }
                             }
                             .padding(.horizontal, 6)
@@ -1228,7 +1232,7 @@ public struct SkinSwitcherPopoverView: View {
             Divider().opacity(0.3)
 
             HStack {
-                Button("极简迷你模式") {
+                Button("迷你模式") {
                     guard !isApplyingSkinSelection else { return }
                     isApplyingSkinSelection = true
                     store.beginSkinTransitionInputGuard()

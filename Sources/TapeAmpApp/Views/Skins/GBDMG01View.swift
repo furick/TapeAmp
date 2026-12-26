@@ -744,7 +744,7 @@ private struct GBDMGLiveLCDDisplay: View {
                         .foregroundColor(GBDMGPalette.ink)
                         .lineLimit(1)
 
-                    Text(store.currentTrack?.artist ?? "点击右侧灰卡带开始播放")
+                    Text(store.currentTrack?.artist ?? "拖入音频或打开曲库换带")
                         .font(.system(size: max(7, 8.8 * s), weight: .bold, design: .monospaced))
                         .foregroundColor(GBDMGPalette.mid2)
                         .lineLimit(1)

@@ -317,7 +317,7 @@ public struct ModernMiniCapsuleView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("打开 / 关闭独立曲库管理 (⌘L)")
+                    .help("打开 / 关闭曲库 (⌘L)")
 
                     Button(action: { store.onToggleMiniPlayer?() }) {
                         Image(systemName: "pip.exit")
@@ -1741,7 +1741,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         appearanceMenu.addItem(iconSubmenuItem)
 
         appearanceMenu.addItem(.separator())
-        let miniItem = NSMenuItem(title: "切换极简迷你模式", action: #selector(menuToggleMiniPlayer), keyEquivalent: "M")
+        let miniItem = NSMenuItem(title: "切换迷你模式", action: #selector(menuToggleMiniPlayer), keyEquivalent: "M")
         miniItem.keyEquivalentModifierMask = [.command, .shift]
         miniItem.target = self
         appearanceMenu.addItem(miniItem)

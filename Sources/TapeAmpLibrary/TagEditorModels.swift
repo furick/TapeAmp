@@ -219,7 +219,7 @@ public enum MultiSelectFieldState: Equatable, Sendable {
 
 public enum MultiSelectTagResolver {
     public static let keepToken = "<keep>"
-    public static let mixedPlaceholder = "<保留原值>"
+    public static let mixedPlaceholder = "保持原值"
 
     public static func resolveStrings(_ values: [String]) -> MultiSelectFieldState {
         guard let first = values.first else { return .uniform("") }
@@ -235,7 +235,7 @@ public enum MultiSelectTagResolver {
     }
 
     /// Applies user text input to an existing field value:
-    /// - `<保留原值>` leaves the track's existing value untouched.
+    /// - `mixedPlaceholder` (`保持原值`) leaves the track's existing value untouched.
     /// - Any string containing `<keep>` substitutes `<keep>` with the track's original value (prefix/suffix batch edit).
     /// - Any other string replaces the value directly (including empty string to clear).
     public static func applyStringInput(_ input: String, to existing: String) -> String {

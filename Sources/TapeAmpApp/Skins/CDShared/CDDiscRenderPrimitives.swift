@@ -533,6 +533,11 @@ public struct CDLidInteractiveTarget: View {
 
 public struct CDMujiElasticPullCordView: View {
     public static let extraStretchAllowance: CGFloat = 68
+    /// macOS WindowServer treats borderless `isOpaque == false` window pixels with `alpha < 0.05`
+    /// as click-through to the desktop wallpaper (which triggers "Click wallpaper to reveal desktop"
+    /// and sweeps/hides the entire UI!). Keep the pull-cord hit capsule decisively above `0.05`.
+    public static let minimumWindowServerHitAlpha: CGFloat = 0.08
+    public static let hitTargetWidth: CGFloat = 40
 
     public let cordRestLength: CGFloat
     public let zoneHeight: CGFloat
@@ -545,7 +550,7 @@ public struct CDMujiElasticPullCordView: View {
     @State private var isPulling: Bool = false
     @State private var crossedThreshold: Bool = false
 
-    private let hitWidth: CGFloat = 88
+    private let visualCanvasWidth: CGFloat = 96
 
     public init(
         cordRestLength: CGFloat = 44,
@@ -561,11 +566,13 @@ public struct CDMujiElasticPullCordView: View {
 
     public var body: some View {
         let totalLen = cordRestLength + max(0, pullY)
-        let canvasW: CGFloat = hitWidth
+        let canvasW: CGFloat = visualCanvasWidth
         let canvasH: CGFloat = cordRestLength + Self.extraStretchAllowance
 
         // Interactive AppKit hit-catcher sits 100% INSIDE the VStack layout zone above the micro dock,
-        // returning mouseDownCanMoveWindow = false so pulling never drags the borderless window.
+        // painting a subtle frosted capsule with `alpha >= minimumWindowServerHitAlpha` (0.08) so macOS
+        // WindowServer NEVER passes pull-cord clicks through to the desktop wallpaper, and returning
+        // `mouseDownCanMoveWindow = false` so pulling never drags the borderless window.
         // Visual cord + handle + tooltip render in an unclipped top-aligned overlay so stretching smoothly
         // extends downward past the resting zone without clipping.
         CDMujiPullCordMouseCatcher(
@@ -616,7 +623,7 @@ public struct CDMujiElasticPullCordView: View {
                 }
             }
         )
-        .frame(width: hitWidth, height: zoneHeight)
+        .frame(width: Self.hitTargetWidth, height: zoneHeight)
         .overlay(alignment: .top) {
             ZStack(alignment: .top) {
                 // Flexible 3-layer shaded matte white MUJI power cord + wall shadow
@@ -784,10 +791,48 @@ public final class CDMujiPullCordNSView: NSView {
     private var isMouseInside = false
     private var dragStartScreen: NSPoint = .zero
 
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+    }
+
     public override var mouseDownCanMoveWindow: Bool { false }
     public override var isOpaque: Bool { false }
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func hitCapsulePath(in rect: NSRect) -> NSBezierPath {
+        let inset = rect.insetBy(dx: 1, dy: 1)
+        let radius = min(inset.width, inset.height) * 0.5
+        return NSBezierPath(roundedRect: inset, xRadius: radius, yRadius: radius)
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = convert(point, from: superview)
+        return hitCapsulePath(in: bounds).contains(local) ? self : nil
+    }
+
+    public override func draw(_ dirtyRect: NSRect) {
+        // Paint a subtle translucent capsule decisively above macOS WindowServer's ~0.05 click-through
+        // alpha threshold so clicking anywhere inside the pull-cord zone is ALWAYS captured by TapeAmp
+        // and NEVER leaks through to the desktop wallpaper ("Click wallpaper to reveal desktop").
+        let active = isMouseInside || isDragging
+        let fillAlpha = max(CDMujiElasticPullCordView.minimumWindowServerHitAlpha, active ? 0.20 : 0.085)
+        let path = hitCapsulePath(in: bounds)
+        NSColor(calibratedWhite: 0.92, alpha: fillAlpha).setFill()
+        path.fill()
+        if active {
+            NSColor(calibratedWhite: 0.15, alpha: 0.14).setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+        }
+    }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -796,6 +841,12 @@ public final class CDMujiPullCordNSView: NSView {
             isMouseInside = false
             onHoverChanged?(false)
         }
+        needsDisplay = true
+    }
+
+    public override func layout() {
+        super.layout()
+        needsDisplay = true
     }
 
     public override func resetCursorRects() {
@@ -809,7 +860,7 @@ public final class CDMujiPullCordNSView: NSView {
         }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -817,21 +868,41 @@ public final class CDMujiPullCordNSView: NSView {
         hoverArea = area
     }
 
+    private func updateHover(for event: NSEvent) {
+        let localPt = convert(event.locationInWindow, from: nil)
+        let inside = hitCapsulePath(in: bounds).contains(localPt)
+        if inside != isMouseInside {
+            isMouseInside = inside
+            needsDisplay = true
+            onHoverChanged?(inside)
+        }
+    }
+
     public override func mouseEntered(with event: NSEvent) {
-        isMouseInside = true
-        onHoverChanged?(true)
+        updateHover(for: event)
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        updateHover(for: event)
     }
 
     public override func mouseExited(with event: NSEvent) {
-        isMouseInside = false
+        if isMouseInside {
+            isMouseInside = false
+            needsDisplay = true
+        }
         if !isDragging {
             onHoverChanged?(false)
         }
     }
 
     public override func mouseDown(with event: NSEvent) {
+        let localPt = convert(event.locationInWindow, from: nil)
+        guard hitCapsulePath(in: bounds).contains(localPt) else { return }
         isDragging = true
+        isMouseInside = true
         dragStartScreen = NSEvent.mouseLocation
+        needsDisplay = true
         window?.invalidateCursorRects(for: self)
         NSCursor.closedHand.set()
         onDragChanged?(0, 0)
@@ -853,8 +924,9 @@ public final class CDMujiPullCordNSView: NSView {
         let dy = dragStartScreen.y - current.y
         window?.invalidateCursorRects(for: self)
         let localPt = convert(event.locationInWindow, from: nil)
-        let inside = bounds.contains(localPt)
+        let inside = hitCapsulePath(in: bounds).contains(localPt)
         isMouseInside = inside
+        needsDisplay = true
         if inside {
             NSCursor.openHand.set()
         } else {

@@ -977,9 +977,9 @@ public struct HardwareSoloHoverDock: View {
             // Group 1: Expand Companion & Open Independent Library
             dockActionPill(
                 icon: "sidebar.right",
-                label: isCompactWidth ? nil : "副屏",
+                label: isCompactWidth ? nil : "侧栏",
                 isActive: false,
-                helpText: "展开伴随副屏（队列 / 歌词 / 热评）"
+                helpText: "展开侧栏（队列 / 歌词 / 热评）"
             ) {
                 store.isHardwarePeripheralHidden = false
             }
@@ -988,7 +988,7 @@ public struct HardwareSoloHoverDock: View {
                 icon: "books.vertical",
                 label: isCompactWidth ? nil : "曲库",
                 isActive: store.isHardwareLibraryExpanded,
-                helpText: store.isHardwareLibraryExpanded ? "关闭独立曲库窗口 (⌘L)" : "打开独立曲库管理窗口 (⌘L)"
+                helpText: store.isHardwareLibraryExpanded ? "关闭曲库 (⌘L)" : "打开曲库 (⌘L)"
             ) {
                 store.isHardwareLibraryExpanded.toggle()
             }
@@ -1007,7 +1007,7 @@ public struct HardwareSoloHoverDock: View {
             dockIconButton(
                 icon: "rectangle.compress.vertical",
                 isActive: false,
-                helpText: "切换极简横向迷你条 (⌘⇧M)"
+                helpText: "迷你模式 (⌘⇧M)"
             ) {
                 store.onToggleMiniPlayer?()
             }
@@ -1302,7 +1302,7 @@ public struct HardwareDualBayPeripheralView: View {
                     Button {
                         store.onToggleMiniPlayer?()
                     } label: {
-                        Label("极简横向迷你条 (⌘⇧M)", systemImage: "rectangle.compress.vertical")
+                        Label("迷你模式 (⌘⇧M)", systemImage: "rectangle.compress.vertical")
                     }
 
                     Toggle(isOn: $store.isHardwareDeckPinnedOnTop) {
@@ -1314,13 +1314,13 @@ public struct HardwareDualBayPeripheralView: View {
                     Button {
                         store.pickAndQueueTemporaryLocalMedia(append: false)
                     } label: {
-                        Label("添加音乐（临时播放）…", systemImage: "music.note.list")
+                        Label("添加本地音乐…", systemImage: "music.note.list")
                     }
 
                     Button {
                         store.pickAndImportLocalFolder()
                     } label: {
-                        Label("导入目录到永久曲库… (⌘O)", systemImage: "folder.badge.plus")
+                        Label("导入目录到曲库… (⌘O)", systemImage: "folder.badge.plus")
                     }
 
                     Button {
@@ -1363,7 +1363,7 @@ public struct HardwareDualBayPeripheralView: View {
                         )
                 )
                 .shadow(color: Color.black.opacity(0.14), radius: 1.2, y: 0.9)
-                .help("迷你条、置顶、添加音乐与均衡器")
+                .help("迷你模式、置顶、添加音乐与均衡器")
 
                 Button(action: {
                     store.isHardwarePeripheralHidden = true
@@ -1371,7 +1371,7 @@ public struct HardwareDualBayPeripheralView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left.to.line")
                             .font(.system(size: 9, weight: .bold))
-                        Text("裸机")
+                        Text("收起")
                             .font(.system(size: 10, weight: .semibold))
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -1391,7 +1391,7 @@ public struct HardwareDualBayPeripheralView: View {
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
                 .focusEffectDisabled()
-                .help("收起伴随副屏，切入纯裸机态（鼠标移入机身顶部可随时还原）")
+                .help("收起侧栏，仅保留机身（悬停机身顶部可展开）")
             }
 
             bezelDivider

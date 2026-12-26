@@ -3,6 +3,99 @@ import CoreAudio
 import AudioToolbox
 import CAudioBridge
 
+/// Deterministic watchdog for CoreAudio HAL IOProc stalls (e.g. Bluetooth A2DP `HALC_ProxyIOContext`
+/// wedged after KVM DisplayPort hotplug or clamshell DarkWake where `kAudioDevicePropertyDeviceIsRunning`
+/// still reports `true` even though `ioProcCallback` stopped being invoked).
+public struct HALIOProcWatchdog: Sendable, Equatable {
+    public enum Action: Sendable, Equatable {
+        case healthy
+        case waiting
+        case rebuildHardware(attempt: Int, backoffSeconds: Double)
+    }
+
+    public let stallThresholdSeconds: Double
+    public let backoffSchedule: [Double]
+    public private(set) var lastObservedCallbackCount: UInt64 = 0
+    public private(set) var lastObservedRingBytes: Int = -1
+    public private(set) var stalledSince: Double = 0
+    public private(set) var nextAttemptAllowedAt: Double = 0
+    public private(set) var consecutiveRecoveryAttempts: Int = 0
+
+    public init(
+        stallThresholdSeconds: Double = 0.40,
+        backoffSchedule: [Double] = [0.40, 0.65, 1.0, 1.5, 2.0, 2.0]
+    ) {
+        self.stallThresholdSeconds = max(0.15, stallThresholdSeconds)
+        self.backoffSchedule = backoffSchedule.isEmpty ? [0.5, 1.0, 2.0] : backoffSchedule
+    }
+
+    public mutating func reset(callbackCount: UInt64 = 0) {
+        lastObservedCallbackCount = callbackCount
+        lastObservedRingBytes = -1
+        stalledSince = 0
+        nextAttemptAllowedAt = 0
+        consecutiveRecoveryAttempts = 0
+    }
+
+    /// Evaluates whether the CoreAudio IOProc is actively draining audio or is wedged.
+    /// Returns `.rebuildHardware` whenever ring buffer has buffered data AND `callbackCount`
+    /// has failed to advance for `>= stallThresholdSeconds` (respecting retry backoff).
+    public mutating func evaluate(
+        now: Double,
+        ringReadableBytes: Int,
+        callbackCount: UInt64
+    ) -> Action {
+        if callbackCount != lastObservedCallbackCount {
+            lastObservedCallbackCount = callbackCount
+            lastObservedRingBytes = ringReadableBytes
+            stalledSince = 0
+            nextAttemptAllowedAt = 0
+            consecutiveRecoveryAttempts = 0
+            return .healthy
+        }
+
+        guard ringReadableBytes > 0 else {
+            stalledSince = 0
+            lastObservedRingBytes = 0
+            return .healthy
+        }
+
+        if lastObservedRingBytes != ringReadableBytes {
+            // Ring changed because producer wrote more bytes, but IOProc STILL hasn't ticked;
+            // keep `stalledSince` armed if already started so continuous producer writes don't mask a dead IOProc!
+            lastObservedRingBytes = ringReadableBytes
+            if stalledSince == 0 {
+                stalledSince = now
+                return .waiting
+            }
+        } else if stalledSince == 0 {
+            stalledSince = now
+            return .waiting
+        }
+
+        guard (now - stalledSince) >= stallThresholdSeconds else {
+            return .waiting
+        }
+        guard now >= nextAttemptAllowedAt else {
+            return .waiting
+        }
+
+        let idx = min(consecutiveRecoveryAttempts, backoffSchedule.count - 1)
+        let backoff = backoffSchedule[idx]
+        consecutiveRecoveryAttempts += 1
+        stalledSince = now
+        nextAttemptAllowedAt = now + backoff
+        return .rebuildHardware(attempt: consecutiveRecoveryAttempts, backoffSeconds: backoff)
+    }
+
+    /// Marks that a hardware rebuild completed, updating baseline callback count while keeping
+    /// the backoff schedule active until `callbackCount` actually advances on the new IOProc.
+    public mutating func noteRebuildCompleted(now: Double, callbackCount: UInt64) {
+        lastObservedCallbackCount = callbackCount
+        stalledSince = now
+    }
+}
+
 /// Direct CoreAudio HAL real-time output engine supporting:
 /// - Exclusive Hog Mode (bypassing macOS CoreAudio Mixer)
 /// - Automatic Sample Rate Switching
@@ -83,6 +176,11 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         pd_ring_available_read(rtContext.ringBuffer)
     }
 
+    /// Monotonic lock-free counter incremented at the entry of every CoreAudio `ioProcCallback` invocation.
+    public var ioProcCallbackCount: UInt64 {
+        pd_ring_io_callback_count(rtContext.ringBuffer)
+    }
+
     @discardableResult
     public func writePCM(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
@@ -142,13 +240,14 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         targetSampleRate: Double,
         inputFormat: AudioSampleFormat,
         channels: Int,
-        allowIntegerMode: Bool
+        allowIntegerMode: Bool,
+        forceFullReset: Bool = false
     ) throws -> ActiveOutputConfig {
         controlLock.lock()
         defer { controlLock.unlock() }
 
-        // Stop previous IOProc if switching devices or format
-        stopLocked(releaseHog: activeDeviceID != device.id)
+        // Stop previous IOProc if switching devices, format, or forcing a clean hardware rebuild
+        stopLocked(releaseHog: forceFullReset || activeDeviceID != device.id)
 
         let devID = device.id
         var hogAcquired = false
@@ -240,6 +339,27 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         )
         activeConfig = cfg
         return cfg
+    }
+
+    /// Unconditionally tears down any stale or wedged `AudioDeviceIOProcID` (even if CoreAudio's
+    /// `kAudioDevicePropertyDeviceIsRunning` still reports `true`) and creates + starts a fresh IOProc.
+    public func recreateAndStart(
+        device: AudioOutputDevice,
+        profile: DeviceAudioProfile,
+        targetSampleRate: Double,
+        inputFormat: AudioSampleFormat,
+        channels: Int,
+        allowIntegerMode: Bool
+    ) throws -> ActiveOutputConfig {
+        try configureAndStart(
+            device: device,
+            profile: profile,
+            targetSampleRate: targetSampleRate,
+            inputFormat: inputFormat,
+            channels: channels,
+            allowIntegerMode: allowIntegerMode,
+            forceFullReset: true
+        )
     }
 
     public var isHardwareRunning: Bool {
@@ -427,6 +547,7 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
     private static let ioProcCallback: AudioDeviceIOProc = { _, _, _, _, outOutputData, _, inClientData in
         guard let clientData = inClientData else { return noErr }
         let ctx = Unmanaged<RTContext>.fromOpaque(clientData).takeUnretainedValue()
+        pd_ring_record_io_callback(ctx.ringBuffer)
 
         let abl = UnsafeMutableAudioBufferListPointer(outOutputData)
         guard !abl.isEmpty else { return noErr }

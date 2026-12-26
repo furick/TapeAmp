@@ -79,7 +79,7 @@ public struct TagEditorWindowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("元信息编辑器")
                     .font(.system(size: 14, weight: .semibold))
-                Text("共 \(vm.proposals.count) 首 · 已选 \(vm.selectedIDs.count) 首 · \(vm.modifiedCount) 首待保存")
+                Text(verbatim: "共 \(vm.proposals.count) 首 · 已选 \(vm.selectedIDs.count) 首 · \(vm.modifiedCount) 首待保存")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .monospacedDigit()
@@ -129,7 +129,7 @@ public struct TagEditorWindowView: View {
                         .foregroundColor(vm.anomalies.isEmpty ? .secondary : .orange)
                     Text("专辑体检")
                     if !vm.anomalies.isEmpty {
-                        Text("\(vm.anomalies.count)")
+                        Text(verbatim: String(vm.anomalies.count))
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -170,11 +170,13 @@ public struct TagEditorWindowView: View {
             .fixedSize()
             .disabled(vm.proposals.isEmpty)
 
-            Button("规则…") {
-                vm.showPolicySheet = true
+            Button(action: { vm.showPolicySheet = true }) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12.5, weight: .medium))
             }
             .buttonStyle(.bordered)
-            .font(.system(size: 12))
+            .help("匹配规则与音源优先级…")
+            .accessibilityLabel("匹配规则与音源优先级")
 
             Spacer()
 
@@ -199,7 +201,7 @@ public struct TagEditorWindowView: View {
                         Text("写入中…")
                     }
                 } else {
-                    Text(vm.modifiedCount > 0 ? "保存并写入 (\(vm.modifiedCount))" : "保存")
+                    Text(verbatim: vm.modifiedCount > 0 ? "保存并写入 (\(vm.modifiedCount))" : "保存")
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -220,7 +222,7 @@ public struct TagEditorWindowView: View {
                 .foregroundColor(isError ? .red : .primary)
                 .lineLimit(2)
             Spacer()
-            Button(action: { vm.statusBanner = nil }) {
+            Button(action: { vm.dismissBanner() }) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.secondary)

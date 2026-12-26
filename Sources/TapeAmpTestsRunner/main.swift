@@ -1012,6 +1012,38 @@ func runV2Tests() async {
         try testMusicTagUIEntryCleanupAndWindowControllerGuard()
     }
 
+    await runTest("Bug #4 Regression: Bluetooth/KVM CoreAudio IOProc Watchdog, Atomic Ring Counter & Wake Recovery Guard") {
+        try testBug4BluetoothIOProcWatchdogAndRingCounter()
+    }
+
+    await runTest("Bug #6 Regression: 6,790-Track Selection Isolation & Zero View-Update Publish Fault Guard") {
+        try testBug6LibrarySelectionIsolationAndZeroViewUpdatePublishFaults()
+    }
+
+    await runTest("Bug #7 Regression: Scroll Anchor Persistence Across Drill-Down Return & Sort Invalidation") {
+        try testBug7ScrollAnchorStorePersistenceAndInvalidation()
+    }
+
+    await runTest("Bug #8 Regression: Large FLAC Cover (>300KB) Detection, Tag Editor Live Edit & No-Comma Year") {
+        try testBug8TagEditorLargeFLACCoverLiveSyncAndNoCommaYear()
+    }
+
+    await runTest("Bug #9 Regression: Case/Whitespace/NFC Album & Artist Normalization + Merged Track Lookup") {
+        try testBug9CaseInsensitiveAlbumAndArtistNormalization()
+    }
+
+    await runTest("Bug #10 & #13 Regression: Queue 4-Digit Index + Double-Click Semantics & MUJI Pull-Cord WindowServer Alpha Guard") {
+        try testBug10QueueInteractionFormattingAndBug13MujiPullCordGuard()
+    }
+
+    await runTest("Phase 1 Design Upgrade Guard: Unified Copy, Native Multi-Select, Tag UX, iPod Modes & Walkman Eject FSM") {
+        try testPhase1DesignCopyMultiSelectIPodAndWalkmanFSMGuard()
+    }
+
+    await runTest("Phase 2 & Follow-up Guard: A-Z Unique Section IDs, Queue Active-Track Scroll, Norelco Cassette Rack & Classic Walkman Plates") {
+        try testPhase2CassetteRackWalkmanPlatesAndFollowupBugsGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -2686,7 +2718,7 @@ func testBackgroundPlaybackLayoutAndClockIsolationGuard() throws {
     // 3. PlayQueueDrawerView & SyncedLyricsView anti-hang invariants
     let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
     try assertTrue(!lyricsSrc.contains("Array(store.playQueue.enumerated())"), "PlayQueueDrawerView must NOT allocate Array(playQueue.enumerated()) inside LazyVStack")
-    try assertTrue(lyricsSrc.contains("private struct PlayQueueRowView: View, Equatable"), "PlayQueueDrawerView must use Equatable fixed-height PlayQueueRowView")
+    try assertTrue(lyricsSrc.contains("struct PlayQueueRowView: View, Equatable"), "PlayQueueDrawerView must use Equatable fixed-height PlayQueueRowView")
     try assertTrue(lyricsSrc.contains("@ObservedObject var lyricClock: LyricClockStore"), "SyncedLyricsView must observe LyricClockStore (~0.2 Hz), not 30 Hz PlaybackClockStore")
     try assertTrue(lyricsSrc.contains("LayoutIsolationBarrier"), "LyricsAndPluginsViews must wrap ScrollView containers in LayoutIsolationBarrier")
 
@@ -2844,7 +2876,7 @@ func testHardwareWindowMorphologyAndPaletteRepaintGuard() throws {
     try assertTrue(lyricsSrc.contains("lhs.paletteSignature == rhs.paletteSignature"), "PlayQueueRowView & PlayQueueHistoryRowView must include paletteSignature in Equatable == so dark->light skin switches repaint titles")
     try assertTrue(lyricsSrc.contains("clearPlayQueueWithUndo()"), "PlayQueueDrawerView must route queue clear through clearPlayQueueWithUndo()")
     try assertTrue(lyricsSrc.contains("restoreLastClearedPlayQueue()"), "PlayQueueDrawerView must offer 1-click restore after clearing the queue")
-    try assertTrue(lyricsSrc.contains("添加音乐（文件 / 文件夹）"), "PlayQueueDrawerView must expose unified file+folder Add Music CTA")
+    try assertTrue(lyricsSrc.contains("添加本地音乐…"), "PlayQueueDrawerView must expose unified file+folder Add Music CTA")
     try assertTrue(lyricsSrc.contains("if !immersive && store.currentTrack != nil"), "SyncedLyricsView must hide irrelevant lyric offset toolbar when no track is loaded")
 
     let skinSrc = try readSource("Sources/TapeAmpApp/Theme/SkinSystem.swift")
@@ -2912,7 +2944,7 @@ func testAdHocQueuePromoteOnCommitGuard() throws {
     try assertTrue(storeSrc.contains("restorePersistedQueueIfAvailable()"), "TapeAmpStore must restore persisted queue session on launch")
 
     let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
-    try assertTrue(sharedSrc.contains("松开以加入临时播放列表（不改动曲库）"), "Frontend drop overlay must explicitly state temporary queue without modifying library")
+    try assertTrue(sharedSrc.contains("松开即可加入播放队列"), "Frontend drop overlay must present concise direct-queue copy")
     try assertTrue(sharedSrc.contains("松开以导入文件夹到永久曲库"), "Library window drop overlay must explicitly state permanent library import")
 }
 
@@ -3464,6 +3496,480 @@ func testMusicTagUIEntryCleanupAndWindowControllerGuard() throws {
     ] {
         try assertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(rel).path), "Missing \(rel)")
     }
+}
+
+// MARK: - Bug Fix Regression Suite (#4, #6, #7, #8, #9, #10, #13)
+
+func testBug4BluetoothIOProcWatchdogAndRingCounter() throws {
+    // 1. Verify lock-free C11 atomic IOProc callback counter in PDRingBuffer
+    guard let ring = pd_ring_create(16 * 1024) else {
+        throw TestFailure(message: "Failed to allocate PDRingBuffer")
+    }
+    defer { pd_ring_destroy(ring) }
+
+    try assertEqual(pd_ring_io_callback_count(ring), 0, "Fresh ring buffer must start with 0 IO callbacks")
+    pd_ring_record_io_callback(ring)
+    pd_ring_record_io_callback(ring)
+    try assertEqual(pd_ring_io_callback_count(ring), 2, "Ring buffer must monotonically count IO callbacks")
+    pd_ring_reset_io_callback_count(ring)
+    try assertEqual(pd_ring_io_callback_count(ring), 0, "Reset must zero IO callback count cleanly")
+
+    // 2. Verify HALIOProcWatchdog catches wedged Bluetooth IOProc (ring full, callback count frozen)
+    var watchdog = HALIOProcWatchdog(stallThresholdSeconds: 0.40, backoffSchedule: [0.40, 0.65, 1.0])
+    watchdog.reset(callbackCount: 10)
+
+    // Healthy advancing callbacks
+    try assertEqual(watchdog.evaluate(now: 1.00, ringReadableBytes: 4096, callbackCount: 11), .healthy, "Advancing callbacks must stay healthy")
+    try assertEqual(watchdog.evaluate(now: 1.20, ringReadableBytes: 4096, callbackCount: 12), .healthy, "Advancing callbacks must stay healthy")
+
+    // IOProc freezes at count 12 (simulating Bluetooth PauseIO/ResumeIO / DarkWakeSilenceBuffers wedge)
+    try assertEqual(watchdog.evaluate(now: 1.30, ringReadableBytes: 8192, callbackCount: 12), .waiting, "First frozen tick arms stall timer")
+    try assertEqual(watchdog.evaluate(now: 1.55, ringReadableBytes: 8192, callbackCount: 12), .waiting, "Before 0.40s threshold must wait")
+    try assertEqual(watchdog.evaluate(now: 1.72, ringReadableBytes: 8192, callbackCount: 12), .rebuildHardware(attempt: 1, backoffSeconds: 0.40), "Frozen IOProc >= 0.40s with buffered audio must trigger hardware rebuild")
+
+    // Stepped backoff after rebuild attempt while Bluetooth A2DP reconnects
+    watchdog.noteRebuildCompleted(now: 1.75, callbackCount: 12)
+    try assertEqual(watchdog.evaluate(now: 2.00, ringReadableBytes: 8192, callbackCount: 12), .waiting, "Within 0.40s backoff must hold")
+    try assertEqual(watchdog.evaluate(now: 2.20, ringReadableBytes: 8192, callbackCount: 12), .rebuildHardware(attempt: 2, backoffSeconds: 0.65), "After 0.40s backoff must retry rebuild")
+    watchdog.noteRebuildCompleted(now: 2.21, callbackCount: 12)
+    try assertEqual(watchdog.evaluate(now: 2.70, ringReadableBytes: 8192, callbackCount: 12), .waiting, "Second retry must wait 0.65s backoff")
+    try assertEqual(watchdog.evaluate(now: 2.90, ringReadableBytes: 8192, callbackCount: 12), .rebuildHardware(attempt: 3, backoffSeconds: 1.0), "After 0.65s backoff must retry again")
+
+    // Callbacks resume -> resets backoff & stall state
+    try assertEqual(watchdog.evaluate(now: 2.95, ringReadableBytes: 4096, callbackCount: 13), .healthy, "Resumed IOProc callbacks must recover cleanly")
+    try assertEqual(watchdog.consecutiveRecoveryAttempts, 0, "Resumed callbacks must reset consecutive recovery attempt counter")
+
+    // 3. Verify wake & CoreAudio daemon restart recovery wiring
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    try assertTrue(storeSrc.contains("NSWorkspace.didWakeNotification"), "TapeAmpStore must observe NSWorkspace.didWakeNotification")
+    try assertTrue(storeSrc.contains("NSWorkspace.screensDidWakeNotification"), "TapeAmpStore must observe NSWorkspace.screensDidWakeNotification")
+    try assertTrue(storeSrc.contains("requestHardwareRecovery"), "Wake handlers must request audio engine hardware recovery")
+
+    let devMgrSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/CoreAudioDeviceManager.swift"), encoding: .utf8)
+    try assertTrue(devMgrSrc.contains("kAudioHardwarePropertyServiceRestarted"), "CoreAudioDeviceManager must listen for kAudioHardwarePropertyServiceRestarted")
+    try assertTrue(devMgrSrc.contains("onActiveDeviceReset"), "CoreAudioDeviceManager must handle UID rebind without falsely unplugging active Bluetooth device")
+}
+
+func testBug6LibrarySelectionIsolationAndZeroViewUpdatePublishFaults() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let libWinSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LibraryWindowView.swift"), encoding: .utf8)
+    let browserSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift"), encoding: .utf8)
+    let deckSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/PlayerDeckRootView.swift"), encoding: .utf8)
+    let sharedSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/SharedSkinControls.swift"), encoding: .utf8)
+
+    // 1. Selection & playback row highlight isolated out of TapeAmpStore so clicking 1 row never re-diffs 6,790 rows
+    try assertTrue(storeSrc.contains("public final class TrackSelectionStore"), "TrackSelectionStore must isolate selection state")
+    try assertTrue(storeSrc.contains("public final class PlaybackRowStateStore"), "PlaybackRowStateStore must isolate current-row playback highlight")
+    let tapeAmpStoreBody = storeSrc.range(of: "public final class TapeAmpStore: ObservableObject").map { String(storeSrc[$0.lowerBound...]) } ?? storeSrc
+    try assertTrue(!tapeAmpStoreBody.contains("@Published public var selectedTrackIDs"), "selectedTrackIDs must not be @Published directly on TapeAmpStore")
+
+    // 2. TrackListTableView must not observe TapeAmpStore directly or allocate Array(tracks.enumerated())
+    try assertTrue(browserSrc.contains("public let store: TapeAmpStore"), "TrackListTableView must hold a non-observed TapeAmpStore reference")
+    try assertTrue(!browserSrc.contains("ForEach(Array(tracks.enumerated())"), "TrackListTableView must not allocate Array(tracks.enumerated()) on every render")
+    try assertTrue(!browserSrc.contains("ForEach(Array(entries.enumerated())"), "PlayHistoryView must not allocate Array(entries.enumerated())")
+
+    // 3. Deferred view-lifecycle @Published syncs (zero 'Publishing changes from within view updates')
+    try assertTrue(libWinSrc.contains("DispatchQueue.main.async {\n                session.syncWithStore(store)"), "LibraryWindowView must defer session.syncWithStore")
+    try assertTrue(deckSrc.contains("DispatchQueue.main.async {\n                store.syncSystemAppearanceIfNeeded"), "PlayerDeckRootView must defer syncSystemAppearanceIfNeeded")
+    try assertTrue(sharedSrc.contains("DispatchQueue.main.async { [weak self] in"), "GlobalModalHostRegistry must defer @Published activeOwnerBySlot cleanup")
+}
+
+func testBug7ScrollAnchorStorePersistenceAndInvalidation() throws {
+    var anchorStore = LibraryScrollAnchorStore(maxEntries: 4)
+    let sigDefault = "albums|title:asc||||"
+    let sigYear = "albums|year:desc||||"
+
+    // 1. Save offset + visited album anchor, then restore when returning with unchanged sort/filter
+    anchorStore.saveOffset(2480.5, forKey: "albums", orderSignature: sigDefault)
+    anchorStore.saveAnchorItemID("coldplay||a rush of blood to the head", forKey: "albums", orderSignature: sigDefault)
+
+    guard let restored = anchorStore.anchor(forKey: "albums", expectedOrderSignature: sigDefault) else {
+        throw TestFailure(message: "Expected saved album scroll anchor to be restored")
+    }
+    try assertEqual(restored.offsetFromTop, 2480.5, "Restored vertical scroll offset must match saved offset")
+    try assertEqual(restored.anchorItemID, "coldplay||a rush of blood to the head", "Restored anchor item ID must match clicked album")
+
+    // 2. Sort/filter/query change must invalidate stale anchor cleanly
+    try assertTrue(
+        anchorStore.anchor(forKey: "albums", expectedOrderSignature: sigYear) == nil,
+        "Changing sort/filter signature must invalidate stale scroll anchor"
+    )
+
+    // 3. Independent surfaces (albums, artists, artist-albums, allTracks) coexist without overwriting each other
+    anchorStore.saveOffset(910.0, forKey: "artists", orderSignature: "artists|grid|title:asc")
+    anchorStore.saveOffset(15400.0, forKey: "allTracks", orderSignature: "tracks|title:asc")
+    try assertEqual(anchorStore.anchor(forKey: "artists", expectedOrderSignature: "artists|grid|title:asc")?.offsetFromTop, 910.0, "Artists offset preserved")
+    try assertEqual(anchorStore.anchor(forKey: "allTracks", expectedOrderSignature: "tracks|title:asc")?.offsetFromTop, 15400.0, "AllTracks offset preserved")
+    try assertEqual(anchorStore.anchor(forKey: "albums", expectedOrderSignature: sigDefault)?.offsetFromTop, 2480.5, "Albums offset still preserved")
+
+    // 4. LRU capacity bound evicts oldest surface
+    anchorStore.saveOffset(100, forKey: "k4", orderSignature: "s")
+    anchorStore.saveOffset(200, forKey: "k5", orderSignature: "s")
+    try assertTrue(anchorStore.anchor(forKey: "albums", expectedOrderSignature: sigDefault) == nil, "Oldest entry must be evicted when exceeding maxEntries")
+
+    // 5. Verify ScrollViewPersistenceBridge & selectAlbum(nil) back-step wiring
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let browserSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift"), encoding: .utf8)
+    let sessionSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/SkinEngine/Core/LibrarySessionController.swift"), encoding: .utf8)
+    try assertTrue(browserSrc.contains("public struct ScrollViewPersistenceBridge"), "LibraryBrowserViews must define ScrollViewPersistenceBridge")
+    try assertTrue(browserSrc.contains("scrollKey: \"albums\""), "AlbumWallView must attach ScrollViewPersistenceBridge")
+    try assertTrue(browserSrc.contains("scrollKey: \"artists\""), "ArtistBrowserView must attach ScrollViewPersistenceBridge")
+    try assertTrue(sessionSrc.contains("prev.destination == .albums") && sessionSrc.contains("prev.selectedAlbum == nil"), "selectAlbum(nil) must step back cleanly via goBack()")
+}
+
+func makeSyntheticFLACWithLargeCover(at path: String, coverBytesSize: Int, title: String, artist: String, album: String, year: Int) throws {
+    var file = Data("fLaC".utf8)
+
+    func appendMetadataBlock(type: UInt8, isLast: Bool, body: Data) {
+        let hdrByte: UInt8 = (isLast ? 0x80 : 0x00) | (type & 0x7F)
+        let len = body.count
+        file.append(hdrByte)
+        file.append(UInt8((len >> 16) & 0xFF))
+        file.append(UInt8((len >> 8) & 0xFF))
+        file.append(UInt8(len & 0xFF))
+        file.append(body)
+    }
+
+    func appendU32BE(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8((v >> 24) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8(v & 0xFF))
+    }
+
+    func appendU32LE(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 24) & 0xFF))
+    }
+
+    // Block 0: STREAMINFO (34 bytes, 44.1kHz / 2ch / 16bit / 44100 samples)
+    var streamInfo = Data(count: 34)
+    let sr: UInt64 = 44100
+    let ch: UInt64 = 2
+    let bps: UInt64 = 16
+    let samples: UInt64 = 44100
+    let b12a: UInt64 = (sr & 0x0F) << 4
+    let b12b: UInt64 = ((ch - 1) & 0x07) << 1
+    let b12c: UInt64 = ((bps - 1) >> 4) & 0x01
+    let b13a: UInt64 = ((bps - 1) & 0x0F) << 4
+    let b13b: UInt64 = (samples >> 32) & 0x0F
+    streamInfo[10] = UInt8((sr >> 12) & 0xFF)
+    streamInfo[11] = UInt8((sr >> 4) & 0xFF)
+    streamInfo[12] = UInt8(b12a | b12b | b12c)
+    streamInfo[13] = UInt8(b13a | b13b)
+    streamInfo[14] = UInt8((samples >> 24) & 0xFF)
+    streamInfo[15] = UInt8((samples >> 16) & 0xFF)
+    streamInfo[16] = UInt8((samples >> 8) & 0xFF)
+    streamInfo[17] = UInt8(samples & 0xFF)
+    appendMetadataBlock(type: 0, isLast: false, body: streamInfo)
+
+    // Block 6: PICTURE (>300KB embedded JPEG payload placed BEFORE VORBIS_COMMENT to test large-block skipping!)
+    var pic = Data()
+    appendU32BE(&pic, 3) // Cover (front)
+    let mime = Data("image/jpeg".utf8)
+    appendU32BE(&pic, UInt32(mime.count))
+    pic.append(mime)
+    appendU32BE(&pic, 0) // description len
+    appendU32BE(&pic, 1000) // width
+    appendU32BE(&pic, 1000) // height
+    appendU32BE(&pic, 24) // depth
+    appendU32BE(&pic, 0) // colors
+    var imgPayload = Data(repeating: 0xAA, count: max(64, coverBytesSize))
+    imgPayload[0] = 0xFF; imgPayload[1] = 0xD8; imgPayload[2] = 0xFF // JPEG SOI marker
+    appendU32BE(&pic, UInt32(imgPayload.count))
+    pic.append(imgPayload)
+    appendMetadataBlock(type: 6, isLast: false, body: pic)
+
+    // Block 4: VORBIS_COMMENT placed AFTER the >300KB PICTURE block
+    var vc = Data()
+    let vendor = Data("TapeAmpTest".utf8)
+    appendU32LE(&vc, UInt32(vendor.count))
+    vc.append(vendor)
+    let comments = [
+        "TITLE=\(title)",
+        "ARTIST=\(artist)",
+        "ALBUM=\(album)",
+        "DATE=\(year)"
+    ]
+    appendU32LE(&vc, UInt32(comments.count))
+    for c in comments {
+        let bytes = Data(c.utf8)
+        appendU32LE(&vc, UInt32(bytes.count))
+        vc.append(bytes)
+    }
+    appendMetadataBlock(type: 4, isLast: true, body: vc)
+
+    // Dummy audio sync payload bytes
+    file.append(Data([0xFF, 0xF8, 0x69, 0x00, 0x00, 0x00]))
+    try file.write(to: URL(fileURLWithPath: path))
+}
+
+func testBug8TagEditorLargeFLACCoverLiveSyncAndNoCommaYear() throws {
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_bug8_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let flacPath = tmpDir.appendingPathComponent("everglow.flac").path
+    try makeSyntheticFLACWithLargeCover(
+        at: flacPath,
+        coverBytesSize: 360 * 1024, // 360 KB (> previous 256 KB truncation limit!)
+        title: "Everglow",
+        artist: "Coldplay",
+        album: "A Head Full Of Dreams",
+        year: 2015
+    )
+
+    // 1. Header-only embedded read (`includeArtwork: false`) MUST detect >300KB cover AND parse trailing VORBIS_COMMENT
+    let embedded = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: flacPath, includeArtwork: false)
+    try assertTrue(embedded.hasEmbeddedArtwork, "FLAC with >300KB PICTURE block must report hasEmbeddedArtwork == true")
+    try assertTrue(embedded.artworkData == nil, "includeArtwork == false must skip allocating >300KB cover bytes in RAM")
+    try assertEqual(embedded.title, "Everglow", "VORBIS_COMMENT after large PICTURE block must still be read")
+    try assertEqual(embedded.year, 2015, "Year after large PICTURE block must still be read")
+
+    // 2. BatchTagEngine.hydrateProposals must report effectivelyHasArtwork == true (fixes false '缺封面')
+    let db = try LibraryDatabase(path: tmpDir.appendingPathComponent("bug8.sqlite").path)
+    let artCache = ArtworkCache(diskDirectory: tmpDir.appendingPathComponent("art"))
+    let track = TrackRecord(
+        id: "coldplay-everglow",
+        filePath: flacPath,
+        folderPath: tmpDir.path,
+        title: "Everglow",
+        artist: "Coldplay",
+        album: "A Head Full Of Dreams",
+        year: 2015,
+        format: "FLAC",
+        hasArtwork: true
+    )
+    db.upsertTracksBatch([track])
+    let engine = BatchTagEngine(database: db, artworkCache: artCache)
+    let proposals = engine.hydrateProposals(for: [track])
+    try assertEqual(proposals.count, 1, "Expected 1 hydrated proposal")
+    try assertTrue(proposals[0].hasEmbeddedArtworkOnDisk, "Hydrated proposal must detect >300KB embedded FLAC artwork")
+    try assertTrue(proposals[0].effectivelyHasArtwork, "Hydrated proposal must NOT be falsely counted as missing artwork")
+
+    // 3. Verify Tag Editor live field sync, flush-on-save & no-comma year formatting in source
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let vmSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagEditorViewModel.swift"), encoding: .utf8)
+    let inspectorSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagInspectorPanelView.swift"), encoding: .utf8)
+    let tableSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagTrackTableView.swift"), encoding: .utf8)
+    try assertTrue(vmSrc.contains("public func applyLiveTextInput("), "TagEditorViewModel must expose live keystroke sync")
+    try assertTrue(vmSrc.contains("flushPendingFieldEdits()"), "saveChanges() must flush pending field edits before checking modifiedCount")
+    try assertTrue(inspectorSrc.contains("vm.applyLiveTextInput(newValue, to: field)"), "TagEditorFieldRow must sync edits live into ViewModel")
+    try assertTrue(tableSrc.contains("Text(verbatim: prop.proposedYear > 0 ? String(prop.proposedYear) : \"\")"), "TagTrackTableView must render year without locale thousand-separator commas")
+}
+
+func testBug9CaseInsensitiveAlbumAndArtistNormalization() throws {
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_bug9_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let db = try LibraryDatabase(path: tmpDir.appendingPathComponent("bug9.sqlite").path)
+
+    // NFC vs NFD + case ('Of' vs 'of') + extra whitespace variations for the exact same albums & artist
+    let tracks = [
+        TrackRecord(id: "t1", filePath: "/music/c/1.flac", folderPath: "/music/c", title: "A Head Full Of Dreams", artist: "Coldplay", album: "A Head Full Of Dreams", albumArtist: "Coldplay", year: 2015, trackNumber: 1, format: "FLAC"),
+        TrackRecord(id: "t2", filePath: "/music/c/2.flac", folderPath: "/music/c", title: "Birds", artist: "Coldplay", album: "A Head Full Of Dreams", albumArtist: "Coldplay", year: 2015, trackNumber: 2, format: "FLAC"),
+        TrackRecord(id: "t3", filePath: "/music/c/3.flac", folderPath: "/music/c", title: "Hymn For The Weekend", artist: "coldplay", album: "A Head Full of Dreams", albumArtist: "coldplay", year: 2015, trackNumber: 3, format: "FLAC"),
+        TrackRecord(id: "t4", filePath: "/music/c/4.flac", folderPath: "/music/c", title: "Everglow", artist: "Coldplay ", album: "A  Head  Full  Of  Dreams ", albumArtist: "Coldplay ", year: 2015, trackNumber: 4, format: "FLAC"),
+        TrackRecord(id: "t5", filePath: "/music/r/1.flac", folderPath: "/music/r", title: "Politik", artist: "Coldplay", album: "A Rush Of Blood To The Head", albumArtist: "Coldplay", year: 2002, trackNumber: 1, format: "FLAC"),
+        TrackRecord(id: "t6", filePath: "/music/r/2.flac", folderPath: "/music/r", title: "In My Place", artist: "Coldplay", album: "A Rush of Blood to the Head", albumArtist: "Coldplay", year: 2002, trackNumber: 2, format: "FLAC"),
+        TrackRecord(id: "t7", filePath: "/music/r/3.flac", folderPath: "/music/r", title: "The Scientist", artist: "Coldplay", album: "A Rush of Blood to the Head", albumArtist: "Coldplay", year: 2002, trackNumber: 3, format: "FLAC")
+    ]
+    db.upsertTracksBatch(tracks)
+
+    // 1. Album summaries merge case/whitespace variants into 2 unified albums with majority-frequency display spelling
+    let all = db.fetchAllTracks()
+    let albums = db.buildAlbumSummaries(from: all, sortOrder: .defaultOrder)
+    try assertEqual(albums.count, 2, "Case/whitespace variants must merge into exactly 2 AlbumSummary records")
+
+    guard let dreams = albums.first(where: { LibraryTextNormalizer.groupingKey($0.album) == "a head full of dreams" }),
+          let rush = albums.first(where: { LibraryTextNormalizer.groupingKey($0.album) == "a rush of blood to the head" }) else {
+        throw TestFailure(message: "Missing expected merged albums")
+    }
+    try assertEqual(dreams.album, "A Head Full Of Dreams", "Majority-frequency spelling should win for A Head Full Of Dreams")
+    try assertEqual(dreams.albumArtist, "Coldplay", "Majority-frequency artist spelling should win")
+    try assertEqual(dreams.trackCount, 4, "Merged album must include all 4 tracks across case/whitespace variants")
+    try assertEqual(rush.album, "A Rush of Blood to the Head", "Majority-frequency spelling should win for A Rush of Blood to the Head")
+    try assertEqual(rush.trackCount, 3, "Merged album must include all 3 tracks")
+
+    // 2. Clicking into album / artist fetches ALL merged tracks regardless of raw case variant
+    let dreamsTracks = db.fetchTracks(album: dreams.album, albumArtist: dreams.albumArtist)
+    try assertEqual(dreamsTracks.count, 4, "fetchTracks(album:albumArtist:) must return all 4 merged tracks")
+    let rushTracks = db.fetchTracks(album: rush.album, albumArtist: rush.albumArtist)
+    try assertEqual(rushTracks.count, 3, "fetchTracks(album:albumArtist:) must return all 3 merged tracks")
+
+    // 3. AlbumSummary.matches(track:) matches every case/whitespace variant
+    for t in tracks.prefix(4) {
+        try assertTrue(dreams.matches(track: t), "Merged AlbumSummary.matches(track:) must match '\(t.album)' / '\(t.artist)'")
+    }
+
+    // 4. Artist summaries & sidebar stats reflect normalized unified counts
+    let artists = db.buildArtistSummaries(from: all)
+    try assertEqual(artists.count, 1, "Case/whitespace artist variants must merge into 1 ArtistSummary")
+    try assertEqual(artists[0].name, "Coldplay", "Majority artist spelling should win")
+    try assertEqual(artists[0].albumCount, 2, "Merged artist must report 2 distinct normalized albums")
+    try assertEqual(artists[0].trackCount, 7, "Merged artist must report all 7 tracks")
+    try assertEqual(db.fetchTracks(forArtist: artists[0].name).count, 7, "fetchTracks(forArtist:) must return all 7 merged tracks")
+
+    let stats = db.fetchStats()
+    try assertEqual(stats.totalAlbums, 2, "fetchStats().totalAlbums must match merged album count")
+    try assertEqual(stats.totalArtists, 1, "fetchStats().totalArtists must match merged artist count")
+
+    // 5. Split-album Tag Editor analyzer still flags raw tag inconsistencies for optional user cleanup
+    let anomalies = AlbumConsistencyAnalyzer.analyze(proposals: tracks.map(BatchTagProposal.init))
+    try assertTrue(!anomalies.isEmpty, "AlbumConsistencyAnalyzer must still flag raw casing inconsistencies inside Tag Editor")
+}
+
+func testBug10QueueInteractionFormattingAndBug13MujiPullCordGuard() throws {
+    // 1. Bug #10: 4-digit queue index renders cleanly without commas
+    try assertEqual(PlayQueueRowHelper.formatTrackIndex(zeroBasedIndex: 0), "1", "Index 0 -> '1'")
+    try assertEqual(PlayQueueRowHelper.formatTrackIndex(zeroBasedIndex: 6783), "6784", "Index 6783 -> '6784' (no comma)")
+    try assertEqual(PlayQueueRowHelper.formatTrackIndex(zeroBasedIndex: 9999), "10000", "Index 9999 -> '10000' (no comma)")
+
+    // 2. Bug #10: Single-click selects, double-click within interval plays (zero single-click lag)
+    var tracker = PlayQueueRowHelper.DoubleClickTracker()
+    try assertEqual(tracker.registerTap(itemID: "42", at: 10.0, doubleClickInterval: 0.45), .singleClickSelect, "First click selects only")
+    try assertEqual(tracker.registerTap(itemID: "42", at: 10.25, doubleClickInterval: 0.45), .doubleClickPlay, "Second click within interval plays")
+    try assertEqual(tracker.registerTap(itemID: "42", at: 10.35, doubleClickInterval: 0.45), .singleClickSelect, "Third rapid click starts fresh pair")
+    try assertEqual(tracker.registerTap(itemID: "43", at: 10.45, doubleClickInterval: 0.45), .singleClickSelect, "Clicking another row selects it")
+    try assertEqual(tracker.registerTap(itemID: "43", at: 11.20, doubleClickInterval: 0.45), .singleClickSelect, "Click after doubleClickInterval selects only")
+
+    // 3. Bug #10 & #13 source invariants
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let queueSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
+    try assertTrue(queueSrc.contains("PlayQueueRowHelper.formatTrackIndex(zeroBasedIndex: index)"), "PlayQueueRowView must format index via PlayQueueRowHelper")
+    try assertTrue(queueSrc.contains("doubleClickInterval: NSEvent.doubleClickInterval"), "PlayQueueRowView must detect double-click via NSEvent.doubleClickInterval")
+    try assertTrue(queueSrc.contains("if isCoverHovered"), "PlayQueueRowView must show hover play button on cover thumbnail")
+    try assertTrue(!queueSrc.contains(".onTapGesture(count: 2)"), "PlayQueueRowView must never stack .onTapGesture(count: 2)")
+
+    let cdPrimSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/CDShared/CDDiscRenderPrimitives.swift"), encoding: .utf8)
+    try assertTrue(cdPrimSrc.contains("minimumWindowServerHitAlpha: CGFloat = 0.08"), "MUJI pull cord must enforce alpha >= 0.08 above WindowServer click-through threshold")
+    try assertTrue(cdPrimSrc.contains("public override func draw(_ dirtyRect: NSRect)"), "CDMujiPullCordNSView must paint opaque-enough capsule hit backing")
+    try assertTrue(cdPrimSrc.contains("public override func hitTest(_ point: NSPoint)"), "CDMujiPullCordNSView hitTest must align strictly with painted capsule")
+}
+
+func testPhase1DesignCopyMultiSelectIPodAndWalkmanFSMGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
+    }
+
+    // 1. #1/#2/#3: Unified copy, no internal jargon, no redundant NAS button in Companion Queue empty state
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(!lyricsSrc.contains("临时播放不改动曲库"), "Companion queue must not expose internal jargon")
+    if let qStart = lyricsSrc.range(of: "if store.playQueue.isEmpty {"),
+       let qEnd = lyricsSrc.range(of: "} else {", range: qStart.upperBound..<lyricsSrc.endIndex) {
+        let emptyBlock = String(lyricsSrc[qStart.lowerBound..<qEnd.lowerBound])
+        try assertTrue(!emptyBlock.contains("连接 NAS"), "Companion queue empty state must not expose redundant NAS button")
+        try assertTrue(emptyBlock.contains("添加本地音乐…") && emptyBlock.contains("打开曲库"), "Companion queue empty state must converge on Add Local Music + Open Library")
+    } else {
+        throw TestFailure(message: "Could not locate queueListBody empty state in LyricsAndPluginsViews.swift")
+    }
+    try assertTrue(lyricsSrc.contains("queueMicroFooter"), "PlayQueueDrawerView must include compact playback-mode micro footer")
+
+    let ipodClassicSrc = try readSource("Sources/TapeAmpApp/Skins/IPodClassic/IPodClassicDeckView.swift")
+    try assertTrue(!ipodClassicSrc.contains("请从曲库选歌"), "iPod Classic empty prompt must align with drop-or-library flow")
+    try assertTrue(ipodClassicSrc.contains("case repeatMode"), "iPod Classic Click Wheel menu must include repeatMode")
+
+    let ipodNanoSrc = try readSource("Sources/TapeAmpApp/Skins/IPodNano/IPodNanoDeckView.swift")
+    try assertTrue(!ipodNanoSrc.contains("请从曲库选歌"), "iPod Nano empty prompt must align with drop-or-library flow")
+    try assertTrue(ipodNanoSrc.contains("case repeatMode"), "iPod Nano Click Wheel menu must include repeatMode")
+
+    // 2. #11: Zero '裸机' jargon across TapeAmpApp UI sources
+    let matSrc = try readSource("Sources/TapeAmpApp/Theme/HardwareMaterialKit.swift")
+    let headlessSrc = try readSource("Sources/TapeAmpApp/SkinEngine/Primitives/HeadlessControls.swift")
+    try assertTrue(!matSrc.contains("裸机") && matSrc.contains("\"收起\"") && matSrc.contains("\"侧栏\""), "HardwareMaterialKit must replace 裸机 with unified 侧栏/收起 copy")
+    try assertTrue(!headlessSrc.contains("裸机") && headlessSrc.contains("收起侧栏"), "HeadlessControls must unify to 侧栏 terminology")
+
+    // 3. #5: Native macOS multi-select (no floating dark bar, header pill, batch context menu & drag payload, batch SQLite helpers)
+    let libWinSrc = try readSource("Sources/TapeAmpApp/Views/LibraryWindowView.swift")
+    let browserSrc = try readSource("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift")
+    try assertTrue(!libWinSrc.contains("floatingBatchActionBar"), "LibraryWindowView must remove the floating dark multi-select bar")
+    try assertTrue(libWinSrc.contains("LibraryHeaderSelectionPill"), "LibraryWindowView must display palette-adaptive header selection pill")
+    try assertTrue(libWinSrc.contains("LibraryPlaylistSidebarDropRow"), "LibraryWindowView must support dragging tracks onto custom playlists")
+    try assertTrue(browserSrc.contains("TrackRowContextMenuContent"), "LibraryBrowserViews must provide unified batch TrackRowContextMenuContent")
+    try assertTrue(browserSrc.contains("TrackDragPayload"), "LibraryBrowserViews must support multi-track drag payloads")
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("tapeamp_p1_batch_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let db = try LibraryDatabase(path: tmpDir.appendingPathComponent("p1.sqlite").path)
+    let t1 = TrackRecord(id: "local:/tmp/p1_a.flac", originType: .local, sourceId: "adhoc", sourceLabel: "临时播放", filePath: "/tmp/p1_a.flac", folderPath: "/tmp", title: "Track A", artist: "Artist", album: "Album", duration: 180, sampleRate: 44100, bitDepth: 16, channels: 2, format: "FLAC")
+    let t2 = TrackRecord(id: "local:/tmp/p1_b.flac", originType: .local, sourceId: "adhoc", sourceLabel: "临时播放", filePath: "/tmp/p1_b.flac", folderPath: "/tmp", title: "Track B", artist: "Artist", album: "Album", duration: 190, sampleRate: 44100, bitDepth: 16, channels: 2, format: "FLAC")
+    db.ensureTracksIndexedForCommit([t1, t2])
+    db.setFavorites(true, forTrackIds: [t1.id, t2.id])
+    try assertEqual(db.fetchTrack(id: t1.id)?.isFavorite, true, "Batch setFavorites must mark t1 favorite")
+    try assertEqual(db.fetchTrack(id: t2.id)?.isFavorite, true, "Batch setFavorites must mark t2 favorite")
+    let pl = db.createPlaylist(name: "Phase 1 Mix")
+    db.addTracks([t1.id, t2.id], toPlaylist: pl.id)
+    try assertEqual(db.fetchPlaylistTracks(playlistId: pl.id).count, 2, "Playlist must contain both tracks")
+    db.removeTracks([t1.id], fromPlaylist: pl.id)
+    let remaining = db.fetchPlaylistTracks(playlistId: pl.id)
+    try assertEqual(remaining.count, 1, "Batch removeTracks must remove only targeted track from playlist")
+    try assertEqual(remaining.first?.id, t2.id, "Remaining playlist track must be t2")
+
+    // 4. #8-UX: Tag Editor polished copy & auto-dismissing info banner
+    try assertEqual(MultiSelectTagResolver.mixedPlaceholder, "保持原值", "Mixed field placeholder must avoid angle-bracket code aesthetics")
+    let inspectorSrc = try readSource("Sources/TapeAmpApp/Views/TagEditor/TagInspectorPanelView.swift")
+    try assertTrue(!inspectorSrc.contains("输入 <keep>"), "TagInspectorPanelView must not expose <keep> syntax in subtitle")
+    let tagVMSrc = try readSource("Sources/TapeAmpApp/Views/TagEditor/TagEditorViewModel.swift")
+    try assertTrue(tagVMSrc.contains("bannerDismissTask"), "TagEditorViewModel must auto-dismiss non-error info banners")
+
+    // 5. #15: Walkman Option A pure-local eject FSM (never jumps to library, stops immediately, closes on play)
+    let walkmanSrc = try readSource("Sources/TapeAmpApp/Skins/Walkman/WalkmanHDPlateView.swift")
+    try assertTrue(walkmanSrc.contains("enum WalkmanDoorState"), "WalkmanHDPlateView must model cassette door with explicit WalkmanDoorState FSM")
+    try assertTrue(!walkmanSrc.contains("openLibrary("), "WalkmanHDPlateView eject Option A must stay local on deck and never force-open Library")
+    try assertTrue(walkmanSrc.contains("doorChoreographyTask"), "WalkmanHDPlateView must use single cancellable choreography task")
+}
+
+func testPhase2CassetteRackWalkmanPlatesAndFollowupBugsGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
+    }
+
+    // 1. Follow-up Bug B: A-Z section rows MUST use globally unique section.startIndex..<(section.startIndex + count) IDs (never colliding 0..<count!)
+    let browserSrc = try readSource("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift")
+    try assertTrue(!browserSrc.contains("ForEach(section.items.indices, id: \\.self)"), "A-Z TrackListTableView must NOT use colliding local 0..<count section indices as ForEach IDs")
+    try assertTrue(browserSrc.contains("ForEach(section.startIndex..<(section.startIndex + section.items.count), id: \\.self)"), "A-Z TrackListTableView must use globally unique section.startIndex range IDs")
+
+    // 2. Follow-up Bug A: Companion Queue must auto-scroll to active playing track on queueIndex/track change & return from Library
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    try assertTrue(lyricsSrc.contains("ScrollViewReader { scrollProxy in"), "PlayQueueDrawerView must wrap queue ScrollView in ScrollViewReader")
+    try assertTrue(lyricsSrc.contains("scrollToActiveQueueTrack("), "PlayQueueDrawerView must auto-scroll to active track on change and window focus")
+    try assertTrue(lyricsSrc.contains("NSWindow.didBecomeKeyNotification"), "PlayQueueDrawerView must resync scroll anchor when returning from Library window")
+
+    // 3. Phase 2 #16: Authentic 0-Hz Norelco Cassette Cases + 90-degree anti-wrap Spines + continuous shelf rail
+    try assertTrue(browserSrc.contains("aspectRatio(0.70, contentMode: .fit)"), "CassetteCaseAlbumCardView must render portrait Norelco cassette case silhouette")
+    try assertTrue(browserSrc.contains("SIDE A"), "CassetteCaseAlbumCardView must render authentic acrylic hinge spine markings")
+    try assertTrue(browserSrc.contains(".rotationEffect(.degrees(90))"), "CassetteSpineAlbumCardView must use 90-degree rotated single-line spine text to prevent mid-word English wrapping")
+
+    // 4. Phase 2 #14: Classic 1979 TPS-L2 Walkman v2 plates (720x876) & pixel-locked manifest layout
+    let manifestSrc = try readSource("Sources/TapeAmpApp/Skins/Walkman/WalkmanSkinManifest.swift")
+    try assertTrue(manifestSrc.contains("720.0 / 876.0"), "WalkmanHDPlateLayout must match 1979 TPS-L2 720x876 Walkman plates")
+    let dayURL = root.appendingPathComponent("Assets/Skins/skin_walkman_day_shell.png")
+    let nightURL = root.appendingPathComponent("Assets/Skins/skin_walkman_night_shell.png")
+    guard let dSrc = CGImageSourceCreateWithURL(dayURL as CFURL, nil),
+          let dImg = CGImageSourceCreateImageAtIndex(dSrc, 0, nil),
+          let nSrc = CGImageSourceCreateWithURL(nightURL as CFURL, nil),
+          let nImg = CGImageSourceCreateImageAtIndex(nSrc, 0, nil) else {
+        throw TestFailure(message: "Failed to load new Walkman Day/Night HD plates")
+    }
+    try assertEqual(dImg.width, 720, "Walkman Day plate width must be 720px")
+    try assertEqual(dImg.height, 876, "Walkman Day plate height must be 876px")
+    try assertEqual(nImg.width, dImg.width, "Walkman Night plate width must pixel-lock to Day plate")
+    try assertEqual(nImg.height, dImg.height, "Walkman Night plate height must pixel-lock to Day plate")
+
+    // 5. Walkman v2 tactile mechanical press, Play/EQ latching & 0-Hz rotating knurled thumbwheel guard
+    let walkmanSrc = try readSource("Sources/TapeAmpApp/Skins/Walkman/WalkmanHDPlateView.swift")
+    try assertTrue(walkmanSrc.contains("private final class WalkmanPlateSliceCache"), "Walkman must crop keycap sprites & top plunger cutout cleanly from HD plates")
+    try assertTrue(walkmanSrc.contains("private struct WalkmanTactileKeyButton: View"), "Walkman must provide physical press-travel & latching mechanical key buttons")
+    try assertTrue(walkmanSrc.contains("private struct WalkmanKnurledThumbwheelView: View, Animatable"), "Walkman must provide 0-Hz Animatable rotating knurled volume thumbwheel")
+    try assertTrue(manifestSrc.contains("public var volumeWheelRect"), "WalkmanHDPlateLayout must expose calibrated volumeWheelRect")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

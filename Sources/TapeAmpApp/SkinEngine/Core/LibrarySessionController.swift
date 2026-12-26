@@ -144,7 +144,11 @@ public final class LibrarySessionController: ObservableObject {
     @Published public var selectedArtist: ArtistSummary? = nil
     @Published public var selectedArtistTab: ArtistDetailTab = .tracks
     @Published public var selectedArtistAlbum: AlbumSummary? = nil
+    @Published public private(set) var lastVisitedAlbumID: String? = nil
     @Published public private(set) var lastVisitedArtistID: String? = nil
+
+    // Non-published scroll-anchor store: mutating scroll offsets during scrolling NEVER triggers SwiftUI view updates (0 Hz overhead).
+    private var scrollAnchorStore = LibraryScrollAnchorStore(maxEntries: 64)
     @Published public var artistIndexLayoutMode: ArtistIndexLayoutMode = {
         let raw = UserDefaults.standard.string(forKey: "com.tapeamp.artistIndexLayoutMode")
         return raw.flatMap(ArtistIndexLayoutMode.init(rawValue:)) ?? .grid
@@ -230,12 +234,54 @@ public final class LibrarySessionController: ObservableObject {
     public var loadedArtistAlbumTracks: [TrackRecord] {
         guard let album = selectedArtistAlbum else { return [] }
         return loadedArtistTracks
-            .filter { $0.album == album.album && $0.effectiveAlbumArtist == album.albumArtist }
+            .filter { album.matches(track: $0) }
             .sorted { a, b in
                 if a.discNumber != b.discNumber { return a.discNumber < b.discNumber }
                 if a.trackNumber != b.trackNumber { return a.trackNumber < b.trackNumber }
                 return a.title < b.title
             }
+    }
+
+    // MARK: - Scroll Anchor Persistence (Zero-Overhead, Order-Signature Guarded)
+
+    public func albumScrollOrderSignature(for store: TapeAmpStore) -> String {
+        let sort = store.appliedSortSpec(for: .albums).signature
+        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mode = store.activeSkin == .cassetteDeck ? store.cassetteRackViewMode.rawValue : store.activeSkin.rawValue
+        return "\(mode)|\(sort)|\(store.libraryFilter.genre ?? "")|\(store.libraryFilter.sourceScope)|\(store.libraryFilter.specFilter.rawValue)|\(q)"
+    }
+
+    public func artistScrollOrderSignature(for store: TapeAmpStore) -> String {
+        let sort = store.appliedSortSpec(for: .artists).signature
+        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(artistIndexLayoutMode.rawValue)|\(sort)|\(store.libraryFilter.genre ?? "")|\(store.libraryFilter.sourceScope)|\(store.libraryFilter.specFilter.rawValue)|\(q)"
+    }
+
+    public func artistAlbumsScrollOrderSignature(for store: TapeAmpStore, artistID: String) -> String {
+        let sort = store.appliedSortSpec(for: .artistAlbums).signature
+        return "\(artistID)|\(artistAlbumLayoutMode.rawValue)|\(sort)"
+    }
+
+    public func allTracksScrollOrderSignature(for store: TapeAmpStore) -> String {
+        let sort = store.appliedSortSpec(for: .tracks).signature
+        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(sort)|\(store.libraryFilter.genre ?? "")|\(store.libraryFilter.sourceScope)|\(store.libraryFilter.specFilter.rawValue)|\(q)"
+    }
+
+    public func saveScrollOffset(_ offsetFromTop: CGFloat, forKey key: String, orderSignature: String) {
+        scrollAnchorStore.saveOffset(Double(offsetFromTop), forKey: key, orderSignature: orderSignature)
+    }
+
+    public func saveScrollAnchorItemID(_ itemID: String?, forKey key: String, orderSignature: String) {
+        scrollAnchorStore.saveAnchorItemID(itemID, forKey: key, orderSignature: orderSignature)
+    }
+
+    public func savedScrollAnchor(forKey key: String, orderSignature: String) -> LibraryScrollAnchor? {
+        scrollAnchorStore.anchor(forKey: key, expectedOrderSignature: orderSignature)
+    }
+
+    public func clearScrollAnchor(forKey key: String) {
+        scrollAnchorStore.clear(forKey: key)
     }
 
     public var activeLocalFolderPath: String? {
@@ -320,6 +366,7 @@ public final class LibrarySessionController: ObservableObject {
         // Restore album drill-down (`.albums`)
         selectedAlbum = route.selectedAlbum
         if let album = route.selectedAlbum {
+            lastVisitedAlbumID = album.id
             if prevAlbumID != album.id || loadedAlbumTracks.isEmpty {
                 loadedAlbumTracks = []
                 loadedAlbumRevision &+= 1
@@ -694,6 +741,22 @@ public final class LibrarySessionController: ObservableObject {
     }
 
     public func selectAlbum(_ album: AlbumSummary?) {
+        if album == nil,
+           selectedAlbum != nil,
+           navHistory.canGoBack,
+           navHistory.cursor > 0,
+           let prev = navHistory.entries[safe: navHistory.cursor - 1],
+           prev.destination == .albums,
+           prev.selectedAlbum == nil {
+            goBack()
+            return
+        }
+        if let album {
+            lastVisitedAlbumID = album.id
+            if let store {
+                saveScrollAnchorItemID(album.id, forKey: "albums", orderSignature: albumScrollOrderSignature(for: store))
+            }
+        }
         selectedAlbum = album
         selectedArtist = nil
         selectedArtistAlbum = nil
@@ -743,6 +806,9 @@ public final class LibrarySessionController: ObservableObject {
         let sameArtist = (artist != nil && selectedArtist?.id == artist?.id)
         if let artist {
             lastVisitedArtistID = artist.id
+            if let store {
+                saveScrollAnchorItemID(artist.id, forKey: "artists", orderSignature: artistScrollOrderSignature(for: store))
+            }
         }
         selectedArtist = artist
         selectedAlbum = nil
@@ -848,7 +914,14 @@ public final class LibrarySessionController: ObservableObject {
 
     /// Opens an independent Album Detail page inside the Artist view (0 extra SQL queries, instant `<` return).
     public func openArtistAlbum(_ album: AlbumSummary) {
-        guard selectedArtist != nil else { return }
+        guard let artist = selectedArtist else { return }
+        if let store {
+            saveScrollAnchorItemID(
+                album.id,
+                forKey: "artist-albums-\(artist.id)",
+                orderSignature: artistAlbumsScrollOrderSignature(for: store, artistID: artist.id)
+            )
+        }
         selectedArtistTab = .albums
         selectedArtistAlbum = album
         recordCurrentRoute()
@@ -889,8 +962,10 @@ public final class LibrarySessionController: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? trimmed
 
-        let target = store.artists.first(where: { $0.name == trimmed })
-            ?? store.artists.first(where: { $0.name == primaryName })
+        let trimmedKey = LibraryTextNormalizer.groupingKey(trimmed)
+        let primaryKey = LibraryTextNormalizer.groupingKey(primaryName)
+        let target = store.artists.first(where: { LibraryTextNormalizer.groupingKey($0.name) == trimmedKey })
+            ?? store.artists.first(where: { LibraryTextNormalizer.groupingKey($0.name) == primaryKey })
             ?? ArtistSummary(name: primaryName, trackCount: 0, albumCount: 0, sampleArtworkKey: "")
 
         lastDestination = .artists

@@ -15,10 +15,16 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
     public var onDevicesChanged: (@Sendable ([AudioOutputDevice]) -> Void)?
     /// Fired immediately when active USB DAC disconnects or 3.5mm headphones are unplugged.
     public var onActiveDeviceUnplugged: (@Sendable (String) -> Void)?
+    /// Fired when the active device keeps the same UID but receives a new CoreAudio `AudioDeviceID`
+    /// (e.g. Bluetooth A2DP / DisplayPort hotplug reset) so playback can rebind without pausing.
+    public var onActiveDeviceReset: (@Sendable (AudioOutputDevice) -> Void)?
+    /// Fired when `coreaudiod` restarts (`kAudioHardwarePropertyServiceRestarted`).
+    public var onAudioServiceRestarted: (@Sendable () -> Void)?
     /// Fired whenever macOS system/hardware volume changes externally (keyboard F11/F12, Control Center, AirPods).
     public var onHardwareVolumeChanged: (@Sendable (Float) -> Void)?
 
     private var monitoredDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var monitoredDeviceUID: String?
     private var lastKnownJackConnected: UInt32?
     private var systemListenersInstalled = false
 
@@ -175,13 +181,20 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
     }
 
     public func setMonitoredActiveDevice(_ devID: AudioDeviceID) {
+        let resolvedUID = (devID != kAudioObjectUnknown)
+            ? getStringProperty(devID, selector: kAudioDevicePropertyDeviceUID)
+            : nil
         lock.lock()
         let prev = monitoredDeviceID
         if prev == devID {
+            if let resolvedUID, monitoredDeviceUID == nil {
+                monitoredDeviceUID = resolvedUID
+            }
             lock.unlock()
             return
         }
         monitoredDeviceID = devID
+        monitoredDeviceUID = resolvedUID
         lock.unlock()
 
         if prev != kAudioObjectUnknown {
@@ -213,9 +226,18 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             let list = self.listOutputDevices()
             self.lock.lock()
             let active = self.monitoredDeviceID
+            let activeUID = self.monitoredDeviceUID
             self.lock.unlock()
             if active != kAudioObjectUnknown && !list.contains(where: { $0.id == active }) {
-                self.onActiveDeviceUnplugged?("音频设备已断开，已自动暂停防止爆音")
+                // Only treat the active device as unplugged if NEITHER its AudioDeviceID NOR its UID remains.
+                // A DisplayPort monitor hotplugging or Bluetooth re-enumerating under a new AudioDeviceID
+                // must never falsely pause playback!
+                if let uid = activeUID, let rebound = list.first(where: { $0.uid == uid }) {
+                    self.setMonitoredActiveDevice(rebound.id)
+                    self.onActiveDeviceReset?(rebound)
+                } else {
+                    self.onActiveDeviceUnplugged?("音频设备已断开，已自动暂停防止爆音")
+                }
             }
             self.onDevicesChanged?(list)
         }
@@ -229,6 +251,18 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
             guard let self else { return }
             let list = self.listOutputDevices()
             self.onDevicesChanged?(list)
+        }
+
+        var serviceRestartAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &serviceRestartAddr, queue) { [weak self] _, _ in
+            guard let self else { return }
+            let list = self.listOutputDevices()
+            self.onDevicesChanged?(list)
+            self.onAudioServiceRestarted?()
         }
     }
 
@@ -267,7 +301,16 @@ public final class CoreAudioDeviceManager: @unchecked Sendable {
                 var size = UInt32(MemoryLayout<UInt32>.size)
                 var a = aliveAddr
                 if AudioObjectGetPropertyData(devID, &a, 0, nil, &size, &alive) != noErr || alive == 0 {
-                    self.onActiveDeviceUnplugged?("外置音频设备已拔出，已自动暂停")
+                    // Verify the same UID didn't immediately re-enumerate under a fresh AudioDeviceID
+                    self.lock.lock()
+                    let uid = self.monitoredDeviceUID
+                    self.lock.unlock()
+                    if let uid, let rebound = self.device(withUID: uid), rebound.id != devID {
+                        self.setMonitoredActiveDevice(rebound.id)
+                        self.onActiveDeviceReset?(rebound)
+                    } else {
+                        self.onActiveDeviceUnplugged?("外置音频设备已拔出，已自动暂停")
+                    }
                 }
             }
         }

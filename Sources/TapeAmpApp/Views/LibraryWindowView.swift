@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import TapeAmpAudio
 import TapeAmpSources
 import TapeAmpLibrary
@@ -102,6 +103,13 @@ public struct LibraryWindowView: View {
         session.visibleTracks
     }
 
+    private var activeCustomPlaylistID: String? {
+        if case .playlist(let pid) = store.destination {
+            return pid
+        }
+        return nil
+    }
+
     @ViewBuilder
     private var mainWindowBackdrop: some View {
         if presentation == .attachedHardwareWing {
@@ -170,17 +178,10 @@ public struct LibraryWindowView: View {
                             genreAndFocusStrip
                         }
 
-                        ZStack(alignment: .bottom) {
-                            LayoutIsolationBarrier {
-                                centerContentView
-                            }
-                            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-
-                            if store.selectedTrackIDs.count >= 2 {
-                                floatingBatchActionBar
-                                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                            }
+                        LayoutIsolationBarrier {
+                            centerContentView
                         }
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                         .clipped()
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -231,10 +232,14 @@ public struct LibraryWindowView: View {
             )
         )
         .onAppear {
-            session.syncWithStore(store)
+            DispatchQueue.main.async {
+                session.syncWithStore(store)
+            }
         }
         .onChange(of: sessionSyncKey) { _, _ in
-            session.syncWithStore(store)
+            DispatchQueue.main.async {
+                session.syncWithStore(store)
+            }
         }
         .onChange(of: store.searchFocusToken) { _, _ in
             if !(presentation == .modernMainWindow && store.showImmersiveView) {
@@ -283,7 +288,7 @@ public struct LibraryWindowView: View {
         }
     }
 
-    // MARK: - Window-Local Keyboard Shortcuts (Return, Esc; global ⌘F/⌘⇧T/⌘⇧M/⌘L owned by NSMenu)
+    // MARK: - Window-Local Keyboard Shortcuts (Return, Esc, ⌘I, ⌘A, ⌫ in custom playlist)
 
     private var keyboardShortcutsLayer: some View {
         Group {
@@ -331,16 +336,72 @@ public struct LibraryWindowView: View {
 
             Button("") {
                 if !isSearchFocused
+                    && !(NSApp.keyWindow?.firstResponder is NSTextView)
                     && !showSkinPopover
                     && !showSortPopover
                     && !store.showFilterPopover
                     && !store.showSkinPopover
                     && !store.isSkinTransitionInputGuarded
                     && !(presentation == .modernMainWindow && store.showImmersiveView) {
-                    _ = store.playSingleSelectedTrackIfAny(in: currentVisibleTracks)
+                    _ = store.playSelectedTracksIfAny(in: currentVisibleTracks)
                 }
             }
             .keyboardShortcut(.return, modifiers: [])
+
+            Button("") {
+                if !showSkinPopover
+                    && !showSortPopover
+                    && !store.showFilterPopover
+                    && !store.showSkinPopover
+                    && !store.isSkinTransitionInputGuarded
+                    && !(presentation == .modernMainWindow && store.showImmersiveView)
+                    && !store.selectedTrackIDs.isEmpty {
+                    let ordered = session.selectedTracksInVisibleOrder()
+                    if !ordered.isEmpty {
+                        store.openTagEditor(for: ordered)
+                    } else {
+                        store.openTagEditor(trackIDs: Array(store.selectedTrackIDs))
+                    }
+                }
+            }
+            .keyboardShortcut("i", modifiers: .command)
+
+            if !isSearchFocused {
+                Button("") {
+                    if NSApp.keyWindow?.firstResponder is NSTextView {
+                        NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                    } else if !showSkinPopover
+                        && !showSortPopover
+                        && !store.showFilterPopover
+                        && !store.showSkinPopover
+                        && !store.isSkinTransitionInputGuarded
+                        && !(presentation == .modernMainWindow && store.showImmersiveView) {
+                        let visible = currentVisibleTracks
+                        if !visible.isEmpty {
+                            store.selectedTrackIDs = Set(visible.map(\.id))
+                            store.lastSelectedTrackID = visible.first?.id
+                        }
+                    }
+                }
+                .keyboardShortcut("a", modifiers: .command)
+            }
+
+            if activeCustomPlaylistID != nil && !isSearchFocused {
+                Button("") {
+                    if let pid = activeCustomPlaylistID,
+                       !(NSApp.keyWindow?.firstResponder is NSTextView),
+                       !showSkinPopover,
+                       !showSortPopover,
+                       !store.showFilterPopover,
+                       !store.showSkinPopover,
+                       !store.isSkinTransitionInputGuarded,
+                       !(presentation == .modernMainWindow && store.showImmersiveView),
+                       !store.selectedTrackIDs.isEmpty {
+                        store.removeTracks(Array(store.selectedTrackIDs), fromPlaylist: pid)
+                    }
+                }
+                .keyboardShortcut(.delete, modifiers: [])
+            }
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -519,16 +580,17 @@ public struct LibraryWindowView: View {
                         .padding(.bottom, 3)
 
                         ForEach(store.playlists) { pl in
-                            sidebarRow(pl.name, icon: "music.note", dest: .playlist(pl.id), badge: "\(pl.trackCount)")
-                                .contextMenu {
-                                    Button("重命名歌单…") {
-                                        session.openRenamePlaylist(pl)
-                                    }
-                                    Divider()
-                                    Button("删除歌单", role: .destructive) {
-                                        session.deletePlaylist(id: pl.id)
-                                    }
+                            LibraryPlaylistSidebarDropRow(
+                                playlist: pl,
+                                active: store.destination == .playlist(pl.id),
+                                palette: palette,
+                                onSelect: { session.selectDestination(.playlist(pl.id)) },
+                                onRename: { session.openRenamePlaylist(pl) },
+                                onDelete: { session.deletePlaylist(id: pl.id) },
+                                onDropTrackIDs: { ids in
+                                    store.addTracks(ids, toPlaylist: pl)
                                 }
+                            )
                         }
                         ForEach(store.smartPlaylists) { sp in
                             sidebarRow(sp.name, icon: "sparkles", dest: .smartPlaylist(sp.id), iconColor: Color(hex: "#f59e0b"))
@@ -691,6 +753,12 @@ public struct LibraryWindowView: View {
                     .fixedSize()
             }
 
+            LibraryHeaderSelectionPill(
+                selection: store.selection,
+                palette: palette,
+                onClearSelection: { store.clearTrackSelection() }
+            )
+
             Spacer()
 
             // Minimalist Filter Icon (Apple Music / Audirvana style — pure audio spec & optional NAS scope, zero clutter!)
@@ -807,7 +875,7 @@ public struct LibraryWindowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("切换极简迷你模式 (⌘⇧M)")
+                .help("切换迷你模式 (⌘⇧M)")
             } else if presentation == .hardwareStandalone {
                 Button(action: {
                     store.onFocusPlayerWindow?()
@@ -1051,7 +1119,10 @@ public struct LibraryWindowView: View {
                     onSortColumn: { field in
                         store.setSortField(field, for: .tracks)
                     },
-                    renderGeneration: session.trackListRenderGeneration
+                    renderGeneration: session.trackListRenderGeneration,
+                    session: session,
+                    scrollKey: "allTracks",
+                    scrollOrderSignature: session.allTracksScrollOrderSignature(for: store)
                 )
             }
         case .albums:
@@ -1164,61 +1235,110 @@ public struct LibraryWindowView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Progressive Multi-Select Floating Bar (>= 2 tracks selected)
+}
 
-    private var floatingBatchActionBar: some View {
-        HStack(spacing: 10) {
-            Text("已选 \(store.selectedTrackIDs.count) 首")
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                .foregroundColor(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(palette.accent)
-                .cornerRadius(6)
+/// Isolated leaf view observing ONLY `TrackSelectionStore` so multi-selecting rows
+/// in a 6,790+ track library NEVER triggers `LibraryWindowView.body` invalidation.
+private struct LibraryHeaderSelectionPill: View {
+    @ObservedObject var selection: TrackSelectionStore
+    let palette: SkinPalette
+    let onClearSelection: () -> Void
 
-            Text("批量播放、归入歌单或编辑元信息")
-                .font(.system(size: 12))
-                .foregroundColor(.white.opacity(0.78))
-                .lineLimit(1)
+    var body: some View {
+        let count = selection.selectedTrackIDs.count
+        if count >= 2 {
+            let fg: Color = palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent
+            let bg: Color = palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent.opacity(0.14)
+            HStack(spacing: 4) {
+                Text(verbatim: "已选 \(count) 首")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundColor(fg)
+                    .lineLimit(1)
 
-            Spacer()
-
-            Button(action: { session.playVisibleTracks() }) {
-                Label("播放", systemImage: "play.fill")
+                Button(action: onClearSelection) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(fg.opacity(0.85))
+                        .frame(width: 14, height: 14)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("取消选择 (Esc)")
             }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .controlSize(.small)
-
-            Button("+ 加入歌单") {
-                session.addVisibleTracksToPlaylist()
-            }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .controlSize(.small)
-
-            Button("编辑元信息…") {
-                session.scrapeVisibleTracks()
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.accent)
-            .controlSize(.small)
-
-            Button("取消") {
-                store.clearTrackSelection()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11.5))
-            .foregroundColor(.white.opacity(0.75))
+            .padding(.leading, 8)
+            .padding(.trailing, 5)
+            .padding(.vertical, 2.5)
+            .background(bg)
+            .overlay(
+                Capsule()
+                    .strokeBorder(palette.isLCDMonochrome ? Color.clear : palette.accent.opacity(0.24), lineWidth: 0.7)
+            )
+            .clipShape(Capsule())
+            .fixedSize()
+            .help("右键或按 ⌘I 批量操作 · Esc 取消选择")
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color(red: 0.11, green: 0.13, blue: 0.18).opacity(0.96))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-        .padding(.horizontal, 24)
-        .padding(.bottom, 12)
+    }
+}
+
+/// Custom playlist sidebar row accepting drag-and-drop track batches with local target highlight state.
+private struct LibraryPlaylistSidebarDropRow: View {
+    let playlist: PlaylistRecord
+    let active: Bool
+    let palette: SkinPalette
+    let onSelect: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+    let onDropTrackIDs: ([String]) -> Void
+
+    @State private var isDropTargeted: Bool = false
+
+    var body: some View {
+        let cornerRadius: CGFloat = palette.isLCDMonochrome ? 5 : 8
+        LibrarySidebarRowButton(
+            title: playlist.name,
+            icon: "music.note",
+            badge: "\(playlist.trackCount)",
+            iconColor: nil,
+            statusDotColor: nil,
+            active: active,
+            palette: palette,
+            action: onSelect
+        )
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(isDropTargeted ? palette.accent.opacity(0.14) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(isDropTargeted ? palette.accent : Color.clear, lineWidth: 1.5)
+        )
+        .onDrop(of: [.plainText], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers: providers)
+        }
+        .contextMenu {
+            Button("重命名歌单…", action: onRename)
+            Divider()
+            Button("删除歌单", role: .destructive, action: onDelete)
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+            return false
+        }
+        let dropHandler = onDropTrackIDs
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let nsText = object as? NSString,
+                  let ids = TrackDragPayload.decode(nsText as String) else {
+                return
+            }
+            Task { @MainActor in
+                dropHandler(ids)
+            }
+        }
+        return true
     }
 }
 

@@ -31,11 +31,12 @@ private enum IPodClassicMenuItem: Int, CaseIterable, Identifiable {
     case library
     case equalizer
     case shuffle
+    case repeatMode
     case volumeLimit
 
     var id: Int { rawValue }
 
-    func title(isShuffled: Bool, queueCount: Int, volumeLimit: IPodVolumeLimitOption) -> String {
+    func title(isShuffled: Bool, repeatMode: RepeatMode, queueCount: Int, volumeLimit: IPodVolumeLimitOption) -> String {
         switch self {
         case .nowPlaying: return "正在播放"
         case .coverFlow: return "封面流"
@@ -44,6 +45,7 @@ private enum IPodClassicMenuItem: Int, CaseIterable, Identifiable {
         case .library: return "展开曲库"
         case .equalizer: return "均衡器"
         case .shuffle: return isShuffled ? "随机播放：开" : "随机播放：关"
+        case .repeatMode: return "循环：\(repeatMode.rawValue)"
         case .volumeLimit: return "音量上限：\(volumeLimit.shortStatusLabel)"
         }
     }
@@ -287,6 +289,9 @@ public struct IPodClassicDeckView: View {
             case .shuffle:
                 store.commandBus.toggleShuffle()
                 flashToast(store.isShuffled ? "随机播放：开" : "随机播放：关")
+            case .repeatMode:
+                store.commandBus.cycleRepeatMode()
+                flashToast("循环：\(store.repeatMode.rawValue)")
             case .volumeLimit:
                 store.ipodVolumeLimit = store.ipodVolumeLimit.nextOption
                 clearLimitAlert()
@@ -533,7 +538,7 @@ public struct IPodClassicDeckView: View {
                         .foregroundColor(darkUI ? .white : Color(hex: "#0f172a"))
                         .lineLimit(2)
 
-                    Text(track?.artist ?? "请从曲库选歌")
+                    Text(track?.artist ?? "拖入音频或从曲库选歌")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(darkUI ? Color(hex: "#cbd5e1") : Color(hex: "#334155"))
                         .lineLimit(1)
@@ -545,9 +550,13 @@ public struct IPodClassicDeckView: View {
                             .lineLimit(1)
                     }
 
-                    HStack(spacing: 6) {
+                    let inactiveModeColor = darkUI ? Color(hex: "#64748b").opacity(0.60) : Color(hex: "#94a3b8").opacity(0.65)
+                    HStack(spacing: 3) {
                         Text(queuePos)
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .foregroundColor(darkUI ? Color(hex: "#94a3b8") : Color(hex: "#64748b"))
 
                         if track?.isFavorite == true {
@@ -556,17 +565,37 @@ public struct IPodClassicDeckView: View {
                                 .foregroundColor(Color(hex: "#ef4444"))
                         }
 
-                        if store.isShuffled {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 8))
-                                .foregroundColor(accentColor)
-                        }
+                        Spacer(minLength: 2)
 
-                        if store.repeatMode != .off {
-                            Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
-                                .font(.system(size: 8))
-                                .foregroundColor(accentColor)
+                        Button {
+                            guard !store.isSkinTransitionInputGuarded else { return }
+                            wheelMotion.fireButtonHaptic()
+                            store.commandBus.toggleShuffle()
+                            flashToast(store.isShuffled ? "随机播放：开" : "随机播放：关")
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .font(.system(size: 9, weight: store.isShuffled ? .bold : .medium))
+                                .foregroundColor(store.isShuffled ? accentColor : inactiveModeColor)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .help(store.isShuffled ? "随机播放：开" : "随机播放：关")
+
+                        Button {
+                            guard !store.isSkinTransitionInputGuarded else { return }
+                            wheelMotion.fireButtonHaptic()
+                            store.commandBus.cycleRepeatMode()
+                            flashToast("循环：\(store.repeatMode.rawValue)")
+                        } label: {
+                            Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
+                                .font(.system(size: 9, weight: store.repeatMode != .off ? .bold : .medium))
+                                .foregroundColor(store.repeatMode != .off ? accentColor : inactiveModeColor)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("循环：\(store.repeatMode.rawValue)")
                     }
                     .padding(.top, 2)
                 }
@@ -603,7 +632,7 @@ public struct IPodClassicDeckView: View {
                         handleCenterPress()
                     } label: {
                         HStack(spacing: 4) {
-                            Text(item.title(isShuffled: store.isShuffled, queueCount: store.playQueue.count, volumeLimit: store.ipodVolumeLimit))
+                            Text(item.title(isShuffled: store.isShuffled, repeatMode: store.repeatMode, queueCount: store.playQueue.count, volumeLimit: store.ipodVolumeLimit))
                                 .font(.system(size: 10, weight: selected ? .bold : .medium))
                                 .foregroundColor(selected ? .white : (darkUI ? Color(hex: "#e2e8f0") : Color(hex: "#111827")))
                                 .lineLimit(1)
@@ -757,7 +786,7 @@ public struct IPodClassicDeckView: View {
                     Text("播放队列为空")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(darkUI ? .white.opacity(0.7) : .secondary)
-                    Text("按 MENU 返回或打开右侧曲库")
+                    Text("按 MENU 返回，或按 ⌘L 打开曲库")
                         .font(.system(size: 9))
                         .foregroundColor(.secondary)
                 }

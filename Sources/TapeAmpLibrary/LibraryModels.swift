@@ -1,5 +1,45 @@
 import Foundation
 
+/// Canonical non-destructive text normalization for album & artist grouping/lookup.
+/// Prevents case, whitespace, or Unicode NFD/NFC differences (e.g. `A Head Full Of Dreams` vs
+/// `A Head Full of Dreams`) from splitting identical albums or artists into duplicates while
+/// preserving raw user tags completely untouched.
+public enum LibraryTextNormalizer {
+    public static func groupingKey(_ raw: String) -> String {
+        let nfc = raw.precomposedStringWithCanonicalMapping
+        let trimmed = nfc.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var collapsed = ""
+        collapsed.reserveCapacity(trimmed.count)
+        var inWhitespace = false
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !inWhitespace {
+                    collapsed.append(" ")
+                    inWhitespace = true
+                }
+            } else {
+                collapsed.unicodeScalars.append(scalar)
+                inWhitespace = false
+            }
+        }
+        return collapsed.lowercased()
+    }
+
+    public static func albumGroupingKey(album: String, albumArtist: String) -> String {
+        "\(groupingKey(albumArtist))||\(groupingKey(album))"
+    }
+
+    /// Chooses the majority-frequency raw display spelling for a normalized group (stable tie-break).
+    public static func preferredDisplaySpelling(from counts: [String: Int], fallback: String) -> String {
+        counts.max { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            // Deterministic tie-break: prefer lexicographically smaller spelling
+            return lhs.key > rhs.key
+        }?.key ?? fallback
+    }
+}
+
 public enum TrackOriginType: String, Codable, Sendable {
     case local = "local"
     case remote = "remote"
@@ -144,7 +184,12 @@ public struct TrackRecord: Identifiable, Codable, Sendable, Equatable, Hashable 
     }
 
     public var effectiveAlbumArtist: String {
-        albumArtist.isEmpty ? artist : albumArtist
+        let trimmedAA = albumArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedAA.isEmpty ? artist : trimmedAA
+    }
+
+    public var albumGroupingKey: String {
+        LibraryTextNormalizer.albumGroupingKey(album: album, albumArtist: effectiveAlbumArtist)
     }
 
     /// Splits multi-artist tags like "袁咏琳&周杰伦" or "Jay Chou / Lara" into individual artist credits.
@@ -160,7 +205,13 @@ public struct TrackRecord: Identifiable, Codable, Sendable, Equatable, Hashable 
 }
 
 public struct AlbumSummary: Identifiable, Sendable, Equatable, Hashable {
-    public var id: String { "\(albumArtist)||\(album)" }
+    public var id: String {
+        LibraryTextNormalizer.albumGroupingKey(album: album, albumArtist: albumArtist)
+    }
+
+    public func matches(track: TrackRecord) -> Bool {
+        track.albumGroupingKey == id
+    }
     public let album: String
     public let albumArtist: String
     public let year: Int
@@ -706,7 +757,7 @@ public enum LibraryGenreNormalizer {
 }
 
 public struct ArtistSummary: Identifiable, Sendable, Equatable, Hashable {
-    public var id: String { name }
+    public var id: String { LibraryTextNormalizer.groupingKey(name) }
     public let name: String
     public let trackCount: Int
     public let albumCount: Int
@@ -889,5 +940,125 @@ public struct PlayHistoryEntry: Identifiable, Sendable, Equatable {
         self.id = id
         self.track = track
         self.playedAt = playedAt
+    }
+}
+
+/// Persisted vertical scroll position and last-visited item anchor for a library surface
+/// (e.g., Albums wall, Artists index, Artist Albums tab, All Tracks).
+public struct LibraryScrollAnchor: Equatable, Sendable {
+    public var offsetFromTop: Double
+    public var anchorItemID: String?
+    public var orderSignature: String
+
+    public init(offsetFromTop: Double = 0, anchorItemID: String? = nil, orderSignature: String = "") {
+        self.offsetFromTop = max(0, offsetFromTop)
+        self.anchorItemID = anchorItemID
+        self.orderSignature = orderSignature
+    }
+}
+
+/// Bounded in-memory scroll-anchor table keyed by surface route (`albums`, `artists`, etc.).
+/// Automatically invalidates stale anchors when the sort/filter/query signature changes while
+/// preserving exact scroll offsets across drill-down -> back navigation.
+public struct LibraryScrollAnchorStore: Equatable, Sendable {
+    private var anchors: [String: LibraryScrollAnchor] = [:]
+    private var insertionOrder: [String] = []
+    private let maxEntries: Int
+
+    public init(maxEntries: Int = 48) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    public mutating func saveOffset(_ offsetFromTop: Double, forKey key: String, orderSignature: String) {
+        var entry: LibraryScrollAnchor
+        if let existing = anchors[key], existing.orderSignature == orderSignature {
+            entry = existing
+        } else {
+            entry = LibraryScrollAnchor(orderSignature: orderSignature)
+        }
+        entry.offsetFromTop = max(0, offsetFromTop)
+        entry.orderSignature = orderSignature
+        anchors[key] = entry
+        touch(key)
+    }
+
+    public mutating func saveAnchorItemID(_ itemID: String?, forKey key: String, orderSignature: String) {
+        var entry: LibraryScrollAnchor
+        if let existing = anchors[key], existing.orderSignature == orderSignature {
+            entry = existing
+        } else {
+            entry = LibraryScrollAnchor(orderSignature: orderSignature)
+        }
+        entry.anchorItemID = itemID
+        entry.orderSignature = orderSignature
+        anchors[key] = entry
+        touch(key)
+    }
+
+    public func anchor(forKey key: String, expectedOrderSignature: String) -> LibraryScrollAnchor? {
+        guard let entry = anchors[key], entry.orderSignature == expectedOrderSignature else { return nil }
+        return entry
+    }
+
+    public mutating func clear(forKey key: String) {
+        anchors.removeValue(forKey: key)
+        insertionOrder.removeAll { $0 == key }
+    }
+
+    public mutating func clearAll() {
+        anchors.removeAll()
+        insertionOrder.removeAll()
+    }
+
+    private mutating func touch(_ key: String) {
+        insertionOrder.removeAll { $0 == key }
+        insertionOrder.append(key)
+        while insertionOrder.count > maxEntries {
+            let evicted = insertionOrder.removeFirst()
+            anchors.removeValue(forKey: evicted)
+        }
+    }
+}
+
+/// Pure formatting & double-click detection helpers for Companion Queue / History rows.
+public enum PlayQueueRowHelper {
+    /// Formats a 0-based queue index as a plain 1-based decimal string with NO locale thousand separators
+    /// (e.g., `6783` -> `"6784"`, never `"6,784"`).
+    public static func formatTrackIndex(zeroBasedIndex: Int) -> String {
+        String(max(0, zeroBasedIndex) + 1)
+    }
+
+    public enum TapOutcome: Equatable, Sendable {
+        case singleClickSelect
+        case doubleClickPlay
+    }
+
+    /// Timestamp-delta double-click detector (avoids stacking SwiftUI double/single tap gestures).
+    public struct DoubleClickTracker: Sendable {
+        private var lastTapID: String?
+        private var lastTapTime: Double = -Double.greatestFiniteMagnitude
+
+        public init() {}
+
+        public mutating func registerTap(
+            itemID: String,
+            at now: Double,
+            doubleClickInterval: Double
+        ) -> TapOutcome {
+            let delta = now - lastTapTime
+            if lastTapID == itemID && delta >= 0 && delta <= doubleClickInterval {
+                lastTapID = nil
+                lastTapTime = -Double.greatestFiniteMagnitude
+                return .doubleClickPlay
+            }
+            lastTapID = itemID
+            lastTapTime = now
+            return .singleClickSelect
+        }
+
+        public mutating func reset() {
+            lastTapID = nil
+            lastTapTime = -Double.greatestFiniteMagnitude
+        }
     }
 }

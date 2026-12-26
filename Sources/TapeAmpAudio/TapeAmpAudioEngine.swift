@@ -138,6 +138,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
     private var playbackGeneration: UInt64 = 0
     private var seekTargetSeconds: Double?
     private var deviceSwitchRequested: Bool = false
+    private var hardwareRecoveryRequested: Bool = false
+    private var needsRebuildOnResume: Bool = false
     private var stopRequested: Bool = false
     private var pausedFlag: Bool = false
     private var currentTrack: PlayableTrackDescriptor?
@@ -163,6 +165,14 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             guard let self else { return }
             self.pause()
             self.emitNotice(reason)
+        }
+
+        self.deviceManager.onActiveDeviceReset = { [weak self] _ in
+            self?.requestHardwareRecovery(reason: "音频设备重置")
+        }
+
+        self.deviceManager.onAudioServiceRestarted = { [weak self] in
+            self?.requestHardwareRecovery(reason: "系统音频服务重启")
         }
     }
 
@@ -291,6 +301,23 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
     }
 
+    /// Requests a full CoreAudio HAL IOProc teardown & rebuild at the exact current playback position
+    /// (used on macOS wake, display/KVM wake, `coreaudiod` restart, or Bluetooth device ID reset).
+    public func requestHardwareRecovery(reason: String? = nil) {
+        _ = reason
+        stateLock.lock()
+        let curState = _state
+        let hasActiveTrack = (currentTrack != nil) && (curState == .playing || curState == .paused || curState == .buffering)
+        if hasActiveTrack {
+            if curState == .paused {
+                needsRebuildOnResume = true
+            } else {
+                hardwareRecoveryRequested = true
+            }
+        }
+        stateLock.unlock()
+    }
+
     public func updateDSPConfig(_ config: DSPConfiguration) {
         dspPipeline.updateConfig(config)
     }
@@ -327,6 +354,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         stopRequested = false
         pausedFlag = false
         deviceSwitchRequested = false
+        hardwareRecoveryRequested = false
+        needsRebuildOnResume = false
         seekTargetSeconds = startAtSeconds > 0 ? startAtSeconds : nil
         currentTrack = track
         _state = .buffering
@@ -370,12 +399,23 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             return
         }
         pausedFlag = false
+        let shouldRebuild = needsRebuildOnResume
+        needsRebuildOnResume = false
+        if shouldRebuild {
+            hardwareRecoveryRequested = true
+        }
         _state = .playing
         let trackId = currentTrack?.id
         let gen = playbackGeneration
         stateLock.unlock()
 
-        _ = halOutput.resumeHardware()
+        if !shouldRebuild {
+            if !halOutput.resumeHardware() {
+                stateLock.lock()
+                hardwareRecoveryRequested = true
+                stateLock.unlock()
+            }
+        }
         emitStatusUpdateOnlyState(.playing, trackId: trackId, generation: gen)
     }
 
@@ -401,6 +441,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         stopRequested = true
         pausedFlag = false
         deviceSwitchRequested = false
+        hardwareRecoveryRequested = false
+        needsRebuildOnResume = false
         _activeDeviceID = kAudioObjectUnknown
         _state = .stopped
         currentTrack = nil
@@ -678,81 +720,131 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             let frameStride = stream.format.channels * stream.format.sampleFormat.bytesPerSample
             var decodeBuf = Data(count: chunkFrames * frameStride)
             var lastUIEmit: CFAbsoluteTime = 0
-            var stalledRingSince: CFAbsoluteTime = 0
-            var stalledRingReadBytes: Int = -1
+            var ioWatchdog = HALIOProcWatchdog(stallThresholdSeconds: 0.40)
+            ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
             var eof = false
             var remotePrefetchAttempted = false
             var gaplessPreopenAttempted = false
             var currentHALFormat = activeHAL.inputFormat
 
-            while !eof && !isCancelled(generation) {
-                // Handle pause, seek & seamless in-place output device handoff
-                stateLock.lock()
-                let isPaused = pausedFlag
-                let pendingSeek = seekTargetSeconds
-                if pendingSeek != nil { seekTargetSeconds = nil }
-                let wantDeviceSwitch = deviceSwitchRequested
-                if wantDeviceSwitch { deviceSwitchRequested = false }
-                let liveVol = _volume
-                stateLock.unlock()
+            func rebuildOrSwitchOutputHardware(
+                targetDevice newDevice: AudioOutputDevice,
+                forceRecreate: Bool,
+                isPausedNow: Bool,
+                pendingSeekSec: Double?,
+                liveVol: Float
+            ) -> Bool {
+                let resumeSec = pendingSeekSec ?? currentElapsedSeconds(
+                    stream: stream,
+                    activeRate: activeHAL.sampleRate,
+                    halBytesPerSample: currentHALFormat.bytesPerSample
+                )
+                let newProfile = deviceManager.profile(for: newDevice)
+                if let dsd = stream.dsdDecoder {
+                    let dopRate = dsd.header.dopPCMRate
+                    let newCanDoP = newProfile.enableDoP
+                        && newProfile.exclusiveHogMode
+                        && dspPipeline.config.isPureDirectBypass
+                        && !newDevice.transport.isWireless
+                        && newDevice.supportedSampleRates.contains(where: { abs($0 - Double(dopRate)) < 1.0 })
+                    if newCanDoP != stream.useDoP {
+                        let trackToResume = activeTrack
+                        stream.close()
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            self?.play(track: trackToResume, startAtSeconds: resumeSec)
+                            if isPausedNow { self?.pause() }
+                        }
+                        return true
+                    }
+                }
+                let newRate = dspPipeline.targetSampleRate(
+                    sourceRate: sourceRate,
+                    deviceSupportedRates: newDevice.supportedSampleRates,
+                    autoSampleRate: newProfile.autoSampleRate,
+                    currentDeviceRate: deviceManager.currentNominalSampleRate(newDevice.id),
+                    isDoP: stream.useDoP
+                )
+                let newUseHWOrFixed = newProfile.fixedVolumeBypass || newDevice.supportsHardwareVolume
+                let newSwVol: Float = newUseHWOrFixed ? 1.0 : liveVol
+                let newRG = dspPipeline.computeReplayGainLinear(
+                    trackDB: activeTrack.replayGainTrackDB,
+                    albumDB: activeTrack.replayGainAlbumDB,
+                    peak: activeTrack.replayGainPeak
+                )
+                let newBitExact = dspPipeline.isBitExactPassThrough(
+                    sourceFormat: stream.format.sampleFormat,
+                    sourceRate: sourceRate,
+                    outputRate: newRate,
+                    softwareVolume: newSwVol,
+                    replayGainLinear: newRG
+                )
+                let liveDSPCfg = dspPipeline.config
+                let newNonBypassFmt: AudioSampleFormat = (liveDSPCfg.processingPrecision == .float64) ? .f64 : .f32
+                let newTargetFmt: AudioSampleFormat = newBitExact ? stream.format.sampleFormat : newNonBypassFmt
 
-                if wantDeviceSwitch, let newDevice = resolveOutputDevice(), newDevice.id != device.id {
-                    let resumeSec = pendingSeek ?? currentElapsedSeconds(
-                        stream: stream,
-                        activeRate: activeHAL.sampleRate,
-                        halBytesPerSample: currentHALFormat.bytesPerSample
-                    )
-                    let newProfile = deviceManager.profile(for: newDevice)
-                    if let dsd = stream.dsdDecoder {
-                        let dopRate = dsd.header.dopPCMRate
-                        let newCanDoP = newProfile.enableDoP
-                            && newProfile.exclusiveHogMode
-                            && dspPipeline.config.isPureDirectBypass
-                            && !newDevice.transport.isWireless
-                            && newDevice.supportedSampleRates.contains(where: { abs($0 - Double(dopRate)) < 1.0 })
-                        if newCanDoP != stream.useDoP {
-                            // DSD DoP <-> PCM capability changed; reopen at exact resumeSec (never 00:00)
-                            let trackToResume = activeTrack
-                            stream.close()
-                            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                                self?.play(track: trackToResume, startAtSeconds: resumeSec)
-                                if isPaused { self?.pause() }
+                halOutput.flushRingBuffer()
+                if pendingSeekSec == nil {
+                    performSeek(stream: stream, seconds: resumeSec)
+                }
+                dspPipeline.reset()
+
+                let updatedHAL: CoreAudioHALOutput.ActiveOutputConfig
+                if forceRecreate {
+                    // Bluetooth A2DP may need ~0.5-2.0s to re-establish after KVM switch or DarkWake.
+                    let retryDelaysMs: [UInt32] = [0, 350, 600, 1000, 1500]
+                    var rebuilt: CoreAudioHALOutput.ActiveOutputConfig?
+                    var lastErr: Error?
+                    for delayMs in retryDelaysMs {
+                        if delayMs > 0 {
+                            var waited: UInt32 = 0
+                            while waited < delayMs {
+                                if isCancelled(generation) { return true }
+                                stateLock.lock()
+                                let pausedDuringRetry = pausedFlag
+                                stateLock.unlock()
+                                if pausedDuringRetry { return false }
+                                usleep(50_000)
+                                waited += 50
                             }
-                            return
+                        }
+                        if isCancelled(generation) { return true }
+                        let candidateDevice = resolveOutputDevice() ?? newDevice
+                        let candidateProfile = deviceManager.profile(for: candidateDevice)
+                        let candidateRate = dspPipeline.targetSampleRate(
+                            sourceRate: sourceRate,
+                            deviceSupportedRates: candidateDevice.supportedSampleRates,
+                            autoSampleRate: candidateProfile.autoSampleRate,
+                            currentDeviceRate: deviceManager.currentNominalSampleRate(candidateDevice.id),
+                            isDoP: stream.useDoP
+                        )
+                        do {
+                            let cfg = try halOutput.recreateAndStart(
+                                device: candidateDevice,
+                                profile: candidateProfile,
+                                targetSampleRate: Double(candidateRate),
+                                inputFormat: newTargetFmt,
+                                channels: stream.format.channels,
+                                allowIntegerMode: newBitExact
+                            )
+                            device = candidateDevice
+                            profile = candidateProfile
+                            useHardwareOrFixedVol = candidateProfile.fixedVolumeBypass || candidateDevice.supportsHardwareVolume
+                            rebuilt = cfg
+                            break
+                        } catch {
+                            lastErr = error
                         }
                     }
-                    let newRate = dspPipeline.targetSampleRate(
-                        sourceRate: sourceRate,
-                        deviceSupportedRates: newDevice.supportedSampleRates,
-                        autoSampleRate: newProfile.autoSampleRate,
-                        currentDeviceRate: deviceManager.currentNominalSampleRate(newDevice.id),
-                        isDoP: stream.useDoP
-                    )
-                    let newUseHWOrFixed = newProfile.fixedVolumeBypass || newDevice.supportsHardwareVolume
-                    let newSwVol: Float = newUseHWOrFixed ? 1.0 : liveVol
-                    let newRG = dspPipeline.computeReplayGainLinear(
-                        trackDB: activeTrack.replayGainTrackDB,
-                        albumDB: activeTrack.replayGainAlbumDB,
-                        peak: activeTrack.replayGainPeak
-                    )
-                    let newBitExact = dspPipeline.isBitExactPassThrough(
-                        sourceFormat: stream.format.sampleFormat,
-                        sourceRate: sourceRate,
-                        outputRate: newRate,
-                        softwareVolume: newSwVol,
-                        replayGainLinear: newRG
-                    )
-                    let liveDSPCfg = dspPipeline.config
-                    let newNonBypassFmt: AudioSampleFormat = (liveDSPCfg.processingPrecision == .float64) ? .f64 : .f32
-                    let newTargetFmt: AudioSampleFormat = newBitExact ? stream.format.sampleFormat : newNonBypassFmt
-
-                    halOutput.flushRingBuffer()
-                    if pendingSeek == nil {
-                        performSeek(stream: stream, seconds: resumeSec)
+                    guard let ok = rebuilt else {
+                        if let lastErr {
+                            onError?("音频输出恢复失败: \(lastErr.localizedDescription)")
+                        }
+                        return false
                     }
-                    dspPipeline.reset()
+                    updatedHAL = ok
+                } else {
                     do {
-                        let updatedHAL = try halOutput.configureAndStart(
+                        updatedHAL = try halOutput.configureAndStart(
                             device: newDevice,
                             profile: newProfile,
                             targetSampleRate: Double(newRate),
@@ -763,39 +855,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                         device = newDevice
                         profile = newProfile
                         useHardwareOrFixedVol = newUseHWOrFixed
-                        activeHAL = updatedHAL
-                        currentHALFormat = updatedHAL.inputFormat
-                        stateLock.lock()
-                        _activeDeviceID = updatedHAL.deviceID
-                        stateLock.unlock()
-                        deviceManager.startMonitoring(activeDeviceID: newDevice.id)
-                        if isPaused {
-                            halOutput.pauseHardware()
-                        }
-                        signalPath = buildSignalPath(
-                            track: activeTrack,
-                            format: stream.format,
-                            hal: updatedHAL,
-                            device: newDevice,
-                            profile: newProfile,
-                            bitExactPath: newBitExact,
-                            useDoP: stream.useDoP,
-                            isFullPreload: stream.preloadedPCM != nil,
-                            softwareVol: newSwVol
-                        )
-                        emitStatus(
-                            state: isPaused ? .paused : .playing,
-                            currentTime: resumeSec,
-                            duration: stream.format.durationSeconds,
-                            format: stream.format,
-                            signalPath: signalPath,
-                            trackId: activeTrack.id,
-                            notice: nil,
-                            generation: generation
-                        )
                     } catch {
-                        // Fall back cleanly to previous output device if the new device failed to start
-                        if let restored = try? halOutput.configureAndStart(
+                        if let restored = try? halOutput.recreateAndStart(
                             device: device,
                             profile: profile,
                             targetSampleRate: activeHAL.sampleRate,
@@ -805,7 +866,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                         ) {
                             activeHAL = restored
                             currentHALFormat = restored.inputFormat
-                            if isPaused { halOutput.pauseHardware() }
+                            if isPausedNow { halOutput.pauseHardware() }
                         } else {
                             stateLock.lock()
                             pausedFlag = true
@@ -813,14 +874,82 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                             stateLock.unlock()
                         }
                         onError?("切换输出设备失败: \(error.localizedDescription)")
+                        return false
                     }
+                }
+
+                activeHAL = updatedHAL
+                currentHALFormat = updatedHAL.inputFormat
+                stateLock.lock()
+                _activeDeviceID = updatedHAL.deviceID
+                stateLock.unlock()
+                deviceManager.startMonitoring(activeDeviceID: updatedHAL.deviceID)
+                if isPausedNow {
+                    halOutput.pauseHardware()
+                }
+                ioWatchdog.noteRebuildCompleted(now: CFAbsoluteTimeGetCurrent(), callbackCount: halOutput.ioProcCallbackCount)
+                signalPath = buildSignalPath(
+                    track: activeTrack,
+                    format: stream.format,
+                    hal: updatedHAL,
+                    device: device,
+                    profile: profile,
+                    bitExactPath: newBitExact,
+                    useDoP: stream.useDoP,
+                    isFullPreload: stream.preloadedPCM != nil,
+                    softwareVol: useHardwareOrFixedVol ? 1.0 : liveVol
+                )
+                emitStatus(
+                    state: isPausedNow ? .paused : .playing,
+                    currentTime: resumeSec,
+                    duration: stream.format.durationSeconds,
+                    format: stream.format,
+                    signalPath: signalPath,
+                    trackId: activeTrack.id,
+                    notice: nil,
+                    generation: generation
+                )
+                return false
+            }
+
+            while !eof && !isCancelled(generation) {
+                // Handle pause, seek, seamless in-place output device handoff & KVM/wake HAL recovery
+                stateLock.lock()
+                let isPaused = pausedFlag
+                let pendingSeek = seekTargetSeconds
+                if pendingSeek != nil { seekTargetSeconds = nil }
+                let wantDeviceSwitch = deviceSwitchRequested
+                if wantDeviceSwitch { deviceSwitchRequested = false }
+                let wantRecovery = hardwareRecoveryRequested
+                if wantRecovery { hardwareRecoveryRequested = false }
+                let liveVol = _volume
+                stateLock.unlock()
+
+                if wantRecovery {
+                    let target = resolveOutputDevice() ?? device
+                    let reopened = rebuildOrSwitchOutputHardware(
+                        targetDevice: target,
+                        forceRecreate: true,
+                        isPausedNow: isPaused,
+                        pendingSeekSec: pendingSeek,
+                        liveVol: liveVol
+                    )
+                    if reopened { return }
+                } else if wantDeviceSwitch, let newDevice = resolveOutputDevice(), newDevice.id != device.id {
+                    let reopened = rebuildOrSwitchOutputHardware(
+                        targetDevice: newDevice,
+                        forceRecreate: false,
+                        isPausedNow: isPaused,
+                        pendingSeekSec: pendingSeek,
+                        liveVol: liveVol
+                    )
+                    if reopened { return }
                 }
 
                 if let targetSec = pendingSeek {
                     performSeek(stream: stream, seconds: targetSec)
                     dspPipeline.reset()
-                    stalledRingSince = 0
-                    stalledRingReadBytes = -1
+                    ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
                     emitStatus(
                         state: isPaused ? .paused : .playing,
                         currentTime: targetSec,
@@ -834,8 +963,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 if isPaused {
-                    stalledRingSince = 0
-                    stalledRingReadBytes = -1
+                    ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
                     usleep(20_000)
                     continue
                 }
@@ -844,34 +972,33 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 let liveBytesPerSec = max(1, Int(activeHAL.sampleRate)) * stream.format.channels * currentHALFormat.bytesPerSample
                 let targetLeadBytes = min(1_048_576, max(49152, liveBytesPerSec / 4))
                 let availRead = halOutput.ringBufferAvailableRead
+                let watchdogNow = CFAbsoluteTimeGetCurrent()
+                let watchdogAction = ioWatchdog.evaluate(
+                    now: watchdogNow,
+                    ringReadableBytes: availRead,
+                    callbackCount: halOutput.ioProcCallbackCount
+                )
+                if case .rebuildHardware = watchdogAction {
+                    // Self-healing IOProc stall watchdog: CoreAudio HAL stopped invoking `ioProcCallback`
+                    // (e.g. Bluetooth `HALC_ProxyIOContext` wedged after KVM DisplayPort hotplug or DarkWake
+                    // even while `kAudioDevicePropertyDeviceIsRunning` still lies and returns `true`).
+                    // Tear down the stale AudioDeviceIOProcID and rebuild cleanly at the exact timestamp!
+                    let target = resolveOutputDevice() ?? device
+                    let reopened = rebuildOrSwitchOutputHardware(
+                        targetDevice: target,
+                        forceRecreate: true,
+                        isPausedNow: false,
+                        pendingSeekSec: nil,
+                        liveVol: liveVol
+                    )
+                    if reopened { return }
+                    continue
+                }
+
                 if availRead >= targetLeadBytes || halOutput.ringBufferAvailableWrite < max(65536, chunkFrames * 8) {
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if stalledRingReadBytes != availRead {
-                        stalledRingReadBytes = availRead
-                        stalledRingSince = now
-                    } else if stalledRingSince > 0 && (now - stalledRingSince) >= 0.35 {
-                        // Self-healing stall watchdog: if hardware stopped draining the ring buffer while playing,
-                        // restart the IOProc (or cleanly reconfigure CoreAudio HAL) so playback can never stall at 00:00!
-                        stalledRingSince = now
-                        if !halOutput.ensureHardwareRunning() {
-                            if let recovered = try? halOutput.configureAndStart(
-                                device: device,
-                                profile: profile,
-                                targetSampleRate: activeHAL.sampleRate,
-                                inputFormat: currentHALFormat,
-                                channels: stream.format.channels,
-                                allowIntegerMode: activeHAL.isIntegerActive
-                            ) {
-                                activeHAL = recovered
-                                currentHALFormat = recovered.inputFormat
-                            }
-                        }
-                    }
                     usleep(8_000)
                     continue
                 }
-                stalledRingSince = 0
-                stalledRingReadBytes = -1
 
                 // Read next decoded PCM / DoP chunk
                 let framesRead: Int
@@ -1031,10 +1158,25 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 // Write processed bytes into lock-free CoreAudio ring buffer
                 var offset = 0
                 while offset < processed.data.count && !isCancelled(generation) {
+                    stateLock.lock()
+                    let interruptWrite = pausedFlag || hardwareRecoveryRequested || deviceSwitchRequested || (seekTargetSeconds != nil)
+                    stateLock.unlock()
+                    if interruptWrite { break }
                     let slice = offset == 0 ? processed.data : processed.data.subdata(in: offset..<processed.data.count)
                     let written = halOutput.writePCM(slice)
                     offset += written
                     if offset < processed.data.count {
+                        let wNow = CFAbsoluteTimeGetCurrent()
+                        if case .rebuildHardware = ioWatchdog.evaluate(
+                            now: wNow,
+                            ringReadableBytes: halOutput.ringBufferAvailableRead,
+                            callbackCount: halOutput.ioProcCallbackCount
+                        ) {
+                            stateLock.lock()
+                            hardwareRecoveryRequested = true
+                            stateLock.unlock()
+                            break
+                        }
                         usleep(5_000)
                     }
                 }
