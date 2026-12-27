@@ -12,7 +12,7 @@
   }
 
   function searchNetEase(query) {
-    const url = "https://music.163.com/api/cloudsearch/pc?s=" + encodeURIComponent(query) + "&type=1&limit=6&offset=0";
+    const url = "https://music.163.com/api/cloudsearch/pc?s=" + encodeURIComponent(query) + "&type=1&limit=12&offset=0";
     const res = tapeamp.fetch(url, { method: "GET", headers: HEADERS });
     if (!res.ok) return [];
     try {
@@ -44,6 +44,7 @@
     searchMetadata: function (args) {
       const title = String(args.title || "").trim();
       const artist = String(args.artist || "").trim();
+      const album = String(args.album || "").trim();
       if (!title) return { candidates: [] };
 
       const queries = [];
@@ -55,10 +56,44 @@
         songs = searchNetEase(queries[i]);
         if (songs.length > 0) break;
       }
+
+      const normAlb = (album && album !== "未知专辑") ? album.toLowerCase().replace(/\s+/g, "") : "";
+      if (normAlb) {
+        const hasAlbumHit = songs.some(s => {
+          const al = s.al || s.album || {};
+          const n = String(al.name || "").toLowerCase().replace(/\s+/g, "");
+          return n && (n === normAlb || n.indexOf(normAlb) >= 0 || normAlb.indexOf(n) >= 0);
+        });
+        if (!hasAlbumHit) {
+          const albQuery = (artist && artist !== "未知艺术家") ? (title + " " + artist + " " + album) : (title + " " + album);
+          const extra = searchNetEase(albQuery);
+          if (extra.length > 0) {
+            const seen = {};
+            songs.forEach(s => { seen[String(s.id || "")] = true; });
+            extra.forEach(s => {
+              const k = String(s.id || "");
+              if (!seen[k]) {
+                seen[k] = true;
+                songs.push(s);
+              }
+            });
+          }
+        }
+      }
       if (!songs.length) return { candidates: [] };
 
+      if (normAlb) {
+        songs = songs.slice().sort((a, b) => {
+          const an = String((a.al || a.album || {}).name || "").toLowerCase().replace(/\s+/g, "");
+          const bn = String((b.al || b.album || {}).name || "").toLowerCase().replace(/\s+/g, "");
+          const am = an === normAlb ? 2 : ((an && (an.indexOf(normAlb) >= 0 || normAlb.indexOf(an) >= 0)) ? 1 : 0);
+          const bm = bn === normAlb ? 2 : ((bn && (bn.indexOf(normAlb) >= 0 || normAlb.indexOf(bn) >= 0)) ? 1 : 0);
+          return bm - am;
+        });
+      }
+
       const mode = String(args.mode || "all");
-      const maxCount = mode === "cover" ? 6 : (mode === "lyrics" ? 5 : 4);
+      const maxCount = mode === "cover" ? 8 : (mode === "lyrics" ? 5 : 8);
       const maxLyricsFetch = mode === "lyrics" ? 5 : (mode === "all" ? 2 : 0);
 
       const candidates = songs.slice(0, maxCount).map((s, idx) => {

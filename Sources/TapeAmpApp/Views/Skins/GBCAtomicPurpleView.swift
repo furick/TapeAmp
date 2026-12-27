@@ -590,20 +590,28 @@ private struct GBCLiveTFTDisplay: View {
             .animation(.easeOut(duration: isBootSplashVisible ? 0.24 : 0.20), value: isBootSplashVisible)
             .animation(.easeOut(duration: 0.16), value: isVolumeOSDVisible)
         }
-        .task(id: "\(store.currentTrack?.id ?? "")-\(store.currentArtworkImage != nil)") {
-            let tid = store.currentTrack?.id ?? ""
+        .task(id: artworkTaskKey) {
+            let key = artworkTaskKey
             guard let src = store.currentArtworkImage else {
                 cachedTFTCover = nil
-                cachedCoverTrackID = tid
+                cachedCoverTrackID = key
                 return
             }
-            if cachedCoverTrackID == tid, cachedTFTCover != nil { return }
+            if cachedCoverTrackID == key, cachedTFTCover != nil { return }
             let rendered = await Task.detached(priority: .userInitiated) {
                 GBCColorTFTFilter.renderVintageColorCover(from: src, pixelSize: 136)
             }.value
-            cachedTFTCover = rendered
-            cachedCoverTrackID = tid
+            if self.artworkTaskKey == key {
+                cachedTFTCover = rendered
+                cachedCoverTrackID = key
+            }
         }
+    }
+
+    private var artworkTaskKey: String {
+        let tid = store.currentTrack?.id ?? ""
+        let token = store.currentArtworkImage.map { ObjectIdentifier($0).hashValue } ?? 0
+        return "\(tid)-\(token)"
     }
 
     private func nowPlayingBody(scale s: CGFloat, width: CGFloat, height: CGFloat) -> some View {
@@ -1002,6 +1010,7 @@ private struct GBCTopCartridgeView: View {
             .animation(.easeOut(duration: 0.16), value: isHovered)
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         .allowsHitTesting(isInteractive)
         .onHover { hovering in

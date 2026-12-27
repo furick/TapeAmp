@@ -9,7 +9,7 @@
   }
 
   function searchKuGou(query) {
-    const url = "https://songsearch.kugou.com/song_search_v2?keyword=" + encodeURIComponent(query) + "&page=1&pagesize=6&platform=WebFilter";
+    const url = "https://songsearch.kugou.com/song_search_v2?keyword=" + encodeURIComponent(query) + "&page=1&pagesize=12&platform=WebFilter";
     const res = tapeamp.fetch(url, { method: "GET", headers: HEADERS });
     if (!res.ok) return [];
     try {
@@ -48,6 +48,7 @@
     searchMetadata: function (args) {
       const title = String(args.title || "").trim();
       const artist = String(args.artist || "").trim();
+      const album = String(args.album || "").trim();
       if (!title) return { candidates: [] };
 
       const queries = [];
@@ -59,10 +60,43 @@
         lists = searchKuGou(queries[i]);
         if (lists.length > 0) break;
       }
+
+      const normAlb = (album && album !== "未知专辑") ? album.toLowerCase().replace(/\s+/g, "") : "";
+      if (normAlb) {
+        const hasAlbumHit = lists.some(item => {
+          const n = stripTags(item.AlbumName || "").toLowerCase().replace(/\s+/g, "");
+          return n && (n === normAlb || n.indexOf(normAlb) >= 0 || normAlb.indexOf(n) >= 0);
+        });
+        if (!hasAlbumHit) {
+          const albQuery = (artist && artist !== "未知艺术家") ? (title + " " + artist + " " + album) : (title + " " + album);
+          const extra = searchKuGou(albQuery);
+          if (extra.length > 0) {
+            const seen = {};
+            lists.forEach(item => { seen[String(item.FileHash || item.SongName || "")] = true; });
+            extra.forEach(item => {
+              const k = String(item.FileHash || item.SongName || "");
+              if (!seen[k]) {
+                seen[k] = true;
+                lists.push(item);
+              }
+            });
+          }
+        }
+      }
       if (!lists.length) return { candidates: [] };
 
+      if (normAlb) {
+        lists = lists.slice().sort((a, b) => {
+          const an = stripTags(a.AlbumName || "").toLowerCase().replace(/\s+/g, "");
+          const bn = stripTags(b.AlbumName || "").toLowerCase().replace(/\s+/g, "");
+          const am = an === normAlb ? 2 : ((an && (an.indexOf(normAlb) >= 0 || normAlb.indexOf(an) >= 0)) ? 1 : 0);
+          const bm = bn === normAlb ? 2 : ((bn && (bn.indexOf(normAlb) >= 0 || normAlb.indexOf(bn) >= 0)) ? 1 : 0);
+          return bm - am;
+        });
+      }
+
       const mode = String(args.mode || "all");
-      const maxCount = mode === "cover" ? 6 : (mode === "lyrics" ? 5 : 4);
+      const maxCount = mode === "cover" ? 8 : (mode === "lyrics" ? 5 : 8);
       const maxLyricsFetch = mode === "lyrics" ? 5 : (mode === "all" ? 2 : 0);
 
       const candidates = lists.slice(0, maxCount).map((item, idx) => {

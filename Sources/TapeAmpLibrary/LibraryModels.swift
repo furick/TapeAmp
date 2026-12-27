@@ -1062,3 +1062,112 @@ public enum PlayQueueRowHelper {
         }
     }
 }
+
+/// Pure, Sendable queue & history search helper supporting substring, Pinyin initials (`zjl`),
+/// full Pinyin (`zhoujielun`), and multi-token queries across title, artist, and album while
+/// preserving original 0-based queue indices.
+public enum PlayQueueSearchHelper {
+    public struct SearchableItem: Sendable {
+        public let index: Int
+        public let title: String
+        public let artist: String
+        public let album: String
+
+        public init(index: Int, title: String, artist: String, album: String) {
+            self.index = index
+            self.title = title
+            self.artist = artist
+            self.album = album
+        }
+    }
+
+    /// Splits a raw query into lowercased non-empty whitespace tokens.
+    public static func normalizedTokens(from rawQuery: String) -> [String] {
+        rawQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+    }
+
+    /// Returns `true` when EVERY token matches at least one of title, artist, or album
+    /// (literal substring, Pinyin initials, or full Pinyin via `ChinesePinyinIndexer`).
+    public static func matches(
+        title: String,
+        artist: String,
+        album: String,
+        tokens: [String]
+    ) -> Bool {
+        guard !tokens.isEmpty else { return true }
+        let indexer = ChinesePinyinIndexer.shared
+        for token in tokens {
+            let hit = indexer.matchesSearch(title, normalizedLowerQuery: token)
+                || indexer.matchesSearch(artist, normalizedLowerQuery: token)
+                || indexer.matchesSearch(album, normalizedLowerQuery: token)
+            if !hit { return false }
+        }
+        return true
+    }
+
+    /// Filters a snapshot of searchable queue items and returns matching original 0-based indices in order.
+    public static func filterIndices(
+        in items: [SearchableItem],
+        query: String
+    ) -> [Int] {
+        let tokens = normalizedTokens(from: query)
+        guard !tokens.isEmpty else {
+            return items.map(\.index)
+        }
+        var result: [Int] = []
+        result.reserveCapacity(min(items.count, 128))
+        for item in items {
+            if matches(title: item.title, artist: item.artist, album: item.album, tokens: tokens) {
+                result.append(item.index)
+            }
+        }
+        return result
+    }
+}
+
+/// Pure state machine governing Synced Lyrics auto-follow vs manual browsing:
+/// - Default: auto-follow (`isUserBrowsing == false`).
+/// - User scrolls manually (trackpad/mouse wheel/scrollbar drag): transitions to `isUserBrowsing = true`
+///   and pauses auto-scroll so active line transitions never yank the user back mid-read.
+/// - Programmatic `scrollTo` suppression window prevents SwiftUI's own auto-scroll animations
+///   from falsely triggering `isUserBrowsing`.
+/// - Resumes auto-follow immediately on: view re-entry (`.onAppear` after switching from Comments/Queue),
+///   track switch, tapping any lyric line to seek, or clicking the floating "回到当前" button.
+public struct LyricsAutoFollowState: Equatable, Sendable {
+    public private(set) var isUserBrowsing: Bool = false
+    private var suppressUntilTimestamp: Double = -Double.greatestFiniteMagnitude
+
+    public init() {}
+
+    /// Marks the start of a programmatic scroll (`proxy.scrollTo`), ignoring passive bounds notifications
+    /// for `suppressionWindow` seconds (default `0.45s`, safely covering `0.28s–0.34s` ease animations).
+    public mutating func beginProgrammaticScroll(at now: Double, suppressionWindow: Double = 0.45) {
+        suppressUntilTimestamp = max(suppressUntilTimestamp, now + suppressionWindow)
+    }
+
+    /// Registers a scroll event. When `isExplicitUserInput` is `true` (live trackpad gesture or `.scrollWheel`),
+    /// interrupts immediately even during an in-flight programmatic animation so scrolling never fights the user.
+    @discardableResult
+    public mutating func registerUserScroll(at now: Double, isExplicitUserInput: Bool) -> Bool {
+        if !isExplicitUserInput && now < suppressUntilTimestamp {
+            return false
+        }
+        isUserBrowsing = true
+        return true
+    }
+
+    /// Whether an active lyric line transition should automatically scroll the viewport.
+    public var shouldAutoScrollOnActiveLineChange: Bool {
+        !isUserBrowsing
+    }
+
+    /// Exits manual-browsing mode and restores auto-follow.
+    public mutating func resumeAutoFollow(at now: Double, suppressionWindow: Double = 0.45) {
+        isUserBrowsing = false
+        beginProgrammaticScroll(at: now, suppressionWindow: suppressionWindow)
+    }
+}

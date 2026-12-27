@@ -32,7 +32,7 @@ public enum CDDiscmanSkinManifest: TapeAmpSkinManifest {
             subScreenColumnWidth: { kind.hardwareSubScreenColumnWidth(forScreenWidth: $0) },
             consoleLabel: { _ in "DISCMAN D-50 · CONSOLE" },
             materialProfile: { _ in HardwareMaterialProfile.resolve(skin: .cdDiscman) },
-            preferredColorScheme: { _ in .dark },
+            preferredColorScheme: { _ in .light },
             makeDeckView: { store in AnyView(CDDiscmanDeckView(store: store)) },
             makeMiniView: { store in AnyView(CDDiscmanMiniView(store: store)) }
         )

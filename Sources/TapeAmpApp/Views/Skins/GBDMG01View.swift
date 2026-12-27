@@ -686,15 +686,17 @@ private struct GBDMGLiveLCDDisplay: View {
             let ditheredCG = await Task.detached(priority: .userInitiated) {
                 GBDMGBayerDitherFilter.render4ShadeBayerCover(from: cg, pixelSize: 88)
             }.value
-            guard !Task.isCancelled else { return }
             if let outCG = ditheredCG {
                 let nsImg = NSImage(cgImage: outCG, size: NSSize(width: 88, height: 88))
                 GBDMGBayerDitherFilter.storeCachedImage(nsImg, forKey: key)
-                cachedDitherCover = nsImg
-            } else {
+                if self.artworkTaskKey == key {
+                    cachedDitherCover = nsImg
+                    cachedCoverKey = key
+                }
+            } else if self.artworkTaskKey == key {
                 cachedDitherCover = nil
+                cachedCoverKey = key
             }
-            cachedCoverKey = key
         }
     }
 
@@ -708,13 +710,31 @@ private struct GBDMGLiveLCDDisplay: View {
             }
             return store.currentTrack?.specBadge ?? "4-SHADE DOT MATRIX READY"
         }()
+        let resolvedDitherCover: NSImage? = {
+            let key = artworkTaskKey
+            if cachedCoverKey == key, let img = cachedDitherCover {
+                return img
+            }
+            if let hit = GBDMGBayerDitherFilter.cachedImage(forKey: key) {
+                return hit
+            }
+            // Instant <0.4ms fallback render so skin-switch task cancellation can never leave the LCD stuck on DMG-01 placeholder
+            if let src = store.currentArtworkImage,
+               let cg = src.cgImage(forProposedRect: nil, context: nil, hints: nil),
+               let outCG = GBDMGBayerDitherFilter.render4ShadeBayerCover(from: cg, pixelSize: 88) {
+                let nsImg = NSImage(cgImage: outCG, size: NSSize(width: 88, height: 88))
+                GBDMGBayerDitherFilter.storeCachedImage(nsImg, forKey: key)
+                return nsImg
+            }
+            return nil
+        }()
 
         return VStack(spacing: 4.5 * s) {
             HStack(spacing: 7 * s) {
                 // 4-Shade Bayer Ordered-Dithered 88×88 Olive-Green Album Cover
                 ZStack {
                     GBDMGPalette.mid1
-                    if let dithered = cachedDitherCover {
+                    if let dithered = resolvedDitherCover {
                         Image(nsImage: dithered)
                             .resizable()
                             .interpolation(.none)
@@ -1118,6 +1138,7 @@ private struct GBDMGTopCartridgeView: View {
             .animation(.easeOut(duration: 0.16), value: isHovered)
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .onHover { hovering in
             let next = hovering && isInteractive

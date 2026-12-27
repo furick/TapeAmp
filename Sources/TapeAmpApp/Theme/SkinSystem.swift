@@ -132,7 +132,7 @@ public enum SkinKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var isDarkPreferred: Bool {
         switch self {
-        case .cassetteDeck, .ipodClassic, .ipodShuffle, .cdMuji, .gbDMG01: return false
+        case .cassetteDeck, .ipodClassic, .ipodShuffle, .cdMuji, .cdDiscman, .gbDMG01: return false
         default: return true
         }
     }
@@ -854,15 +854,15 @@ public struct SkinPalette {
             return SkinPalette(
                 windowBackground: mat.screenBg,
                 sidebarBackground: mat.screenSidebarBg,
-                cardSurface: Color.white.opacity(0.065),
+                cardSurface: Color.black.opacity(0.045),
                 dockBackground: mat.shellSecondary,
-                accent: Color(hex: "#38bdf8"),
-                secondaryAccent: Color(hex: "#94a3b8"),
+                accent: Color(hex: "#0284c7"),
+                secondaryAccent: Color(hex: "#475569"),
                 primaryText: mat.screenPrimaryText,
                 secondaryText: mat.screenSecondaryText,
-                border: Color.white.opacity(0.10),
+                border: Color.black.opacity(0.10),
                 useVibrancy: false,
-                isLight: false,
+                isLight: true,
                 material: mat
             )
         }

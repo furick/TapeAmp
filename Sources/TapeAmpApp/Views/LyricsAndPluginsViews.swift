@@ -89,12 +89,38 @@ public struct PlayQueueDrawerView: View {
     public var compactHeader: Bool = false
     @State private var isClearQueueConfirmPresented: Bool = false
     @State private var lastScrolledQueueTarget: String = ""
+    @State private var searchQuery: String = ""
+    @State private var filteredQueueIndices: [Int] = []
+    @State private var filteredHistoryEntries: [PlayHistoryEntry] = []
+    @State private var isFilteringSearch: Bool = false
+    @State private var filterTask: Task<Void, Never>? = nil
+    @FocusState private var isSearchFocused: Bool
     @StateObject private var queueSelection = PlayQueueSelectionStore()
 
     public init(store: TapeAmpStore, palette: SkinPalette, compactHeader: Bool = false) {
         self.store = store
         self.palette = palette
         self.compactHeader = compactHeader
+    }
+
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        !trimmedSearchQuery.isEmpty
+    }
+
+    private var showSearchBar: Bool {
+        store.queueDrawerMode == .queue ? !store.playQueue.isEmpty : !store.playHistory.isEmpty
+    }
+
+    private var queueFingerprint: String {
+        "\(store.playQueue.count)|\(store.playQueue.first?.id ?? "")|\(store.playQueue.last?.id ?? "")"
+    }
+
+    private var historyFingerprint: String {
+        "\(store.playHistory.count)|\(store.playHistory.first?.id ?? -1)|\(store.playHistory.last?.id ?? -1)"
     }
 
     private var paletteSignature: String {
@@ -146,17 +172,9 @@ public struct PlayQueueDrawerView: View {
                             Label("导入目录到曲库… (⌘O)", systemImage: "folder.badge.plus")
                         }
                         Button {
-                            store.showAddRemoteSourceSheet = true
+                            store.commandBus.openLibrary()
                         } label: {
-                            Label("连接 NAS / 远程音源…", systemImage: "externaldrive.connected.to.line.below")
-                        }
-                        if store.stats.totalTracks > 0 {
-                            Divider()
-                            Button {
-                                store.commandBus.openLibrary()
-                            } label: {
-                                Label("打开完整曲库 (⌘L)", systemImage: "books.vertical")
-                            }
+                            Label("打开完整曲库 (⌘L)", systemImage: "books.vertical")
                         }
                     } label: {
                         HStack(spacing: 2.5) {
@@ -177,7 +195,7 @@ public struct PlayQueueDrawerView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("添加本地音乐文件、文件夹或连接 NAS")
+                    .help("添加本地临时音乐，或导入目录到曲库")
                 } else if store.queueDrawerMode == .history && !store.playHistory.isEmpty {
                     Button("全部") {
                         store.showImmersiveView = false
@@ -196,19 +214,237 @@ public struct PlayQueueDrawerView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, compactHeader ? 4 : 7)
 
+            if showSearchBar {
+                queueSearchBar
+            }
+
             if store.queueDrawerMode == .queue {
                 queueListBody
             } else {
                 historyListBody
             }
         }
+        .onChange(of: searchQuery) { _, _ in
+            scheduleSearchFilter(immediate: false)
+        }
+        .onChange(of: store.queueDrawerMode) { _, _ in
+            if isSearching {
+                scheduleSearchFilter(immediate: true)
+            }
+        }
+        .onChange(of: queueFingerprint) { _, _ in
+            if store.playQueue.isEmpty && !searchQuery.isEmpty {
+                searchQuery = ""
+            } else if isSearching && store.queueDrawerMode == .queue {
+                scheduleSearchFilter(immediate: true)
+            }
+        }
+        .onChange(of: historyFingerprint) { _, _ in
+            if isSearching && store.queueDrawerMode == .history {
+                scheduleSearchFilter(immediate: true)
+            }
+        }
+        .onChange(of: store.queueSearchFocusToken) { _, _ in
+            guard showSearchBar else { return }
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
+        }
+        .onDisappear {
+            filterTask?.cancel()
+            filterTask = nil
+        }
         .alert("清空当前播放队列？", isPresented: $isClearQueueConfirmPresented) {
             Button("取消", role: .cancel) {}
             Button("确认清空", role: .destructive) {
+                searchQuery = ""
                 store.clearPlayQueueWithUndo()
             }
         } message: {
             Text("将清空队列中的 \(store.playQueue.count) 首歌曲，不会删除本地音频文件；清空后可一键撤销恢复。")
+        }
+    }
+
+    private var queueSearchBar: some View {
+        let hitCount = store.queueDrawerMode == .queue
+            ? filteredQueueIndices.count
+            : filteredHistoryEntries.count
+        let fieldFill: Color = palette.isLCDMonochrome
+            ? palette.primaryText.opacity(isSearchFocused ? 0.13 : 0.07)
+            : palette.cardSurface
+        let fieldStroke: Color = palette.isLCDMonochrome
+            ? palette.primaryText.opacity(isSearchFocused ? 0.72 : 0.28)
+            : (isSearchFocused ? palette.accent.opacity(0.68) : palette.border.opacity(0.95))
+
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(
+                    isSearchFocused
+                        ? (palette.isLCDMonochrome ? palette.primaryText : palette.accent)
+                        : palette.secondaryText.opacity(0.82)
+                )
+
+            TextField(
+                store.queueDrawerMode == .queue ? "搜索队列曲目、歌手或拼音…" : "搜索历史记录…",
+                text: $searchQuery
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: compactHeader ? 11 : 11.5))
+            .foregroundColor(palette.primaryText)
+            .focused($isSearchFocused)
+            .onSubmit {
+                playBestSearchMatch()
+            }
+            .onKeyPress(.escape) {
+                if !searchQuery.isEmpty {
+                    searchQuery = ""
+                    return .handled
+                }
+                if isSearchFocused {
+                    isSearchFocused = false
+                    return .handled
+                }
+                return .ignored
+            }
+
+            if isSearching {
+                if !isFilteringSearch {
+                    Text(verbatim: "\(hitCount) 首")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(palette.secondaryText.opacity(0.85))
+                        .fixedSize()
+                }
+
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.secondaryText.opacity(0.82))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("清空搜索 (Esc)")
+            } else if !isSearchFocused {
+                Text("⌘F")
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundColor(palette.secondaryText.opacity(0.52))
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: compactHeader ? 24 : 26)
+        .background(
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .fill(fieldFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .strokeBorder(fieldStroke, lineWidth: isSearchFocused ? 1.05 : 0.85)
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 1)
+        .padding(.bottom, 6)
+    }
+
+    private func scheduleSearchFilter(immediate: Bool) {
+        filterTask?.cancel()
+        filterTask = nil
+
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else {
+            isFilteringSearch = false
+            if !filteredQueueIndices.isEmpty { filteredQueueIndices = [] }
+            if !filteredHistoryEntries.isEmpty { filteredHistoryEntries = [] }
+            return
+        }
+
+        let mode = store.queueDrawerMode
+        isFilteringSearch = true
+
+        if mode == .queue {
+            let queue = store.playQueue
+            var snapshot: [PlayQueueSearchHelper.SearchableItem] = []
+            snapshot.reserveCapacity(queue.count)
+            for idx in 0..<queue.count {
+                let t = queue[idx]
+                snapshot.append(
+                    PlayQueueSearchHelper.SearchableItem(
+                        index: idx,
+                        title: t.title,
+                        artist: t.artist,
+                        album: t.album
+                    )
+                )
+            }
+            filterTask = Task {
+                if !immediate {
+                    try? await Task.sleep(nanoseconds: 55_000_000)
+                }
+                guard !Task.isCancelled else { return }
+                let hits = await Task.detached(priority: .userInitiated) {
+                    PlayQueueSearchHelper.filterIndices(in: snapshot, query: query)
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    filteredQueueIndices = hits
+                    isFilteringSearch = false
+                }
+            }
+        } else {
+            let history = store.playHistory
+            filterTask = Task {
+                if !immediate {
+                    try? await Task.sleep(nanoseconds: 55_000_000)
+                }
+                guard !Task.isCancelled else { return }
+                let tokens = PlayQueueSearchHelper.normalizedTokens(from: query)
+                let hits = await Task.detached(priority: .userInitiated) {
+                    history.filter { entry in
+                        PlayQueueSearchHelper.matches(
+                            title: entry.track.title,
+                            artist: entry.track.artist,
+                            album: entry.track.album,
+                            tokens: tokens
+                        )
+                    }
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    filteredHistoryEntries = hits
+                    isFilteringSearch = false
+                }
+            }
+        }
+    }
+
+    private func playBestSearchMatch() {
+        guard !store.isSkinTransitionInputGuarded, isSearching else { return }
+        if store.queueDrawerMode == .queue {
+            let candidateIdx: Int?
+            if let selected = queueSelection.selectedQueueIndex, filteredQueueIndices.contains(selected) {
+                candidateIdx = selected
+            } else {
+                candidateIdx = filteredQueueIndices.first
+            }
+            guard let idx = candidateIdx, idx >= 0, idx < store.playQueue.count else { return }
+            let track = store.playQueue[idx]
+            queueSelection.selectedQueueIndex = idx
+            store.queueIndex = idx
+            store.commandBus.playTrack(track, inQueue: store.playQueue)
+        } else {
+            let candidate: PlayHistoryEntry?
+            if let selectedID = queueSelection.selectedHistoryEntryID,
+               let matched = filteredHistoryEntries.first(where: { $0.id == selectedID }) {
+                candidate = matched
+            } else {
+                candidate = filteredHistoryEntries.first
+            }
+            guard let entry = candidate else { return }
+            queueSelection.selectedHistoryEntryID = entry.id
+            store.commandBus.playTrack(entry.track, inQueue: store.playHistory.map(\.track))
         }
     }
 
@@ -305,95 +541,182 @@ public struct PlayQueueDrawerView: View {
             let palSig = paletteSignature
             VStack(spacing: 0) {
                 ScrollViewReader { scrollProxy in
-                    LayoutIsolationBarrier {
-                        ScrollView {
-                            LazyVStack(spacing: 3) {
-                                ForEach(store.playQueue.indices, id: \.self) { idx in
-                                    let t = store.playQueue[idx]
-                                    PlayQueueRowView(
-                                        queueSelection: queueSelection,
-                                        index: idx,
-                                        title: t.title,
-                                        artist: t.artist,
-                                        artworkKey: t.artworkKey,
-                                        localAudioPath: t.originType == .local ? t.filePath : nil,
-                                        isRemote: t.originType == .remote,
-                                        isCached: t.originType == .remote && store.isTrackPrefixCached(t),
-                                        isCurrent: idx == store.queueIndex,
-                                        isLCDMonochrome: palette.isLCDMonochrome,
-                                        paletteSignature: palSig,
-                                        accent: palette.accent,
-                                        primaryText: palette.primaryText,
-                                        secondaryText: palette.secondaryText,
-                                        invertedHighlightBg: palette.invertedHighlightBg,
-                                        invertedHighlightText: palette.invertedHighlightText,
-                                        compactHeader: compactHeader,
-                                        onSelect: {
-                                            queueSelection.selectedQueueIndex = idx
-                                        },
-                                        onPlay: {
-                                            guard !store.isSkinTransitionInputGuarded else { return }
-                                            queueSelection.selectedQueueIndex = idx
-                                            store.queueIndex = idx
-                                            store.commandBus.playTrack(t, inQueue: store.playQueue)
-                                        }
-                                    )
-                                    .equatable()
-                                    .id(Self.queueRowAnchorID(idx))
-                                    .contextMenu {
-                                        Button("立即播放") {
-                                            guard !store.isSkinTransitionInputGuarded else { return }
-                                            queueSelection.selectedQueueIndex = idx
-                                            store.queueIndex = idx
-                                            store.commandBus.playTrack(t, inQueue: store.playQueue)
-                                        }
-                                        Divider()
-                                        Button(t.isFavorite ? "取消红心收藏" : "红心收藏（永久保留）") {
-                                            store.toggleFavorite(for: t)
-                                        }
-                                        Button("添加到歌单…") {
-                                            store.addToPlaylistTrackIDs = [t.id]
-                                        }
-                                        if t.originType == .local && !t.folderPath.isEmpty && !store.isLocalFolderWatched(t.folderPath) {
-                                            Divider()
-                                            Button("将所在目录加入曲库") {
-                                                store.promoteFolderToLibrary(t.folderPath)
+                    if isSearching && !isFilteringSearch && filteredQueueIndices.isEmpty {
+                        VStack(spacing: 9) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 20, weight: .light))
+                                .foregroundColor(palette.secondaryText.opacity(0.55))
+
+                            Text("队列中未找到「\(trimmedSearchQuery)」")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(palette.secondaryText)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+
+                            HStack(spacing: 7) {
+                                Button("清空搜索") {
+                                    searchQuery = ""
+                                }
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(palette.primaryText)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(palette.cardSurface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(palette.border, lineWidth: 0.8)
+                                )
+                                .buttonStyle(.plain)
+
+                                Button("在曲库中查找") {
+                                    store.searchQuery = trimmedSearchQuery
+                                    store.commandBus.openLibrary()
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent.opacity(0.14))
+                                )
+                                .buttonStyle(.plain)
+                                .help("带当前关键词打开完整曲库 (⌘L)")
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        LayoutIsolationBarrier {
+                            ScrollView {
+                                LazyVStack(spacing: 3) {
+                                    if isSearching {
+                                        ForEach(filteredQueueIndices, id: \.self) { idx in
+                                            if idx >= 0, idx < store.playQueue.count {
+                                                queueRowView(at: idx, palSig: palSig)
                                             }
+                                        }
+                                    } else {
+                                        ForEach(store.playQueue.indices, id: \.self) { idx in
+                                            queueRowView(at: idx, palSig: palSig)
                                         }
                                     }
                                 }
+                                .padding(.horizontal, 6)
+                                .padding(.bottom, 8)
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.bottom, 8)
                         }
-                    }
-                    .onAppear {
-                        DispatchQueue.main.async {
-                            scrollToActiveQueueTrack(proxy: scrollProxy, animated: false, force: true)
-                        }
-                    }
-                    .onChange(of: store.queueIndex) { _, _ in
-                        scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
-                    }
-                    .onChange(of: store.currentTrack?.id) { _, _ in
-                        scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
-                    }
-                    .onChange(of: store.isHardwareLibraryExpanded) { _, expanded in
-                        if !expanded {
+                        .onAppear {
+                            guard !isSearching else { return }
                             DispatchQueue.main.async {
                                 scrollToActiveQueueTrack(proxy: scrollProxy, animated: false, force: true)
                             }
                         }
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-                        // When returning from standalone Library window back to the hardware deck,
-                        // sync the queue scroll anchor whenever the active song changed while inactive.
-                        scrollToActiveQueueTrack(proxy: scrollProxy, animated: false, force: false)
+                        .onChange(of: isSearching) { _, searching in
+                            if !searching {
+                                DispatchQueue.main.async {
+                                    scrollToActiveQueueTrack(proxy: scrollProxy, animated: false, force: true)
+                                }
+                            }
+                        }
+                        .onChange(of: store.queueIndex) { _, newIdx in
+                            if queueSelection.selectedQueueIndex != newIdx {
+                                queueSelection.selectedQueueIndex = nil
+                            }
+                            guard !isSearching else { return }
+                            scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
+                        }
+                        .onChange(of: store.currentTrack?.id) { _, _ in
+                            if queueSelection.selectedQueueIndex != store.queueIndex {
+                                queueSelection.selectedQueueIndex = nil
+                            }
+                            guard !isSearching else { return }
+                            scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
+                        }
+                        .onChange(of: store.isHardwareLibraryExpanded) { _, expanded in
+                            if !expanded && !isSearching {
+                                DispatchQueue.main.async {
+                                    scrollToActiveQueueTrack(proxy: scrollProxy, animated: false, force: true)
+                                }
+                            }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                            guard !isSearching else { return }
+                            // When returning from standalone Library window back to the hardware deck,
+                            // sync the queue scroll anchor whenever the active song changed while inactive.
+                            scrollToActiveQueueTrack(proxy: scrollProxy, animated: false, force: false)
+                        }
                     }
 
                     queueMicroFooter(onLocateCurrent: {
-                        scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
+                        if isSearching {
+                            searchQuery = ""
+                            DispatchQueue.main.async {
+                                scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
+                            }
+                        } else {
+                            scrollToActiveQueueTrack(proxy: scrollProxy, animated: true, force: true)
+                        }
                     })
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queueRowView(at idx: Int, palSig: String) -> some View {
+        let t = store.playQueue[idx]
+        PlayQueueRowView(
+            queueSelection: queueSelection,
+            index: idx,
+            title: t.title,
+            artist: t.artist,
+            artworkKey: t.artworkKey,
+            localAudioPath: t.originType == .local ? t.filePath : nil,
+            isRemote: t.originType == .remote,
+            isCached: t.originType == .remote && store.isTrackPrefixCached(t),
+            isCurrent: idx == store.queueIndex,
+            isLCDMonochrome: palette.isLCDMonochrome,
+            paletteSignature: palSig,
+            accent: palette.accent,
+            primaryText: palette.primaryText,
+            secondaryText: palette.secondaryText,
+            invertedHighlightBg: palette.invertedHighlightBg,
+            invertedHighlightText: palette.invertedHighlightText,
+            compactHeader: compactHeader,
+            onSelect: {
+                queueSelection.selectedQueueIndex = idx
+            },
+            onPlay: {
+                guard !store.isSkinTransitionInputGuarded else { return }
+                queueSelection.selectedQueueIndex = idx
+                store.queueIndex = idx
+                store.commandBus.playTrack(t, inQueue: store.playQueue)
+            }
+        )
+        .equatable()
+        .id(Self.queueRowAnchorID(idx))
+        .contextMenu {
+            Button("立即播放") {
+                guard !store.isSkinTransitionInputGuarded else { return }
+                queueSelection.selectedQueueIndex = idx
+                store.queueIndex = idx
+                store.commandBus.playTrack(t, inQueue: store.playQueue)
+            }
+            Divider()
+            Button(t.isFavorite ? "取消红心收藏" : "红心收藏（永久保留）") {
+                store.toggleFavorite(for: t)
+            }
+            Button("添加到歌单…") {
+                store.addToPlaylistTrackIDs = [t.id]
+            }
+            if t.originType == .local && !t.folderPath.isEmpty && !store.isLocalFolderWatched(t.folderPath) {
+                Divider()
+                Button("将所在目录加入曲库") {
+                    store.promoteFolderToLibrary(t.folderPath)
                 }
             }
         }
@@ -423,6 +746,9 @@ public struct PlayQueueDrawerView: View {
 
     private func queueMicroFooter(onLocateCurrent: @escaping () -> Void) -> some View {
         let repeatActive = store.repeatMode != .off
+        let footerCountLabel: String = isSearching
+            ? "匹配 \(filteredQueueIndices.count) / \(store.playQueue.count)"
+            : "\(store.playQueue.isEmpty ? 0 : min(store.queueIndex + 1, store.playQueue.count)) / \(store.playQueue.count)"
         return VStack(spacing: 0) {
             Rectangle()
                 .fill(palette.border.opacity(0.65))
@@ -430,14 +756,14 @@ public struct PlayQueueDrawerView: View {
 
             HStack(spacing: 6) {
                 Button(action: onLocateCurrent) {
-                    Text(verbatim: "\(store.playQueue.isEmpty ? 0 : min(store.queueIndex + 1, store.playQueue.count)) / \(store.playQueue.count)")
+                    Text(verbatim: footerCountLabel)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(palette.secondaryText)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("定位到当前播放曲目")
+                .help(isSearching ? "清空搜索并定位到当前播放曲目" : "定位到当前播放曲目")
 
                 Spacer(minLength: 4)
 
@@ -502,6 +828,7 @@ public struct PlayQueueDrawerView: View {
                         if store.playQueue.count > 15 {
                             isClearQueueConfirmPresented = true
                         } else {
+                            searchQuery = ""
                             store.clearPlayQueueWithUndo()
                         }
                     }
@@ -531,12 +858,41 @@ public struct PlayQueueDrawerView: View {
                     .foregroundColor(palette.secondaryText)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if isSearching && !isFilteringSearch && filteredHistoryEntries.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundColor(palette.secondaryText.opacity(0.55))
+                Text("历史记录中未找到「\(trimmedSearchQuery)」")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
+                    .multilineTextAlignment(.center)
+                Button("清空搜索") {
+                    searchQuery = ""
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(palette.primaryText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(palette.cardSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(palette.border, lineWidth: 0.8)
+                )
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let palSig = paletteSignature
+            let visibleHistory = isSearching ? filteredHistoryEntries : store.playHistory
             LayoutIsolationBarrier {
                 ScrollView {
                     LazyVStack(spacing: 3) {
-                        ForEach(store.playHistory) { entry in
+                        ForEach(visibleHistory) { entry in
                             let t = entry.track
                             PlayQueueHistoryRowView(
                                 queueSelection: queueSelection,
@@ -680,8 +1036,9 @@ public struct PlayQueueRowView: View, Equatable {
 
     public var body: some View {
         let isSelected = (queueSelection.selectedQueueIndex == index)
-        let activeText = ((isCurrent || isSelected) && isLCDMonochrome) ? invertedHighlightText : (isCurrent ? accent : primaryText)
-        let activeSub = ((isCurrent || isSelected) && isLCDMonochrome) ? invertedHighlightText.opacity(0.8) : secondaryText
+        let isSelectedOnly = isSelected && !isCurrent
+        let activeText = (isCurrent && isLCDMonochrome) ? invertedHighlightText : (isCurrent ? accent : primaryText)
+        let activeSub = (isCurrent && isLCDMonochrome) ? invertedHighlightText.opacity(0.8) : secondaryText
         let coverSize: CGFloat = compactHeader ? 26 : 32
         let indexLabel = isCurrent ? "♫" : PlayQueueRowHelper.formatTrackIndex(zeroBasedIndex: index)
 
@@ -745,11 +1102,20 @@ public struct PlayQueueRowView: View, Equatable {
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(
-                    isSelected
-                        ? (isLCDMonochrome ? invertedHighlightBg : accent.opacity(0.22))
-                        : (isCurrent
-                            ? (isLCDMonochrome ? invertedHighlightBg.opacity(0.85) : accent.opacity(0.13))
+                    isCurrent
+                        ? (isLCDMonochrome ? invertedHighlightBg : accent.opacity(0.16))
+                        : (isSelectedOnly
+                            ? (isLCDMonochrome ? invertedHighlightBg.opacity(0.18) : accent.opacity(0.22))
                             : (isRowHovered ? primaryText.opacity(0.06) : Color.clear))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(
+                    isSelectedOnly
+                        ? (isLCDMonochrome ? invertedHighlightBg.opacity(0.65) : accent.opacity(0.55))
+                        : Color.clear,
+                    lineWidth: 1.0
                 )
         )
         .overlay(
@@ -904,6 +1270,8 @@ public struct SyncedLyricsView: View {
     public var immersive: Bool = false
     public var compactDualBay: Bool = false
 
+    @State private var followState = LyricsAutoFollowState()
+
     @MainActor
     public init(store: TapeAmpStore, palette: SkinPalette, immersive: Bool = false, compactDualBay: Bool = false) {
         self.store = store
@@ -911,6 +1279,15 @@ public struct SyncedLyricsView: View {
         self.palette = palette
         self.immersive = immersive
         self.compactDualBay = compactDualBay
+    }
+
+    private var activeTargetLineIndex: Int? {
+        let count = store.parsedLyrics.lines.count
+        guard count > 0 else { return nil }
+        if let idx = lyricClock.activeLyricIndex, idx >= 0, idx < count {
+            return idx
+        }
+        return 0
     }
 
     public var body: some View {
@@ -936,16 +1313,55 @@ public struct SyncedLyricsView: View {
                         .controlSize(.mini)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     Button("-0.5s") { store.lyricOffsetSeconds -= 0.5 }
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .foregroundColor(palette.secondaryText)
                         .buttonStyle(.plain)
+                        .help("歌词提前 0.5 秒")
                     Button("+0.5s") { store.lyricOffsetSeconds += 0.5 }
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .foregroundColor(palette.secondaryText)
                         .buttonStyle(.plain)
+                        .help("歌词延后 0.5 秒")
+
+                    Button {
+                        store.showDesktopLyrics.toggle()
+                    } label: {
+                        Text("桌面歌词")
+                            .font(.system(size: 9.5, weight: store.showDesktopLyrics ? .bold : .semibold))
+                            .foregroundColor(
+                                store.showDesktopLyrics
+                                    ? (palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent)
+                                    : palette.secondaryText
+                            )
+                            .padding(.horizontal, 6)
+                            .frame(height: compactDualBay ? 16 : 19)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                    .fill(
+                                        store.showDesktopLyrics
+                                            ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent.opacity(0.18))
+                                            : (palette.isLCDMonochrome ? Color.black.opacity(0.08) : palette.cardSurface)
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                    .strokeBorder(
+                                        store.showDesktopLyrics
+                                            ? (palette.isLCDMonochrome ? palette.invertedHighlightBg : palette.accent.opacity(0.45))
+                                            : palette.border,
+                                        lineWidth: 0.7
+                                    )
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help(store.showDesktopLyrics ? "关闭桌面悬浮歌词" : "开启桌面悬浮歌词")
+                    .accessibilityLabel("桌面悬浮歌词")
+                    .accessibilityValue(store.showDesktopLyrics ? "已开启" : "已关闭")
 
                     Menu {
                         Button("在线搜词（仅保存曲库）") {
@@ -955,16 +1371,16 @@ public struct SyncedLyricsView: View {
                             Task { await store.fetchOnlineLyricsForCurrentTrack(writeToFile: true) }
                         }
                         Divider()
-                        Toggle("桌面悬浮歌词", isOn: $store.showDesktopLyrics)
                         Toggle("顶部菜单栏歌词", isOn: $store.showMenuBarLyrics)
                     } label: {
                         Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
                             .foregroundColor(palette.secondaryText)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .help("歌词搜索与菜单栏歌词")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, compactDualBay ? 3 : 5)
@@ -1035,75 +1451,278 @@ public struct SyncedLyricsView: View {
             } else {
                 LayoutIsolationBarrier {
                     ScrollViewReader { proxy in
-                        ScrollView(showsIndicators: false) {
-                            LazyVStack(alignment: immersive ? .leading : .center, spacing: immersive ? 18 : (compactDualBay ? 5 : 9)) {
-                                Spacer().frame(height: immersive ? 36 : (compactDualBay ? 8 : 20))
-                                ForEach(store.parsedLyrics.lines.indices, id: \.self) { idx in
-                                    let line = store.parsedLyrics.lines[idx]
-                                    let isActive = (idx == lyricClock.activeLyricIndex)
-                                    let useInvertedLCD = !immersive && palette.isLCDMonochrome && isActive
-                                    VStack(alignment: immersive ? .leading : .center, spacing: compactDualBay ? 1 : 2.5) {
-                                        Text(line.text)
-                                            .font(.system(
-                                                size: immersive ? (isActive ? 25 : 19) : (compactDualBay ? (isActive ? 12.5 : 11) : (isActive ? 14 : 12)),
-                                                weight: isActive ? .bold : .medium
-                                            ))
-                                            .foregroundColor(
-                                                useInvertedLCD
-                                                    ? palette.invertedHighlightText
-                                                    : (isActive
-                                                        ? (immersive ? .white : palette.accent)
-                                                        : (immersive ? .white.opacity(0.45) : palette.primaryText.opacity(palette.isLCDMonochrome ? 0.78 : 0.62)))
-                                            )
-                                            .multilineTextAlignment(immersive ? .leading : .center)
-
-                                        if let trans = line.translation, !trans.isEmpty {
-                                            Text(trans)
-                                                .font(.system(size: immersive ? 14.5 : (compactDualBay ? 9.5 : 10.5)))
+                        ZStack(alignment: .bottomTrailing) {
+                            ScrollView(showsIndicators: false) {
+                                LazyVStack(alignment: immersive ? .leading : .center, spacing: immersive ? 18 : (compactDualBay ? 5 : 9)) {
+                                    Spacer().frame(height: immersive ? 36 : (compactDualBay ? 8 : 20))
+                                    ForEach(store.parsedLyrics.lines.indices, id: \.self) { idx in
+                                        let line = store.parsedLyrics.lines[idx]
+                                        let isActive = (idx == lyricClock.activeLyricIndex)
+                                        let useInvertedLCD = !immersive && palette.isLCDMonochrome && isActive
+                                        VStack(alignment: immersive ? .leading : .center, spacing: compactDualBay ? 1 : 2.5) {
+                                            Text(line.text)
+                                                .font(.system(
+                                                    size: immersive ? (isActive ? 25 : 19) : (compactDualBay ? (isActive ? 12.5 : 11) : (isActive ? 14 : 12)),
+                                                    weight: isActive ? .bold : .medium
+                                                ))
                                                 .foregroundColor(
                                                     useInvertedLCD
-                                                        ? palette.invertedHighlightText.opacity(0.86)
+                                                        ? palette.invertedHighlightText
                                                         : (isActive
-                                                            ? (immersive ? .white.opacity(0.82) : palette.primaryText.opacity(0.85))
-                                                            : (immersive ? .white.opacity(0.35) : palette.secondaryText.opacity(0.70)))
+                                                            ? (immersive ? .white : palette.accent)
+                                                            : (immersive ? .white.opacity(0.45) : palette.primaryText.opacity(palette.isLCDMonochrome ? 0.78 : 0.62)))
                                                 )
                                                 .multilineTextAlignment(immersive ? .leading : .center)
+
+                                            if let trans = line.translation, !trans.isEmpty {
+                                                Text(trans)
+                                                    .font(.system(size: immersive ? 14.5 : (compactDualBay ? 9.5 : 10.5)))
+                                                    .foregroundColor(
+                                                        useInvertedLCD
+                                                            ? palette.invertedHighlightText.opacity(0.86)
+                                                            : (isActive
+                                                                ? (immersive ? .white.opacity(0.82) : palette.primaryText.opacity(0.85))
+                                                                : (immersive ? .white.opacity(0.35) : palette.secondaryText.opacity(0.70)))
+                                                    )
+                                                    .multilineTextAlignment(immersive ? .leading : .center)
+                                            }
+                                        }
+                                        .padding(.horizontal, useInvertedLCD ? 9 : 4)
+                                        .padding(.vertical, useInvertedLCD ? 3.5 : 1)
+                                        .frame(maxWidth: .infinity, alignment: immersive ? .leading : .center)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                                .fill(useInvertedLCD ? palette.invertedHighlightBg : Color.clear)
+                                        )
+                                        .padding(.horizontal, immersive ? 4 : 10)
+                                        .id(idx)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            guard !store.isSkinTransitionInputGuarded else { return }
+                                            if line.timestamp >= 0 {
+                                                // Tapping any lyric line seeks AND resumes auto-follow cleanly
+                                                followState.resumeAutoFollow(at: CFAbsoluteTimeGetCurrent())
+                                                store.commandBus.seek(to: line.timestamp)
+                                                scrollToLyricLine(idx, proxy: proxy, animated: true)
+                                            }
                                         }
                                     }
-                                    .padding(.horizontal, useInvertedLCD ? 9 : 4)
-                                    .padding(.vertical, useInvertedLCD ? 3.5 : 1)
-                                    .frame(maxWidth: .infinity, alignment: immersive ? .leading : .center)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                                            .fill(useInvertedLCD ? palette.invertedHighlightBg : Color.clear)
-                                    )
-                                    .padding(.horizontal, immersive ? 4 : 10)
-                                    .id(idx)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        guard !store.isSkinTransitionInputGuarded else { return }
-                                        if line.timestamp >= 0 {
-                                            store.commandBus.seek(to: line.timestamp)
-                                        }
-                                    }
+                                    Spacer().frame(height: immersive ? 160 : (compactDualBay ? 24 : 60))
                                 }
-                                Spacer().frame(height: immersive ? 160 : (compactDualBay ? 24 : 60))
+                                .background(
+                                    LyricsUserScrollObserverBridge { isExplicit in
+                                        let now = CFAbsoluteTimeGetCurrent()
+                                        if followState.registerUserScroll(at: now, isExplicitUserInput: isExplicit) {
+                                            // State updated cleanly without fighting the user's scroll gesture
+                                        }
+                                    }
+                                    .frame(width: 1, height: 1)
+                                )
+                            }
+
+                            // Floating "回到当前" pill shown ONLY while user is manually browsing synced lyrics
+                            if followState.isUserBrowsing, let targetIdx = lyricClock.activeLyricIndex,
+                               targetIdx >= 0, targetIdx < store.parsedLyrics.lines.count {
+                                returnToCurrentLyricPill {
+                                    followState.resumeAutoFollow(at: CFAbsoluteTimeGetCurrent())
+                                    scrollToLyricLine(targetIdx, proxy: proxy, animated: true)
+                                }
+                                .padding(.trailing, immersive ? 16 : 10)
+                                .padding(.bottom, immersive ? 16 : 10)
+                                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                            }
+                        }
+                        .animation(.easeOut(duration: 0.18), value: followState.isUserBrowsing)
+                        .onAppear {
+                            // Returning from Comments / Queue / Library / skin switch always snaps straight to the singing line!
+                            snapToActiveLyricOnReentry(proxy: proxy)
+                        }
+                        .onChange(of: store.currentTrack?.id) { _, _ in
+                            snapToActiveLyricOnReentry(proxy: proxy)
+                        }
+                        .onChange(of: store.parsedLyrics.lines.count) { _, newCount in
+                            guard newCount > 0 else { return }
+                            snapToActiveLyricOnReentry(proxy: proxy)
+                        }
+                        .onChange(of: store.isHardwareLibraryExpanded) { _, expanded in
+                            if !expanded {
+                                snapToActiveLyricOnReentry(proxy: proxy)
                             }
                         }
                         .onChange(of: lyricClock.activeLyricIndex) { _, newIdx in
-                            guard let i = newIdx, store.shouldAnimateVisuals else { return }
-                            if store.isAppActive {
-                                withAnimation(.easeInOut(duration: 0.28)) {
-                                    proxy.scrollTo(i, anchor: .center)
-                                }
-                            } else {
-                                proxy.scrollTo(i, anchor: .center)
-                            }
+                            guard followState.shouldAutoScrollOnActiveLineChange,
+                                  let i = newIdx,
+                                  store.shouldAnimateVisuals else { return }
+                            scrollToLyricLine(i, proxy: proxy, animated: store.isAppActive)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func snapToActiveLyricOnReentry(proxy: ScrollViewProxy) {
+        followState.resumeAutoFollow(at: CFAbsoluteTimeGetCurrent(), suppressionWindow: 0.55)
+        DispatchQueue.main.async {
+            guard !followState.isUserBrowsing, let target = activeTargetLineIndex else { return }
+            scrollToLyricLine(target, proxy: proxy, animated: false)
+        }
+        // Second layout-settled pass guarantees accurate centering on tall multi-line bilingual LazyVStacks
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            guard !followState.isUserBrowsing, let target = activeTargetLineIndex else { return }
+            scrollToLyricLine(target, proxy: proxy, animated: false)
+        }
+    }
+
+    private func scrollToLyricLine(_ idx: Int, proxy: ScrollViewProxy, animated: Bool) {
+        guard idx >= 0, idx < store.parsedLyrics.lines.count else { return }
+        followState.beginProgrammaticScroll(at: CFAbsoluteTimeGetCurrent())
+        if animated {
+            withAnimation(.easeOut(duration: 0.30)) {
+                proxy.scrollTo(idx, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(idx, anchor: .center)
+        }
+    }
+
+    private func returnToCurrentLyricPill(action: @escaping () -> Void) -> some View {
+        let fg: Color = immersive
+            ? .white
+            : (palette.isLCDMonochrome ? palette.invertedHighlightText : palette.accent)
+        let bg: Color = immersive
+            ? Color.black.opacity(0.62)
+            : (palette.isLCDMonochrome
+                ? palette.invertedHighlightBg
+                : (palette.isLight ? Color.white.opacity(0.94) : Color(hex: "#1c2028").opacity(0.94)))
+        let stroke: Color = immersive
+            ? Color.white.opacity(0.28)
+            : (palette.isLCDMonochrome ? palette.invertedHighlightText.opacity(0.35) : palette.accent.opacity(0.38))
+
+        return Button(action: action) {
+            HStack(spacing: 4.5) {
+                Image(systemName: "scope")
+                    .font(.system(size: compactDualBay ? 9.5 : 10.5, weight: .semibold))
+                Text("回到当前")
+                    .font(.system(size: compactDualBay ? 10 : 10.8, weight: .semibold))
+            }
+            .foregroundColor(fg)
+            .padding(.horizontal, compactDualBay ? 8 : 10)
+            .padding(.vertical, compactDualBay ? 4 : 5.5)
+            .background(Capsule(style: .continuous).fill(bg))
+            .overlay(Capsule(style: .continuous).strokeBorder(stroke, lineWidth: 0.9))
+            .shadow(color: Color.black.opacity(palette.isLight && !immersive ? 0.16 : 0.42), radius: 6, x: 0, y: 2.5)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("定位到正在播放的歌词并恢复自动滚动")
+    }
+}
+
+/// AppKit bridge observing genuine user scroll gestures (trackpad live scroll, discrete mouse wheel,
+/// and scrollbar thumb dragging) on the enclosing `NSScrollView`, with deterministic monitor cleanup.
+private struct LyricsUserScrollObserverBridge: NSViewRepresentable {
+    let onUserScroll: (_ isExplicitUserInput: Bool) -> Void
+
+    func makeNSView(context: Context) -> LyricsScrollObserverNSView {
+        let view = LyricsScrollObserverNSView()
+        view.onUserScroll = onUserScroll
+        return view
+    }
+
+    func updateNSView(_ nsView: LyricsScrollObserverNSView, context: Context) {
+        nsView.onUserScroll = onUserScroll
+        nsView.attachIfNeeded()
+    }
+
+    static func dismantleNSView(_ nsView: LyricsScrollObserverNSView, coordinator: ()) {
+        nsView.detach()
+    }
+}
+
+private final class LyricsScrollObserverNSView: NSView {
+    var onUserScroll: ((_ isExplicitUserInput: Bool) -> Void)?
+    private weak var observedScrollView: NSScrollView?
+    private var notificationTokens: [NSObjectProtocol] = []
+    private var wheelMonitor: Any?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            detach()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            detach()
+        } else {
+            attachIfNeeded()
+            DispatchQueue.main.async { [weak self] in
+                self?.attachIfNeeded()
+            }
+        }
+    }
+
+    func attachIfNeeded() {
+        guard window != nil, let sv = enclosingScrollView else { return }
+        if observedScrollView === sv && !notificationTokens.isEmpty { return }
+        detach()
+        observedScrollView = sv
+        sv.contentView.postsBoundsChangedNotifications = true
+
+        let nc = NotificationCenter.default
+        let t1 = nc.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: sv,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onUserScroll?(true)
+        }
+        let t2 = nc.addObserver(
+            forName: NSScrollView.didLiveScrollNotification,
+            object: sv,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onUserScroll?(true)
+        }
+        let t3 = nc.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: sv.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onUserScroll?(false)
+        }
+        notificationTokens = [t1, t2, t3]
+
+        wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self, weak sv] event in
+            guard let self, let sv, let win = self.window, event.window === win else { return event }
+            if abs(event.scrollingDeltaY) > 0.01 || abs(event.deltaY) > 0.01 {
+                let pt = sv.convert(event.locationInWindow, from: nil)
+                if sv.bounds.contains(pt) {
+                    self.onUserScroll?(true)
+                }
+            }
+            return event
+        }
+    }
+
+    func detach() {
+        let nc = NotificationCenter.default
+        for tok in notificationTokens {
+            nc.removeObserver(tok)
+        }
+        notificationTokens.removeAll()
+        if let mon = wheelMonitor {
+            NSEvent.removeMonitor(mon)
+            wheelMonitor = nil
+        }
+        observedScrollView = nil
+    }
+
+    deinit {
+        detach()
     }
 }
 

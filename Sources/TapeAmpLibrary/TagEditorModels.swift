@@ -335,7 +335,7 @@ public enum AlbumConsistencyAnalyzer {
     }
 
     private static func primaryArtist(_ artist: String) -> String {
-        let seps = [" / ", "/", " & ", "&", "、", " feat. ", " ft. "]
+        let seps = [" / ", "/", " & ", "&", "、", " feat. ", " ft. ", " featuring "]
         var out = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         for sep in seps {
             if let r = out.range(of: sep, options: .caseInsensitive) {
@@ -344,6 +344,207 @@ public enum AlbumConsistencyAnalyzer {
             }
         }
         return out
+    }
+
+    private static func isPlaceholderArtist(_ artist: String) -> Bool {
+        let low = normalizeArtistCore(artist)
+        return low.isEmpty || low == "未知艺术家" || low == "unknownartist" || low == "unknown"
+    }
+
+    private static func isCompilationArtistMarker(_ artist: String) -> Bool {
+        let low = normalizeArtistCore(artist)
+        return low == "variousartists" || low == "various" || low == "va" || low == "群星" || low == "合辑"
+    }
+
+    /// Normalizes artist text for similarity comparison: Trad->Simp, lowercase, diacritic-folded (`Beyoncé` == `Beyonce`), stripped punctuation/spaces.
+    public static func normalizeArtistCore(_ artist: String) -> String {
+        let simp = EncodingFixer.convertChineseScript(artist, to: .simplified)
+            .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
+        let filtered = simp.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar) &&
+            !CharacterSet.punctuationCharacters.contains(scalar) &&
+            !CharacterSet.symbols.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
+    private static func artistTokens(_ artist: String) -> [String] {
+        let unified = EncodingFixer.convertChineseScript(artist, to: .simplified)
+            .replacingOccurrences(of: "（", with: "(")
+            .replacingOccurrences(of: "）", with: ")")
+            .replacingOccurrences(of: "、", with: "/")
+            .replacingOccurrences(of: "&", with: "/")
+            .replacingOccurrences(of: " feat. ", with: "/", options: .caseInsensitive)
+            .replacingOccurrences(of: " ft. ", with: "/", options: .caseInsensitive)
+            .replacingOccurrences(of: " featuring ", with: "/", options: .caseInsensitive)
+            .replacingOccurrences(of: " × ", with: "/")
+            .replacingOccurrences(of: ",", with: "/")
+
+        var tokens: [String] = []
+        for rawPart in unified.components(separatedBy: "/") {
+            let trimmed = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            // Also split parenthesized aliases like "周杰伦 (Jay Chou)" -> ["周杰伦", "jaychou"]
+            if let open = trimmed.firstIndex(of: "("), let close = trimmed.lastIndex(of: ")"), open < close {
+                let outer = String(trimmed[..<open]).trimmingCharacters(in: .whitespaces)
+                let inner = String(trimmed[trimmed.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
+                let oNorm = normalizeArtistCore(outer)
+                let iNorm = normalizeArtistCore(inner)
+                if !oNorm.isEmpty { tokens.append(oNorm) }
+                if !iNorm.isEmpty { tokens.append(iNorm) }
+            } else {
+                let norm = normalizeArtistCore(trimmed)
+                if !norm.isEmpty { tokens.append(norm) }
+            }
+        }
+        return tokens
+    }
+
+    /// Computes normalized text overlap (`0.0 ... 1.0`) between two artist names.
+    /// - Exact/diacritic/Trad-Simp match or shared collaboration token (`周杰伦` vs `周杰伦 / 梁心颐`): `1.0`
+    /// - Prefix containment (e.g. `周杰伦` vs `周杰伦Jay`): `>= 0.72`
+    /// - High character/bigram Sørensen-Dice similarity (typos / minor variants): `0.55 ... 0.99`
+    /// - Completely unrelated artists (`王心凌` vs `Beyoncé`, or single shared surname `林俊杰` vs `林忆莲`): `< 0.55` (0.0 for disjoint!)
+    public static func artistTextOverlapRatio(_ lhs: String, _ rhs: String) -> Double {
+        let t1 = artistTokens(lhs).filter { !isPlaceholderArtist($0) }
+        let t2 = artistTokens(rhs).filter { !isPlaceholderArtist($0) }
+        guard !t1.isEmpty, !t2.isEmpty else { return 0.0 }
+
+        var best = 0.0
+        for a in t1 {
+            for b in t2 {
+                if a == b { return 1.0 }
+                let short = a.count <= b.count ? a : b
+                let long = a.count <= b.count ? b : a
+
+                // Prefix match (requires >= 2 chars so a single shared surname like "林" never false-matches!)
+                if short.count >= 2 && long.hasPrefix(short) {
+                    let ratio = Double(short.count) / Double(long.count)
+                    best = max(best, max(0.72, ratio))
+                    continue
+                }
+
+                // Substring containment for >= 3 chars (e.g. "jaychou" inside "周杰伦jaychou")
+                if short.count >= 3 && long.contains(short) {
+                    let ratio = Double(short.count) / Double(long.count)
+                    best = max(best, max(0.66, ratio))
+                    continue
+                }
+
+                // Shared leading prefix (requires >= 2 chars AND >= 50% of the longer name, e.g. 王心凌/王心淩 or 周杰伦/周杰伦Jay)
+                let aChars = Array(a)
+                let bChars = Array(b)
+                var commonPrefix = 0
+                let minLen = min(aChars.count, bChars.count)
+                while commonPrefix < minLen && aChars[commonPrefix] == bChars[commonPrefix] {
+                    commonPrefix += 1
+                }
+                let maxLen = max(aChars.count, bChars.count)
+                if commonPrefix >= 2 {
+                    let prefixRatio = Double(commonPrefix) / Double(maxLen)
+                    if prefixRatio >= 0.50 {
+                        best = max(best, max(0.65, prefixRatio))
+                    }
+                }
+
+                // Character multiset Sørensen-Dice + Bigram Dice (prevents disjoint Latin words colliding on common vowels)
+                var aFreq: [Character: Int] = [:]
+                for ch in aChars { aFreq[ch, default: 0] += 1 }
+                var sharedChars = 0
+                for ch in bChars {
+                    if let c = aFreq[ch], c > 0 {
+                        sharedChars += 1
+                        aFreq[ch] = c - 1
+                    }
+                }
+                let charDice = Double(2 * sharedChars) / Double(aChars.count + bChars.count)
+
+                if aChars.count >= 3 && bChars.count >= 3 {
+                    var aBigrams: [String: Int] = [:]
+                    for i in 0..<(aChars.count - 1) {
+                        let bg = String([aChars[i], aChars[i + 1]])
+                        aBigrams[bg, default: 0] += 1
+                    }
+                    var sharedBigrams = 0
+                    for i in 0..<(bChars.count - 1) {
+                        let bg = String([bChars[i], bChars[i + 1]])
+                        if let c = aBigrams[bg], c > 0 {
+                            sharedBigrams += 1
+                            aBigrams[bg] = c - 1
+                        }
+                    }
+                    let bigramDice = Double(2 * sharedBigrams) / Double((aChars.count - 1) + (bChars.count - 1))
+                    best = max(best, bigramDice * 0.6 + charDice * 0.4)
+                } else {
+                    best = max(best, charDice)
+                }
+            }
+        }
+        return best
+    }
+
+    public static func artistsAreRelated(_ lhs: String, _ rhs: String, threshold: Double = 0.55) -> Bool {
+        artistTextOverlapRatio(lhs, rhs) >= threshold
+    }
+
+    /// Partitions tracks sharing a normalized album key into connected components whose artists have prefix/token/high text overlap.
+    /// Prevents unrelated artists who happen to share an album title (e.g. 王心凌 "Baby Boy" vs Beyoncé "Baby Boy") from ever merging!
+    private static func clusterByRelatedArtists(_ items: [BatchTagProposal]) -> [[BatchTagProposal]] {
+        let n = items.count
+        guard n >= 2 else { return items.isEmpty ? [] : [items] }
+
+        // Each track's artist fingerprint combines explicit albumArtist + track artist so feat. mismatches still link cleanly.
+        let artistPairs: [(aa: String, art: String, folder: String)] = items.map { p in
+            (
+                p.proposedAlbumArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+                p.proposedArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+                p.track.folderPath
+            )
+        }
+
+        func tracksLink(_ i: Int, _ j: Int) -> Bool {
+            let a = artistPairs[i]
+            let b = artistPairs[j]
+            let aStr = [a.aa, a.art].filter { !isPlaceholderArtist($0) }.joined(separator: " / ")
+            let bStr = [b.aa, b.art].filter { !isPlaceholderArtist($0) }.joined(separator: " / ")
+            if aStr.isEmpty || bStr.isEmpty {
+                // Only link a track with missing artist if it lives in the exact same physical folder
+                return !a.folder.isEmpty && a.folder == b.folder
+            }
+            if isCompilationArtistMarker(a.aa) && isCompilationArtistMarker(b.aa) {
+                return true
+            }
+            return artistsAreRelated(aStr, bStr)
+        }
+
+        var parent = Array(0..<n)
+        func find(_ x: Int) -> Int {
+            var curr = x
+            while parent[curr] != curr {
+                parent[curr] = parent[parent[curr]]
+                curr = parent[curr]
+            }
+            return curr
+        }
+        func unite(_ a: Int, _ b: Int) {
+            let ra = find(a)
+            let rb = find(b)
+            if ra != rb { parent[ra] = rb }
+        }
+
+        for i in 0..<n {
+            for j in (i + 1)..<n {
+                if tracksLink(i, j) {
+                    unite(i, j)
+                }
+            }
+        }
+
+        var groups: [Int: [BatchTagProposal]] = [:]
+        for i in 0..<n {
+            groups[find(i), default: []].append(items[i])
+        }
+        return groups.keys.sorted().compactMap { groups[$0] }
     }
 
     /// Scans proposals to detect albums fragmented into multiple LibraryDatabase album buckets
@@ -414,8 +615,8 @@ public enum AlbumConsistencyAnalyzer {
         }
 
         // Pass 1: Same physical folder containing tracks with similar album names (or all in an album subfolder) split across buckets.
-        // Guard against flat multi-album directories (e.g. a single "无损音乐/" folder with 50 unrelated albums):
-        // only flag a folder if at least 2 tracks share a normalized album name OR the folder has <= 40 tracks & majority share an album/artist!
+        // Guard against flat multi-album / multi-artist directories (e.g. a single "Downloads/" folder holding 王心凌 Baby Boy + Beyoncé Baby Boy):
+        // require either related artist overlap across the split OR genuine multi-track compilation/OST folder evidence!
         let byFolder = Dictionary(grouping: proposals) { $0.track.folderPath }
         for (folder, folderTracks) in byFolder.sorted(by: { $0.key < $1.key }) where folderTracks.count >= 2 && !folder.isEmpty {
             let buckets = buildBuckets(folderTracks)
@@ -423,50 +624,87 @@ public enum AlbumConsistencyAnalyzer {
 
             let distinctNormAlbums = Set(folderTracks.map { normalizeAlbumKey($0.proposedAlbum) }.filter { !$0.isEmpty && $0 != "未知专辑" })
             let folderName = URL(fileURLWithPath: folder).lastPathComponent
+            let normFolderName = normalizeAlbumKey(folderName)
             let looksLikeAlbumFolder = distinctNormAlbums.count == 1
                 || (distinctNormAlbums.count <= 2 && folderTracks.count <= 40 && buckets.count <= 6)
             guard looksLikeAlbumFolder else { continue }
 
-            let suggested = chooseSuggestedValues(folderTracks)
-            let ids = folderTracks.map(\.id)
-            coveredTrackSets.append(Set(ids))
-            let detail = "目录「\(folderName)」中 \(folderTracks.count) 首曲目被拆分为 \(buckets.count) 个专辑分组"
-            anomalies.append(AlbumAnomalyGroup(
-                id: "folder:\(folder)",
-                reason: .sameFolderSplit,
-                reasonDetail: detail,
-                folderPath: folder,
-                trackIDs: ids,
-                buckets: buckets,
-                suggestedAlbum: suggested.album,
-                suggestedAlbumArtist: suggested.albumArtist
-            ))
+            let artistClusters = clusterByRelatedArtists(folderTracks)
+            let hasCompilationMarker = folderTracks.contains {
+                isCompilationArtistMarker($0.proposedAlbumArtist) || isCompilationArtistMarker($0.proposedArtist)
+            }
+            let folderMatchesAlbumName = distinctNormAlbums.count == 1
+                && !normFolderName.isEmpty
+                && distinctNormAlbums.contains(where: { normFolderName.contains($0) || $0.contains(normFolderName) })
+            let isGenuineCompilationFolder = folderTracks.count >= 3 && (hasCompilationMarker || folderMatchesAlbumName)
+
+            if artistClusters.count == 1 || isGenuineCompilationFolder {
+                let suggested = chooseSuggestedValues(folderTracks)
+                let ids = folderTracks.map(\.id)
+                coveredTrackSets.append(Set(ids))
+                let detail = "目录「\(folderName)」中 \(folderTracks.count) 首曲目被拆分为 \(buckets.count) 个专辑分组"
+                anomalies.append(AlbumAnomalyGroup(
+                    id: "folder:\(folder)",
+                    reason: .sameFolderSplit,
+                    reasonDetail: detail,
+                    folderPath: folder,
+                    trackIDs: ids,
+                    buckets: buckets,
+                    suggestedAlbum: suggested.album,
+                    suggestedAlbumArtist: suggested.albumArtist
+                ))
+            } else {
+                // Only flag sub-clusters within this folder whose artists actually share prefix or high text similarity!
+                for (cIdx, cluster) in artistClusters.enumerated() where cluster.count >= 2 {
+                    let cBuckets = buildBuckets(cluster)
+                    guard cBuckets.count >= 2 else { continue }
+                    let suggested = chooseSuggestedValues(cluster)
+                    let ids = cluster.map(\.id)
+                    coveredTrackSets.append(Set(ids))
+                    let detail = "目录「\(folderName)」中 \(cluster.count) 首曲目被拆分为 \(cBuckets.count) 个专辑分组"
+                    anomalies.append(AlbumAnomalyGroup(
+                        id: "folder:\(folder)#\(cIdx)",
+                        reason: .sameFolderSplit,
+                        reasonDetail: detail,
+                        folderPath: folder,
+                        trackIDs: ids,
+                        buckets: cBuckets,
+                        suggestedAlbum: suggested.album,
+                        suggestedAlbumArtist: suggested.albumArtist
+                    ))
+                }
+            }
         }
 
-        // Pass 2: Same normalized album name (ignoring spaces/case/punctuation/Trad-Simp) split across multiple buckets.
+        // Pass 2: Same normalized album name (ignoring spaces/case/punctuation/Trad-Simp) split across multiple buckets,
+        // STRICTLY clustered by artist prefix/token/text similarity so unrelated artists sharing an album title
+        // (e.g. 王心凌 "Baby Boy" vs Beyoncé "Baby Boy") are NEVER falsely merged!
         let byNormAlbum = Dictionary(grouping: proposals) { p -> String in
             let raw = p.proposedAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
             if raw.isEmpty || raw == "未知专辑" { return "" }
             return normalizeAlbumKey(raw)
         }
         for (normKey, groupTracks) in byNormAlbum.sorted(by: { $0.key < $1.key }) where !normKey.isEmpty && groupTracks.count >= 2 {
-            let buckets = buildBuckets(groupTracks)
-            guard buckets.count >= 2 else { continue }
-            let idSet = Set(groupTracks.map(\.id))
-            if coveredTrackSets.contains(where: { idSet.isSubset(of: $0) }) { continue }
+            let artistClusters = clusterByRelatedArtists(groupTracks)
+            for (cIdx, cluster) in artistClusters.enumerated() where cluster.count >= 2 {
+                let buckets = buildBuckets(cluster)
+                guard buckets.count >= 2 else { continue }
+                let idSet = Set(cluster.map(\.id))
+                if coveredTrackSets.contains(where: { idSet.isSubset(of: $0) }) { continue }
 
-            let suggested = chooseSuggestedValues(groupTracks)
-            let detail = "专辑「\(suggested.album)」共 \(groupTracks.count) 首曲目被拆分为 \(buckets.count) 个分组（存在命名或专辑艺术家不一致）"
-            anomalies.append(AlbumAnomalyGroup(
-                id: "album:\(normKey)",
-                reason: .similarAlbumNameSplit,
-                reasonDetail: detail,
-                folderPath: nil,
-                trackIDs: groupTracks.map(\.id),
-                buckets: buckets,
-                suggestedAlbum: suggested.album,
-                suggestedAlbumArtist: suggested.albumArtist
-            ))
+                let suggested = chooseSuggestedValues(cluster)
+                let detail = "专辑「\(suggested.album)」共 \(cluster.count) 首曲目被拆分为 \(buckets.count) 个分组（存在命名或专辑艺术家不一致）"
+                anomalies.append(AlbumAnomalyGroup(
+                    id: artistClusters.count > 1 ? "album:\(normKey)#\(cIdx)" : "album:\(normKey)",
+                    reason: .similarAlbumNameSplit,
+                    reasonDetail: detail,
+                    folderPath: nil,
+                    trackIDs: cluster.map(\.id),
+                    buckets: buckets,
+                    suggestedAlbum: suggested.album,
+                    suggestedAlbumArtist: suggested.albumArtist
+                ))
+            }
         }
 
         return anomalies

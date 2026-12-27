@@ -742,7 +742,7 @@ public final class BatchTagEngine: @unchecked Sendable {
                 let sid = pref.id
                 if sid == Self.builtInITunesID {
                     group.addTask {
-                        let hits = await self.searchITunes(title: title, artist: artist, duration: duration)
+                        let hits = await self.searchITunes(title: title, artist: artist, album: album, duration: duration)
                         return (sid, hits)
                     }
                 } else if sid == Self.builtInLRCLIBID {
@@ -756,9 +756,10 @@ public final class BatchTagEngine: @unchecked Sendable {
                         let scored = rawHits.enumerated().map { idx, c -> OnlineMetadataCandidate in
                             let base = Self.matchConfidence(
                                 targetTitle: title, targetArtist: artist, targetDuration: duration,
-                                candTitle: c.title, candArtist: c.artist, candDuration: c.duration, candAlbum: c.album
+                                candTitle: c.title, candArtist: c.artist, candDuration: c.duration,
+                                candAlbum: c.album, targetAlbum: album, candTrackNumber: c.trackNumber
                             )
-                            let rankBonus = idx == 0 ? 0.02 : (idx == 1 ? 0.01 : 0.0)
+                            let rankBonus = idx == 0 ? 0.015 : (idx == 1 ? 0.008 : 0.0)
                             let finalScore = max(0.05, min(0.99, base + rankBonus))
                             let dimHint = c.coverDimensionHint.isEmpty ? Self.inferCoverDimensionHint(c.coverURL) : c.coverDimensionHint
                             return OnlineMetadataCandidate(
@@ -833,7 +834,7 @@ public final class BatchTagEngine: @unchecked Sendable {
             }
         }
 
-        let itunesTop = resultsBySource[Self.builtInITunesID]?.first
+        let itunesHits = resultsBySource[Self.builtInITunesID] ?? []
         let bestLyricsCandidate: OnlineMetadataCandidate? = {
             for pref in activeOrder {
                 if let hit = resultsBySource[pref.id]?.first(where: { $0.bestLyrics != nil }) {
@@ -850,6 +851,20 @@ public final class BatchTagEngine: @unchecked Sendable {
             }
             return nil
         }()
+
+        func bestITunesMatch(for item: OnlineMetadataCandidate) -> OnlineMetadataCandidate? {
+            let sameTracks = itunesHits.filter { Self.isLikelySameTrack(item, $0) }
+            guard !sameTracks.isEmpty else { return nil }
+            let targetAlb = !item.album.isEmpty ? item.album : album
+            if !targetAlb.isEmpty {
+                if let exactAlb = sameTracks.first(where: { Self.albumTextOverlapRatio(targetAlb, $0.album) >= 0.72 }) {
+                    return exactAlb
+                }
+            }
+            // Prefer non-compilation / non-single studio album for genre/year enrichment
+            return sameTracks.first(where: { !Self.isSingleOrEPRelease($0.album, title: $0.title, trackNumber: $0.trackNumber) && !Self.isCompilationOrRemixAlbum($0.album, title: $0.title) })
+                ?? sameTracks.first
+        }
 
         var combined: [OnlineMetadataCandidate] = []
         for pref in activeOrder {
@@ -871,11 +886,12 @@ public final class BatchTagEngine: @unchecked Sendable {
                 var plain = item.plainLyrics
                 var extraLabels: [String] = []
 
-                if genre.isEmpty, let it = itunesTop, !it.genre.isEmpty, Self.isLikelySameTrack(item, it) {
+                let matchedITunes = bestITunesMatch(for: item)
+                if genre.isEmpty, let it = matchedITunes, !it.genre.isEmpty {
                     genre = it.genre
                     extraLabels.append("iTunes")
                 }
-                if year == 0, let it = itunesTop, it.year > 0, Self.isLikelySameTrack(item, it) {
+                if year == 0, let it = matchedITunes, it.year > 0 {
                     year = it.year
                 }
                 if scope == .all && cover == nil, let bc = bestCoverCandidate, Self.isLikelySameTrack(item, bc) {
@@ -1000,18 +1016,183 @@ public final class BatchTagEngine: @unchecked Sendable {
             for _ in 0..<min(3, total) { enqueue() }
             for await (idx, cands) in group {
                 updated[idx].candidates = cands
-                let artMissing = !updated[idx].hasEmbeddedArtworkOnDisk || artworkCache.hasKnownMissing(key: updated[idx].track.artworkKey)
-                if let best = cands.first {
-                    updated[idx].applyCandidate(best, policy: policy, scope: scope, artworkMissingOnDisk: artMissing)
-                } else {
-                    updated[idx].statusNote = "未找到匹配结果，可切换音源或微调关键词后重搜"
-                }
                 done += 1
                 onProgress?(done, total)
                 enqueue()
             }
         }
+
+        // Album-First Release Consensus Pass:
+        // When matching >= 2 tracks belonging to the same album + related artist, lock onto the consensus
+        // canonical studio album release (preventing single-track "Single" track-01 hijacks and split reissue years/genres).
+        let chosenMap = Self.selectAlbumConsistentCandidates(
+            proposals: updated,
+            targetIndices: targetIndices
+        )
+        for idx in targetIndices {
+            let artMissing = !updated[idx].hasEmbeddedArtworkOnDisk || artworkCache.hasKnownMissing(key: updated[idx].track.artworkKey)
+            if let best = chosenMap[idx] ?? updated[idx].candidates.first {
+                updated[idx].applyCandidate(best, policy: policy, scope: scope, artworkMissingOnDisk: artMissing)
+            } else {
+                updated[idx].statusNote = "未找到匹配结果，可切换音源或微调关键词后重搜"
+            }
+        }
         return updated
+    }
+
+    /// Re-ranks and harmonizes per-track online candidates across an album batch so tracks from the same album
+    /// anchor onto the same canonical studio release (preventing Single track #1 collisions & mixed reissue years/genres).
+    public static func selectAlbumConsistentCandidates(
+        proposals: [BatchTagProposal],
+        targetIndices: [Int]
+    ) -> [Int: OnlineMetadataCandidate] {
+        var result: [Int: OnlineMetadataCandidate] = [:]
+        guard !targetIndices.isEmpty else { return result }
+
+        // Group target tracks that share a non-empty normalized album AND related artist overlap
+        var albumGroups: [[Int]] = []
+        var ungrouped: [Int] = []
+
+        for idx in targetIndices {
+            let rawAlb = proposals[idx].proposedAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normAlb = (rawAlb.isEmpty || rawAlb == "未知专辑") ? "" : AlbumConsistencyAnalyzer.normalizeAlbumKey(rawAlb)
+            guard !normAlb.isEmpty else {
+                ungrouped.append(idx)
+                continue
+            }
+            let art = proposals[idx].proposedAlbumArtist.isEmpty ? proposals[idx].proposedArtist : proposals[idx].proposedAlbumArtist
+            if let gIdx = albumGroups.firstIndex(where: { grp in
+                guard let firstIdx = grp.first else { return false }
+                let firstAlb = AlbumConsistencyAnalyzer.normalizeAlbumKey(proposals[firstIdx].proposedAlbum)
+                guard firstAlb == normAlb else { return false }
+                let firstArt = proposals[firstIdx].proposedAlbumArtist.isEmpty ? proposals[firstIdx].proposedArtist : proposals[firstIdx].proposedAlbumArtist
+                return AlbumConsistencyAnalyzer.artistsAreRelated(art, firstArt)
+                    || (!proposals[idx].track.folderPath.isEmpty && proposals[idx].track.folderPath == proposals[firstIdx].track.folderPath)
+            }) {
+                albumGroups[gIdx].append(idx)
+            } else {
+                albumGroups.append([idx])
+            }
+        }
+
+        for idx in ungrouped {
+            if let best = proposals[idx].candidates.first {
+                result[idx] = best
+            }
+        }
+
+        for grp in albumGroups {
+            if grp.count < 2 {
+                if let only = grp.first, let best = proposals[only].candidates.first {
+                    result[only] = best
+                }
+                continue
+            }
+
+            let targetAlb = proposals[grp[0]].proposedAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // 1. Vote on canonical studio year & genre across album-matching candidates in the batch
+            var yearVotes: [Int: Double] = [:]
+            var genreVotes: [String: Double] = [:]
+            var albumSpellingVotes: [String: Double] = [:]
+
+            for idx in grp {
+                for cand in proposals[idx].candidates {
+                    let albOverlap = albumTextOverlapRatio(targetAlb, cand.album)
+                    guard albOverlap >= 0.72 else { continue }
+                    let weight = cand.confidence
+                        * (isSingleOrEPRelease(cand.album, title: cand.title, trackNumber: cand.trackNumber) ? 0.2 : 1.0)
+                        * (isReissueOrDeluxeAlbum(cand.album) && !isReissueOrDeluxeAlbum(targetAlb) ? 0.55 : 1.0)
+                    if cand.year >= 1920 && cand.year <= 2100 {
+                        yearVotes[cand.year, default: 0] += weight
+                    }
+                    let g = cand.genre.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !g.isEmpty {
+                        genreVotes[g, default: 0] += weight
+                    }
+                    let cleanAlb = cand.album.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanAlb.isEmpty && !isReissueOrDeluxeAlbum(cleanAlb) {
+                        albumSpellingVotes[cleanAlb, default: 0] += weight
+                    }
+                }
+            }
+
+            // Pick majority year (tie-break to earliest studio release year!)
+            let consensusYear: Int = yearVotes.max { lhs, rhs in
+                if abs(lhs.value - rhs.value) > 0.15 { return lhs.value < rhs.value }
+                return lhs.key > rhs.key
+            }?.key ?? 0
+
+            let consensusGenre: String = genreVotes.max { $0.value < $1.value }?.key ?? ""
+            let consensusAlbum: String = albumSpellingVotes.max { $0.value < $1.value }?.key ?? targetAlb
+
+            // 2. Pick each track's candidate aligned with the consensus studio release, avoiding Single track #1 collisions
+            var usedTrackNumbers: Set<Int> = []
+            // Sort tracks that already have unambiguous consensus album matches first so their track numbers lock cleanly
+            let orderedIndices = grp.sorted { lhs, rhs in
+                let lBest = proposals[lhs].candidates.first(where: { albumTextOverlapRatio(consensusAlbum, $0.album) >= 0.85 })?.confidence ?? 0
+                let rBest = proposals[rhs].candidates.first(where: { albumTextOverlapRatio(consensusAlbum, $0.album) >= 0.85 })?.confidence ?? 0
+                return lBest > rBest
+            }
+
+            for idx in orderedIndices {
+                let cands = proposals[idx].candidates
+                guard !cands.isEmpty else { continue }
+
+                let picked = cands.max { lhs, rhs in
+                    func consensusScore(_ c: OnlineMetadataCandidate) -> Double {
+                        var s = c.confidence
+                        let albOverlap = albumTextOverlapRatio(consensusAlbum, c.album)
+                        if albOverlap >= 0.95 { s += 0.18 }
+                        else if albOverlap >= 0.72 { s += 0.10 }
+                        else if !c.album.isEmpty { s -= 0.18 }
+
+                        if consensusYear > 0 && c.year > 0 {
+                            if c.year == consensusYear { s += 0.06 }
+                            else if abs(c.year - consensusYear) >= 3 { s -= 0.07 }
+                        }
+                        if isSingleOrEPRelease(c.album, title: c.title, trackNumber: c.trackNumber) {
+                            s -= 0.22
+                        }
+                        if c.trackNumber > 0 && usedTrackNumbers.contains(c.trackNumber) {
+                            s -= 0.12
+                        }
+                        return s
+                    }
+                    return consensusScore(lhs) < consensusScore(rhs)
+                }!
+
+                if picked.trackNumber > 0 && albumTextOverlapRatio(consensusAlbum, picked.album) >= 0.72 {
+                    usedTrackNumbers.insert(picked.trackNumber)
+                }
+
+                // Harmonize outlier year / genre on the picked candidate when it belongs to this same album
+                let sameAlbumPicked = albumTextOverlapRatio(consensusAlbum, picked.album) >= 0.72
+                let finalYear = (sameAlbumPicked && consensusYear > 0) ? consensusYear : picked.year
+                let finalGenre = (sameAlbumPicked && !consensusGenre.isEmpty) ? consensusGenre : picked.genre
+
+                result[idx] = OnlineMetadataCandidate(
+                    id: picked.id,
+                    sourceId: picked.sourceId,
+                    sourceName: picked.sourceName,
+                    title: picked.title,
+                    artist: picked.artist,
+                    album: picked.album,
+                    albumArtist: picked.albumArtist,
+                    year: finalYear,
+                    genre: finalGenre,
+                    trackNumber: picked.trackNumber,
+                    discNumber: picked.discNumber,
+                    duration: picked.duration,
+                    coverURL: picked.coverURL,
+                    coverDimensionHint: picked.coverDimensionHint,
+                    syncedLyrics: picked.syncedLyrics,
+                    plainLyrics: picked.plainLyrics,
+                    confidence: picked.confidence
+                )
+            }
+        }
+        return result
     }
 
     public func batchAutoMatch(
@@ -1175,7 +1356,7 @@ public final class BatchTagEngine: @unchecked Sendable {
 
     // MARK: - 4. Built-in Public Scrapers (iTunes HK/US + LRCLIB)
 
-    private func searchITunes(title: String, artist: String, duration: Double) async -> [OnlineMetadataCandidate] {
+    private func searchITunes(title: String, artist: String, album: String = "", duration: Double) async -> [OnlineMetadataCandidate] {
         let primaryArtist = Self.primaryArtistToken(artist)
         let query = "\(title) \(primaryArtist)".trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return [] }
@@ -1185,13 +1366,37 @@ public final class BatchTagEngine: @unchecked Sendable {
         let storefronts = hasCJK ? ["HK", "US"] : ["US", "HK"]
 
         for country in storefronts {
-            let hits = await fetchITunesStorefront(
+            var hits = await fetchITunesStorefront(
                 query: query,
                 country: country,
                 targetTitle: title,
                 targetArtist: artist,
+                targetAlbum: album,
                 targetDuration: duration
             )
+            // If we know the target album and none of the primary song hits matched it (e.g. Singles/Reissues crowded top 12),
+            // run one targeted album-enriched search and merge unique results!
+            if !album.isEmpty && !hits.contains(where: { Self.albumTextOverlapRatio(album, $0.album) >= 0.72 }) {
+                let albQuery = "\(title) \(primaryArtist) \(album)".trimmingCharacters(in: .whitespaces)
+                let extra = await fetchITunesStorefront(
+                    query: albQuery,
+                    country: country,
+                    targetTitle: title,
+                    targetArtist: artist,
+                    targetAlbum: album,
+                    targetDuration: duration
+                )
+                if !extra.isEmpty {
+                    var seen = Set(hits.map { "\($0.title)|\($0.album)|\($0.trackNumber)|\($0.year)" })
+                    for e in extra {
+                        let k = "\(e.title)|\(e.album)|\(e.trackNumber)|\(e.year)"
+                        if seen.insert(k).inserted {
+                            hits.append(e)
+                        }
+                    }
+                    hits.sort { $0.confidence > $1.confidence }
+                }
+            }
             if !hits.isEmpty { return hits }
         }
         if !primaryArtist.isEmpty {
@@ -1200,6 +1405,7 @@ public final class BatchTagEngine: @unchecked Sendable {
                 country: hasCJK ? "HK" : "US",
                 targetTitle: title,
                 targetArtist: artist,
+                targetAlbum: album,
                 targetDuration: duration
             )
         }
@@ -1211,13 +1417,14 @@ public final class BatchTagEngine: @unchecked Sendable {
         country: String,
         targetTitle: String,
         targetArtist: String,
+        targetAlbum: String = "",
         targetDuration: Double
     ) async -> [OnlineMetadataCandidate] {
         guard var comps = URLComponents(string: "https://itunes.apple.com/search") else { return [] }
         var items = [
             URLQueryItem(name: "term", value: query),
             URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "5"),
+            URLQueryItem(name: "limit", value: "12"),
             URLQueryItem(name: "country", value: country)
         ]
         if country == "HK" {
@@ -1249,7 +1456,8 @@ public final class BatchTagEngine: @unchecked Sendable {
             let artHD = art100.replacingOccurrences(of: "100x100bb", with: "1000x1000bb")
             let score = Self.matchConfidence(
                 targetTitle: targetTitle, targetArtist: targetArtist, targetDuration: targetDuration,
-                candTitle: t, candArtist: a, candDuration: dur, candAlbum: al
+                candTitle: t, candArtist: a, candDuration: dur,
+                candAlbum: al, targetAlbum: targetAlbum, candTrackNumber: trk
             )
             return OnlineMetadataCandidate(
                 sourceId: Self.builtInITunesID,
@@ -1400,13 +1608,73 @@ public final class BatchTagEngine: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func stripAlbumEditionSuffix(_ album: String) -> String {
+        var s = normalizeForCompare(album)
+        s = s.replacingOccurrences(
+            of: #"\s*[\(\[\（【][^()\[\]（）【】]*(?:deluxe|bonus|anniversary|remaster|edition|version|explicit|clean|expanded|single|ep|special|standard|lp|cd|disc|重制|豪华|典藏|纪念|精装|加值|限定)[^()\[\]（）【】]*[\)\]\）】]"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        s = s.replacingOccurrences(
+            of: #"\s*[-–—:]\s*(?:single|ep|deluxe(?:\s+edition)?|remastered|\d{1,2}th\s+anniversary(?:\s+edition)?)$"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Computes album title similarity (`0.0 ... 1.0`), ignoring edition suffixes like `(Bonus Track Version)` / `(Deluxe)`.
+    public static func albumTextOverlapRatio(_ a: String, _ b: String) -> Double {
+        let rawA = AlbumConsistencyAnalyzer.normalizeAlbumKey(a)
+        let rawB = AlbumConsistencyAnalyzer.normalizeAlbumKey(b)
+        guard !rawA.isEmpty, !rawB.isEmpty else { return 0.0 }
+        if rawA == rawB { return 1.0 }
+
+        let coreA = AlbumConsistencyAnalyzer.normalizeAlbumKey(stripAlbumEditionSuffix(a))
+        let coreB = AlbumConsistencyAnalyzer.normalizeAlbumKey(stripAlbumEditionSuffix(b))
+        if !coreA.isEmpty && coreA == coreB { return 0.90 }
+
+        let short = coreA.count <= coreB.count ? coreA : coreB
+        let long = coreA.count <= coreB.count ? coreB : coreA
+        if short.count >= 3 && long.hasPrefix(short) {
+            return max(0.74, Double(short.count) / Double(long.count))
+        }
+        return AlbumConsistencyAnalyzer.artistTextOverlapRatio(coreA, coreB)
+    }
+
+    private static func isSingleOrEPRelease(_ album: String, title: String, trackNumber: Int) -> Bool {
+        let low = normalizeForCompare(album)
+        guard !low.isEmpty else { return false }
+        if low.hasSuffix(" - single") || low.hasSuffix("(single)") || low.hasSuffix("[single]")
+            || low.hasSuffix(" - ep") || low.hasSuffix("(ep)") || low.hasSuffix(" single") {
+            return true
+        }
+        let normAlb = AlbumConsistencyAnalyzer.normalizeAlbumKey(stripAlbumEditionSuffix(album))
+        let normTitle = AlbumConsistencyAnalyzer.normalizeAlbumKey(title)
+        if !normAlb.isEmpty && normAlb == normTitle && trackNumber == 1 {
+            return true
+        }
+        return false
+    }
+
+    private static func isReissueOrDeluxeAlbum(_ album: String) -> Bool {
+        let low = normalizeForCompare(album)
+        guard !low.isEmpty else { return false }
+        let reissueKeywords = [
+            "anniversary", "deluxe", "bonus track", "remaster", "expanded",
+            "studio collection", "complete", "box set", "papercuts", "reissue",
+            "纪念版", "豪华版", "重制版", "典藏版", "精装版"
+        ]
+        return reissueKeywords.contains(where: { low.contains($0) })
+    }
+
     private static func isCompilationOrRemixAlbum(_ album: String, title: String) -> Bool {
         let low = normalizeForCompare(album)
         let titleLow = normalizeForCompare(title)
         let noisyAlbumKeywords = [
             "精选", "试音", "dsd", "合辑", "经典101", "珍藏", "golden",
             "best of", "greatest hits", "collection", "anthology", "silvester", "hits 20",
-            "演唱会", "世界巡回", "live"
+            "演唱会", "世界巡回", "live", "papercuts"
         ]
         if noisyAlbumKeywords.contains(where: { low.contains($0) }) { return true }
         if titleLow.contains("remix") && !low.isEmpty { return true }
@@ -1420,33 +1688,68 @@ public final class BatchTagEngine: @unchecked Sendable {
         candTitle: String,
         candArtist: String,
         candDuration: Double,
-        candAlbum: String = ""
+        candAlbum: String = "",
+        targetAlbum: String = "",
+        candTrackNumber: Int = 0
     ) -> Double {
         let t1 = normalizeForCompare(targetTitle)
         let t2 = normalizeForCompare(candTitle)
-        var score = 0.36
+        var score = 0.34
         if !t1.isEmpty && !t2.isEmpty {
-            if t1 == t2 { score += 0.34 }
-            else if t2.contains(t1) || t1.contains(t2) { score += 0.22 }
+            if t1 == t2 { score += 0.30 }
+            else if t2.contains(t1) || t1.contains(t2) { score += 0.19 }
         }
 
         let a1 = normalizeForCompare(primaryArtistToken(targetArtist))
         let a2Full = normalizeForCompare(candArtist)
         let a2Primary = normalizeForCompare(primaryArtistToken(candArtist))
         if !a1.isEmpty && !a2Full.isEmpty {
-            if a1 == a2Full || a1 == a2Primary { score += 0.20 }
-            else if a2Full.contains(a1) || a1.contains(a2Primary) { score += 0.14 }
+            if a1 == a2Full || a1 == a2Primary { score += 0.18 }
+            else if a2Full.contains(a1) || a1.contains(a2Primary) { score += 0.12 }
         }
 
         if targetDuration > 5 && candDuration > 5 {
             let diff = abs(targetDuration - candDuration)
-            if diff <= 3.5 { score += 0.08 }
+            if diff <= 3.5 { score += 0.07 }
             else if diff <= 8.0 { score += 0.03 }
             else if diff > 20.0 { score -= 0.14 }
         }
 
+        let cleanTargetAlbum = targetAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTargetAlbum = !cleanTargetAlbum.isEmpty && cleanTargetAlbum != "未知专辑"
+        let candIsSingle = isSingleOrEPRelease(candAlbum, title: candTitle, trackNumber: candTrackNumber)
+
+        if hasTargetAlbum && !candAlbum.isEmpty {
+            let albOverlap = albumTextOverlapRatio(cleanTargetAlbum, candAlbum)
+            if albOverlap >= 0.99 {
+                score += 0.18
+            } else if albOverlap >= 0.88 {
+                score += 0.11
+            } else if albOverlap >= 0.68 {
+                score += 0.07
+            } else {
+                score -= 0.16
+            }
+            // If local track already belongs to a studio album (e.g. Meteora), strongly penalize Single releases (e.g. Somewhere I Belong - Single, track 1)
+            if candIsSingle && albOverlap < 0.88 {
+                score -= 0.14
+            }
+            if isReissueOrDeluxeAlbum(candAlbum) && !isReissueOrDeluxeAlbum(cleanTargetAlbum) {
+                score -= 0.06
+            }
+        } else if !candAlbum.isEmpty {
+            if candIsSingle {
+                score -= 0.05
+            }
+            if isReissueOrDeluxeAlbum(candAlbum) {
+                score -= 0.04
+            }
+        }
+
         if !candAlbum.isEmpty && isCompilationOrRemixAlbum(candAlbum, title: candTitle) {
-            score -= 0.08
+            if !hasTargetAlbum || albumTextOverlapRatio(cleanTargetAlbum, candAlbum) < 0.72 {
+                score -= 0.10
+            }
         }
         return max(0.05, min(0.99, score))
     }

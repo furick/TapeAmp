@@ -25,7 +25,7 @@
       req: {
         method: "DoSearchForQQMusicDesktop",
         module: "music.search.SearchCgiService",
-        param: { grp: 1, num_per_page: 6, page_num: 1, query: query, search_type: 0 }
+        param: { grp: 1, num_per_page: 12, page_num: 1, query: query, search_type: 0 }
       }
     });
     const res = tapeamp.fetch("https://u.y.qq.com/cgi-bin/musicu.fcg", {
@@ -65,6 +65,7 @@
     searchMetadata: function (args) {
       const title = String(args.title || "").trim();
       const artist = String(args.artist || "").trim();
+      const album = String(args.album || "").trim();
       if (!title) return { candidates: [] };
 
       const queries = [];
@@ -76,10 +77,46 @@
         list = searchQQ(queries[i]);
         if (list.length > 0) break;
       }
+
+      // If caller knows the album (e.g. "Meteora") and top results didn't include it (crowded out by Singles/Lives),
+      // run one album-scoped search and merge unique tracks so Swift scorer can lock onto the true studio release!
+      const normAlb = (album && album !== "未知专辑") ? album.toLowerCase().replace(/\s+/g, "") : "";
+      if (normAlb) {
+        const hasAlbumHit = list.some(s => {
+          const n = decodeEntities((s.album && s.album.name) || "").toLowerCase().replace(/\s+/g, "");
+          return n && (n === normAlb || n.indexOf(normAlb) >= 0 || normAlb.indexOf(n) >= 0);
+        });
+        if (!hasAlbumHit) {
+          const albQuery = (artist && artist !== "未知艺术家") ? (title + " " + artist + " " + album) : (title + " " + album);
+          const extra = searchQQ(albQuery);
+          if (extra.length > 0) {
+            const seen = {};
+            list.forEach(s => { seen[String(s.mid || s.id || "")] = true; });
+            extra.forEach(s => {
+              const k = String(s.mid || s.id || "");
+              if (!seen[k]) {
+                seen[k] = true;
+                list.push(s);
+              }
+            });
+          }
+        }
+      }
       if (!list.length) return { candidates: [] };
 
+      // Prioritize album-matching rows first so maxLyricsFetch / maxCount never drop the target studio album!
+      if (normAlb) {
+        list = list.slice().sort((a, b) => {
+          const an = decodeEntities((a.album && a.album.name) || "").toLowerCase().replace(/\s+/g, "");
+          const bn = decodeEntities((b.album && b.album.name) || "").toLowerCase().replace(/\s+/g, "");
+          const am = an === normAlb ? 2 : ((an && (an.indexOf(normAlb) >= 0 || normAlb.indexOf(an) >= 0)) ? 1 : 0);
+          const bm = bn === normAlb ? 2 : ((bn && (bn.indexOf(normAlb) >= 0 || normAlb.indexOf(bn) >= 0)) ? 1 : 0);
+          return bm - am;
+        });
+      }
+
       const mode = String(args.mode || "all");
-      const maxCount = mode === "cover" ? 6 : (mode === "lyrics" ? 5 : 4);
+      const maxCount = mode === "cover" ? 8 : (mode === "lyrics" ? 5 : 8);
       const maxLyricsFetch = mode === "lyrics" ? 5 : (mode === "all" ? 2 : 0);
 
       const candidates = list.slice(0, maxCount).map((s, idx) => {

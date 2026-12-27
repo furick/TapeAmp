@@ -99,7 +99,7 @@ public struct CDDiscmanDeckView: View {
     }
 
     private var accentColor: Color {
-        Color(hex: "#38bdf8")
+        Color(hex: "#0284c7")
     }
 
     private var effectiveAspectRatio: CGFloat {
@@ -182,7 +182,7 @@ public struct CDDiscmanDeckView: View {
             .background(
                 CDHardwareChassisShadowBackdrop(
                     plateImage: calibration.plateImage,
-                    isDarkDesk: true
+                    isDarkDesk: false
                 ) {
                     CDDiscmanFallbackPlateView()
                 }
@@ -195,7 +195,7 @@ public struct CDDiscmanDeckView: View {
                 CDVolumeOSDBadge(
                     coordinator: swapCoordinator,
                     accentColor: accentColor,
-                    isDark: true
+                    isDark: false
                 )
                 .padding(.top, 10)
                 .animation(.easeOut(duration: 0.18), value: swapCoordinator.volumeOSDVisible)
@@ -207,7 +207,7 @@ public struct CDDiscmanDeckView: View {
                 store: store,
                 material: material,
                 accentColor: accentColor,
-                isDarkDesk: true,
+                isDarkDesk: false,
                 onVolumeChanged: { vol in
                     swapCoordinator.showVolumeOSD(vol)
                 }
@@ -218,7 +218,7 @@ public struct CDDiscmanDeckView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
         .plateCalibrationSupport(
             controller: calibration,
             store: store,
@@ -343,16 +343,10 @@ public struct CDDiscmanDeckView: View {
             // 3B) Clickable Circular Disc-Bay Window + OPEN Latch + 5 Crescent Key Hotspots
             if !calibration.isActive {
                 CDLidInteractiveTarget(
-                    tooltip: isLidOpen ? "单击合上顶盖 · 双击切换曲库" : "单击翻开顶盖 · 双击切换曲库",
+                    tooltip: isLidOpen ? "点击合上顶盖" : "点击翻开顶盖",
                     isCircle: true,
                     onSingleTap: { toggleLid() },
-                    onDoubleTap: {
-                        let nextExpanded = !bus.isLibraryVisible
-                        withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
-                            isLidOpen = nextExpanded
-                        }
-                        bus.toggleLibrary()
-                    }
+                    onDoubleTap: nil
                 )
                 .frame(width: lidDiameter, height: lidDiameter)
                 .position(discCenterPx)

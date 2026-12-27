@@ -284,6 +284,7 @@ public final class WinampDesktopDockController: NSObject, NSWindowDelegate {
 
         dockState.activeModule = .main
         NSApp.activate(ignoringOtherApps: true)
+        store.ensureCurrentTrackArtworkLoaded()
         store.updateMeterActivation()
     }
 

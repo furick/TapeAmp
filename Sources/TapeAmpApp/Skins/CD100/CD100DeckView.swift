@@ -350,16 +350,10 @@ public struct CD100DeckView: View {
             // 3B) Clickable Smoked Lid Bay + OPEN/CLOSE + 5 Bottom Mechanical Keys
             if !calibration.isActive {
                 CDLidInteractiveTarget(
-                    tooltip: isLidOpen ? "单击合上顶盖 · 双击切换曲库" : "单击翻开顶盖 · 双击切换曲库",
+                    tooltip: isLidOpen ? "点击合上顶盖" : "点击翻开顶盖",
                     isCircle: false,
                     onSingleTap: { toggleLid() },
-                    onDoubleTap: {
-                        let nextExpanded = !bus.isLibraryVisible
-                        withAnimation(.spring(response: 0.46, dampingFraction: 0.78)) {
-                            isLidOpen = nextExpanded
-                        }
-                        bus.toggleLibrary()
-                    }
+                    onDoubleTap: nil
                 )
                 .frame(width: bayFrame.width, height: bayFrame.height)
                 .position(bayFrame.centerPoint)

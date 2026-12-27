@@ -1044,6 +1044,30 @@ func runV2Tests() async {
         try testPhase2CassetteRackWalkmanPlatesAndFollowupBugsGuard()
     }
 
+    await runTest("Queue Unified Pinyin Search & Walkman Playing Cassette Craft Guard") {
+        try testQueueUnifiedSearchAndWalkmanCassetteCraftGuard()
+    }
+
+    await runTest("Synced Lyrics Manual-Browse Pause, Re-Entry Snap & Return Pill Guard") {
+        try testSyncedLyricsManualBrowseAndReentrySnapGuard()
+    }
+
+    await runTest("Hardware Companion Top Bezel, Mirrored Solo Hover Dock & Lyrics/Queue Cleanup Guard") {
+        try testHardwareBezelLayoutSymmetryAndCleanupGuard()
+    }
+
+    await runTest("Skin-Switch Artwork Preservation & Game Boy Cover Race Guard") {
+        try testSkinSwitchArtworkPreservationAndGameBoyCoverGuard()
+    }
+
+    await runTest("Split-Album Artist Text-Overlap Filter & Album-First Scraper Consensus Guard") {
+        try testSplitAlbumArtistOverlapAndAlbumFirstScraperConsensus()
+    }
+
+    await runTest("Queue Single-Highlight, GB Focus Ring, iPod Classic Day/Night & Discman Silver/Lid Guard") {
+        try testQueueSingleHighlightGBFocusIPodDayNightAndDiscmanGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -3943,9 +3967,23 @@ func testPhase2CassetteRackWalkmanPlatesAndFollowupBugsGuard() throws {
     try assertTrue(lyricsSrc.contains("scrollToActiveQueueTrack("), "PlayQueueDrawerView must auto-scroll to active track on change and window focus")
     try assertTrue(lyricsSrc.contains("NSWindow.didBecomeKeyNotification"), "PlayQueueDrawerView must resync scroll anchor when returning from Library window")
 
-    // 3. Phase 2 #16: Authentic 0-Hz Norelco Cassette Cases + 90-degree anti-wrap Spines + continuous shelf rail
-    try assertTrue(browserSrc.contains("aspectRatio(0.70, contentMode: .fit)"), "CassetteCaseAlbumCardView must render portrait Norelco cassette case silhouette")
-    try assertTrue(browserSrc.contains("SIDE A"), "CassetteCaseAlbumCardView must render authentic acrylic hinge spine markings")
+    // 3. Phase 2 #16: Authentic 0-Hz 3D Acrylic Norelco Cassette Boxes (shared pre-composited shell + GPU-flipped wear) + 90-degree anti-wrap Spines
+    try assertTrue(browserSrc.contains("enum CassetteCaseAcrylicTextures"), "CassetteCaseAlbumCardView must share singleton cached acrylic shell & wear textures across all albums")
+    try assertTrue(browserSrc.contains("skin_cassette_case_acrylic_shell"), "CassetteCaseAcrylicTextures must load pre-composited single-pass acrylic shell PNG")
+    try assertTrue(browserSrc.contains("skin_cassette_case_acrylic_wear"), "CassetteCaseAcrylicTextures must load shared polystyrene shelf-wear PNG")
+    try assertTrue(browserSrc.contains(".scaleEffect(x: wearFlipX ? -1 : 1, y: wearFlipY ? -1 : 1)"), "CassetteCaseAlbumCardView must vary wear orientation via zero-copy GPU sign-flip")
+    let acrylicShellURL = root.appendingPathComponent("Assets/Skins/skin_cassette_case_acrylic_shell.png")
+    let acrylicWearURL = root.appendingPathComponent("Assets/Skins/skin_cassette_case_acrylic_wear.png")
+    guard let aShellSrc = CGImageSourceCreateWithURL(acrylicShellURL as CFURL, nil),
+          let aShellImg = CGImageSourceCreateImageAtIndex(aShellSrc, 0, nil),
+          let aWearSrc = CGImageSourceCreateWithURL(acrylicWearURL as CFURL, nil),
+          let aWearImg = CGImageSourceCreateImageAtIndex(aWearSrc, 0, nil) else {
+        throw TestFailure(message: "Missing bundled cassette acrylic shell or wear PNG in Assets/Skins/")
+    }
+    try assertEqual(aShellImg.width, 460, "Cassette acrylic shell PNG width must be 460px")
+    try assertEqual(aShellImg.height, 712, "Cassette acrylic shell PNG height must be 712px")
+    try assertEqual(aWearImg.width, aShellImg.width, "Cassette acrylic wear PNG must pixel-lock in width")
+    try assertEqual(aWearImg.height, aShellImg.height, "Cassette acrylic wear PNG must pixel-lock in height")
     try assertTrue(browserSrc.contains(".rotationEffect(.degrees(90))"), "CassetteSpineAlbumCardView must use 90-degree rotated single-line spine text to prevent mid-word English wrapping")
 
     // 4. Phase 2 #14: Classic 1979 TPS-L2 Walkman v2 plates (720x876) & pixel-locked manifest layout
@@ -3970,6 +4008,284 @@ func testPhase2CassetteRackWalkmanPlatesAndFollowupBugsGuard() throws {
     try assertTrue(walkmanSrc.contains("private struct WalkmanTactileKeyButton: View"), "Walkman must provide physical press-travel & latching mechanical key buttons")
     try assertTrue(walkmanSrc.contains("private struct WalkmanKnurledThumbwheelView: View, Animatable"), "Walkman must provide 0-Hz Animatable rotating knurled volume thumbwheel")
     try assertTrue(manifestSrc.contains("public var volumeWheelRect"), "WalkmanHDPlateLayout must expose calibrated volumeWheelRect")
+}
+
+func testQueueUnifiedSearchAndWalkmanCassetteCraftGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    func readSource(_ rel: String) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
+    }
+
+    // 1. PlayQueueSearchHelper unit verification (substring, Pinyin initials, full Pinyin, multi-token, original index preservation)
+    let sampleItems: [PlayQueueSearchHelper.SearchableItem] = [
+        .init(index: 0, title: "Plastic Love (Extended Mix)", artist: "竹内まりや", album: "Variety"),
+        .init(index: 1, title: "A Head Full of Dreams", artist: "Coldplay", album: "A Head Full of Dreams"),
+        .init(index: 2, title: "夜曲 (Nocturne)", artist: "周杰伦", album: "十一月的萧邦"),
+        .init(index: 3, title: "七里香", artist: "周杰伦", album: "七里香"),
+        .init(index: 4, title: "富士山下", artist: "陈奕迅", album: "What's Going On...?")
+    ]
+
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: ""), [0, 1, 2, 3, 4], "Empty query preserves all indices")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "   "), [0, 1, 2, 3, 4], "Whitespace query preserves all indices")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "coldplay"), [1], "Case-insensitive English artist match preserves original index 1")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "zjl"), [2, 3], "Pinyin initials 'zjl' must match 周杰伦 tracks preserving indices [2, 3]")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "zhoujielun"), [2, 3], "Full Pinyin 'zhoujielun' must match 周杰伦 tracks")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "zjl yq"), [2], "Multi-token Pinyin query 'zjl yq' must intersect cleanly to index [2]")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "cyx 富士"), [4], "Mixed Pinyin + CJK multi-token query must match index [4]")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "variety"), [0], "Album search must match index [0]")
+    try assertEqual(PlayQueueSearchHelper.filterIndices(in: sampleItems, query: "nonexistent_xyz"), [], "Unmatched query must return empty array")
+
+    // 2. Unified Queue Search bar & single-source-of-truth guards
+    let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
+    let sharedSrc = try readSource("Sources/TapeAmpApp/Views/SharedSkinControls.swift")
+    let hwKitSrc = try readSource("Sources/TapeAmpApp/Theme/HardwareMaterialKit.swift")
+    try assertTrue(lyricsSrc.contains("private var queueSearchBar: some View"), "PlayQueueDrawerView must include built-in queueSearchBar")
+    try assertTrue(lyricsSrc.contains("PlayQueueSearchHelper.filterIndices"), "PlayQueueDrawerView must run async filtering via PlayQueueSearchHelper.filterIndices")
+    try assertTrue(lyricsSrc.contains("queueSearchFocusToken"), "PlayQueueDrawerView must respond to Cmd+F queueSearchFocusToken")
+    try assertTrue(!lyricsSrc.contains("Array(store.playQueue.enumerated())"), "PlayQueueDrawerView must never allocate Array(playQueue.enumerated())")
+    try assertTrue(!sharedSrc.contains("searchableQueueTab"), "PlayerSideTabDrawer must delegate directly to unified PlayQueueDrawerView without duplicate search wrapper")
+    try assertTrue(hwKitSrc.contains("store.queueSearchFocusToken"), "HardwareCompanionPanel must switch to Queue tab on queueSearchFocusToken")
+
+    // 3. Refined playing Walkman cassette shell, archival label, panoramic gauge & 0 Hz idle guard
+    let baySrc = try readSource("Sources/TapeAmpApp/Skins/Walkman/WalkmanCassetteBayView.swift")
+    try assertTrue(baySrc.contains("struct WalkmanCassetteChassisBodyCanvas"), "Walkman cassette must render GPU-cached molded polycarbonate shell + torqued screws + lower bridge")
+    try assertTrue(baySrc.contains("struct WalkmanCassetteLabelSubstrateCanvas"), "Walkman cassette must render archival paper / brushed gold-foil label substrate")
+    try assertTrue(baySrc.contains("struct WalkmanTapeWindowScaleOverlay"), "Walkman cassette must render silkscreened panoramic window gauge overlay")
+    try assertTrue(baySrc.contains(".conicGradient("), "WalkmanTapeReelRenderer must render anisotropic glossy tape-pack conic sheen")
+    try assertTrue(baySrc.contains("TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldSpin))"), "Walkman reels must strictly enforce 0 Hz idle guard when paused/hidden")
+}
+
+func testSyncedLyricsManualBrowseAndReentrySnapGuard() throws {
+    // 1. LyricsAutoFollowState pure unit verification
+    var state = LyricsAutoFollowState()
+    try assertTrue(!state.isUserBrowsing, "Initial lyrics state must be auto-following")
+    try assertTrue(state.shouldAutoScrollOnActiveLineChange, "Auto-scroll must be enabled initially")
+
+    // Programmatic scroll suppresses passive bounds notifications during animation window
+    state.beginProgrammaticScroll(at: 10.0, suppressionWindow: 0.45)
+    try assertTrue(!state.registerUserScroll(at: 10.20, isExplicitUserInput: false), "Passive bounds change during programmatic scroll must NOT enter manual browse")
+    try assertTrue(!state.isUserBrowsing, "Still following after programmatic bounds change")
+
+    // Explicit user scroll (wheel / trackpad) immediately pauses auto-follow even mid-animation
+    try assertTrue(state.registerUserScroll(at: 10.25, isExplicitUserInput: true), "Explicit user scroll must interrupt immediately")
+    try assertTrue(state.isUserBrowsing, "User browsing must be true after manual scroll")
+    try assertTrue(!state.shouldAutoScrollOnActiveLineChange, "Auto-scroll must pause while user browses lyrics")
+
+    // Resuming (re-entering lyrics tab, clicking '回到当前', tapping lyric, or changing track) restores auto-follow
+    state.resumeAutoFollow(at: 12.0, suppressionWindow: 0.45)
+    try assertTrue(!state.isUserBrowsing, "resumeAutoFollow must exit user-browsing mode")
+    try assertTrue(state.shouldAutoScrollOnActiveLineChange, "Auto-scroll must be restored after resume")
+    try assertTrue(!state.registerUserScroll(at: 12.15, isExplicitUserInput: false), "Post-resume programmatic snap must not falsely re-enter browsing")
+
+    // Passive scrollbar drag AFTER suppression window must enter user-browsing cleanly
+    try assertTrue(state.registerUserScroll(at: 12.60, isExplicitUserInput: false), "Scrollbar thumb drag outside suppression window must pause auto-follow")
+    try assertTrue(state.isUserBrowsing, "Must stay paused during scrollbar browsing")
+
+    // 2. SyncedLyricsView source architecture guards
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let lyricsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
+    try assertTrue(lyricsSrc.contains("LyricsAutoFollowState()"), "SyncedLyricsView must track manual browsing with LyricsAutoFollowState")
+    try assertTrue(lyricsSrc.contains("LyricsUserScrollObserverBridge"), "SyncedLyricsView must observe genuine AppKit user scroll gestures")
+    try assertTrue(lyricsSrc.contains("snapToActiveLyricOnReentry(proxy: proxy)"), "SyncedLyricsView must immediately jump to active singing line on tab/view re-entry")
+    try assertTrue(lyricsSrc.contains("returnToCurrentLyricPill"), "SyncedLyricsView must show floating '回到当前' pill while manually browsing")
+    try assertTrue(lyricsSrc.contains("NSEvent.removeMonitor(mon)"), "LyricsScrollObserverNSView must deterministically remove local scroll wheel monitor")
+}
+
+func testHardwareBezelLayoutSymmetryAndCleanupGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let matSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Theme/HardwareMaterialKit.swift"), encoding: .utf8)
+    let lyricsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
+    let appSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/FloatingWindowsAndApp.swift"), encoding: .utf8)
+
+    // 1. Expanded topUtilityBezel: 1-click direct morphology + deck controls, zero hidden overflow menu
+    guard let bezelStart = matSrc.range(of: "private var topUtilityBezel: some View"),
+          let bezelEnd = matSrc.range(of: "private var bezelDivider: some View", range: bezelStart.upperBound..<matSrc.endIndex) else {
+        throw TestFailure(message: "Could not locate topUtilityBezel in HardwareMaterialKit.swift")
+    }
+    let bezelBlock = String(matSrc[bezelStart.lowerBound..<bezelEnd.lowerBound])
+
+    guard let collapsePos = bezelBlock.range(of: "title: \"收起\""),
+          let libraryPos = bezelBlock.range(of: "title: \"曲库\""),
+          let miniPos = bezelBlock.range(of: "systemName: \"pip.enter\"") else {
+        throw TestFailure(message: "topUtilityBezel must declare left morphology controls for 收起, 曲库, and pip.enter (Mini)")
+    }
+    try assertTrue(collapsePos.lowerBound < libraryPos.lowerBound && libraryPos.lowerBound < miniPos.lowerBound, "Left morphology order must be 收起 -> 曲库 -> Mini (pip.enter)")
+    try assertTrue(!bezelBlock.contains("HardwareToggleSwitch("), "topUtilityBezel must replace dead-LED HardwareToggleSwitch with clean HardwareBezelActionPill")
+    try assertTrue(!bezelBlock.contains("textGlyph: \"词\""), "Desktop lyrics toggle must be removed from topUtilityBezel")
+    try assertTrue(!bezelBlock.contains("systemName: \"minus\""), "Window minimize button must stay off topUtilityBezel")
+    try assertTrue(!bezelBlock.contains("systemName: \"ellipsis\""), "topUtilityBezel should expose direct 1-click controls without a redundant ellipsis menu")
+    try assertTrue(!bezelBlock.contains("添加 NAS") && !bezelBlock.contains("导入目录到曲库"), "topUtilityBezel must not duplicate queue import or NAS actions")
+    try assertTrue(bezelBlock.contains("systemName: \"slider.horizontal.3\"") && bezelBlock.contains("isActive: store.isEQEnabled"), "topUtilityBezel must expose live EQ button with honest isEQEnabled status")
+    try assertTrue(bezelBlock.contains("isHardwareDeckPinnedOnTop ? \"pin.fill\" : \"pin\""), "topUtilityBezel must expose direct 1-click Pin button with honest pin state")
+    try assertTrue(bezelBlock.contains("isDisabled: store.currentTrack == nil"), "Favorite heart must disable cleanly when no track is loaded")
+    try assertTrue(matSrc.contains("HardwareHoverTooltipModifier"), "Hardware bezel and hover dock must render fast borderless-safe SwiftUI hover tooltips")
+
+    // 2. Mirrored HardwareSoloHoverDock symmetry
+    guard let dockStart = matSrc.range(of: "public struct HardwareSoloHoverDock: View"),
+          let dockEnd = matSrc.range(of: "public struct HardwareSideEdgePullTab: View", range: dockStart.upperBound..<matSrc.endIndex) else {
+        throw TestFailure(message: "Could not locate HardwareSoloHoverDock in HardwareMaterialKit.swift")
+    }
+    let dockBlock = String(matSrc[dockStart.lowerBound..<dockEnd.lowerBound])
+    try assertTrue(dockBlock.contains("icon: \"chevron.right.to.line\""), "HardwareSoloHoverDock must mirror chevron.left.to.line with chevron.right.to.line")
+    try assertTrue(dockBlock.contains("icon: \"books.vertical\""), "HardwareSoloHoverDock must mirror Library books.vertical pill")
+    try assertTrue(dockBlock.contains("icon: \"pip.enter\""), "HardwareSoloHoverDock must mirror direct Mini pip.enter button")
+    try assertTrue(dockBlock.contains("icon: \"slider.horizontal.3\""), "HardwareSoloHoverDock must expose EQ button matching expanded bezel")
+    try assertTrue(dockBlock.contains("isHardwareDeckPinnedOnTop ? \"pin.fill\" : \"pin\""), "HardwareSoloHoverDock must expose direct Pin button matching expanded bezel")
+
+    // 3. ModernMiniCapsuleView legibility & declutter guard (no 词, no 曲库, guaranteed title/artist width)
+    guard let miniStart = appSrc.range(of: "public struct ModernMiniCapsuleView: View"),
+          let miniEnd = appSrc.range(of: "private struct MiniCapsuleIconButton", range: miniStart.upperBound..<appSrc.endIndex) else {
+        throw TestFailure(message: "Could not locate ModernMiniCapsuleView in FloatingWindowsAndApp.swift")
+    }
+    let miniBlock = String(appSrc[miniStart.lowerBound..<miniEnd.lowerBound])
+    try assertTrue(!miniBlock.contains("DesktopLyricsBadgeButton"), "ModernMiniCapsuleView must remove 词 desktop lyrics button to preserve title legibility")
+    try assertTrue(!miniBlock.contains("books.vertical"), "ModernMiniCapsuleView must remove 曲库 button to preserve title legibility")
+    try assertTrue(miniBlock.contains(".layoutPriority(1)") && miniBlock.contains("minWidth: 120"), "ModernMiniCapsuleView must guarantee legible horizontal budget for title and artist")
+    try assertTrue(miniBlock.contains("\"pip.exit\""), "ModernMiniCapsuleView must retain pip.exit restore button")
+
+    // 4. Lyrics header desktop lyrics toggle & Queue +添加 NAS cleanup
+    try assertTrue(lyricsSrc.contains("Text(\"桌面歌词\")"), "SyncedLyricsView header must expose self-explanatory 桌面歌词 toggle pill")
+    guard let addStart = lyricsSrc.range(of: "if store.queueDrawerMode == .queue {"),
+          let addEnd = lyricsSrc.range(of: "} else if store.queueDrawerMode == .history", range: addStart.upperBound..<lyricsSrc.endIndex) else {
+        throw TestFailure(message: "Could not locate PlayQueueDrawerView + 添加 menu")
+    }
+    let addMenuBlock = String(lyricsSrc[addStart.lowerBound..<addEnd.lowerBound])
+    try assertTrue(!addMenuBlock.contains("连接 NAS") && !addMenuBlock.contains("showAddRemoteSourceSheet"), "PlayQueueDrawerView + 添加 menu must not expose redundant NAS entry")
+}
+
+func testSkinSwitchArtworkPreservationAndGameBoyCoverGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let appSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/FloatingWindowsAndApp.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let dmgSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Skins/GBDMG01View.swift"), encoding: .utf8)
+    let pocketSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Skins/GBPocketGreenView.swift"), encoding: .utf8)
+    let gbcSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Skins/GBCAtomicPurpleView.swift"), encoding: .utf8)
+
+    try assertTrue(storeSrc.contains("public func ensureCurrentTrackArtworkLoaded()"), "TapeAmpStore must expose ensureCurrentTrackArtworkLoaded()")
+    try assertTrue(storeSrc.contains("bucket: .wall"), "loadArtworkForCurrentTrack must fall back to .wall bucket when .player cache misses")
+    try assertTrue(appSrc.contains("allowBackgroundLowMemory: Bool = true"), "closeHardwareLibraryWindow must support allowBackgroundLowMemory opt-out for skin/window transitions")
+    try assertTrue(appSrc.components(separatedBy: "allowBackgroundLowMemory: false").count - 1 >= 4, "All 4 non-background transition calls (openOrFocusMainWindow, Winamp switch, Modern switch, toggleMiniMode) must disable false low-memory artwork wipe")
+    try assertTrue(appSrc.contains("store.ensureCurrentTrackArtworkLoaded()"), "FloatingWindowsAndApp must hydrate current track artwork on skin switch and window restoration")
+    try assertTrue(dmgSrc.contains("resolvedDitherCover") && !dmgSrc.contains("guard !Task.isCancelled else { return }"), "GBDMG01View must render cached/synchronous dither cover without leaving placeholder on task cancellation")
+    try assertTrue(pocketSrc.contains("resolvedFSTNCover") && !pocketSrc.contains("guard !Task.isCancelled else { return }"), "GBPocketGreenView must render cached/synchronous FSTN cover without leaving placeholder on task cancellation")
+    try assertTrue(gbcSrc.contains("ObjectIdentifier($0).hashValue"), "GBCAtomicPurpleView must track artwork instance identity in artworkTaskKey")
+}
+
+func testSplitAlbumArtistOverlapAndAlbumFirstScraperConsensus() throws {
+    // 1. Artist text-overlap scoring: disjoint artists = 0%, weak surname overlap rejected, prefix/diacritic/feat accepted
+    try assertEqual(AlbumConsistencyAnalyzer.artistTextOverlapRatio("王心凌", "Beyoncé"), 0.0, "Completely unrelated artists must score 0.0")
+    try assertTrue(!AlbumConsistencyAnalyzer.artistsAreRelated("王心凌", "Beyoncé"), "王心凌 vs Beyoncé must never be treated as related")
+    try assertTrue(!AlbumConsistencyAnalyzer.artistsAreRelated("林俊杰", "林忆莲"), "Single shared surname must not trigger false merge")
+    try assertTrue(AlbumConsistencyAnalyzer.artistsAreRelated("Beyoncé", "Beyonce"), "Diacritic folding must match Beyoncé == Beyonce")
+    try assertTrue(AlbumConsistencyAnalyzer.artistsAreRelated("周杰伦", "周杰倫"), "Trad/Simp variants must match")
+    try assertTrue(AlbumConsistencyAnalyzer.artistsAreRelated("王心凌", "王心淩"), "CJK variant-char shared prefix must match")
+    try assertTrue(AlbumConsistencyAnalyzer.artistsAreRelated("周杰伦", "周杰伦 / 梁心颐"), "Shared primary collaboration token must match")
+    try assertTrue(AlbumConsistencyAnalyzer.artistsAreRelated("周杰伦", "周杰伦Jay"), "2+ char prefix must match")
+    try assertTrue(AlbumConsistencyAnalyzer.artistsAreRelated("Linkin Park", "Lincoln Park"), "High text similarity typo variant must match")
+
+    // 2. Same album title ("Baby Boy") by unrelated artists must NEVER be flagged (cross-folder OR flat folder!)
+    let cyndi = TrackRecord(id: "bb-1", filePath: "/music/王心凌/Baby Boy.flac", folderPath: "/music/王心凌", title: "Baby Boy", artist: "王心凌", album: "Baby Boy", albumArtist: "王心凌", trackNumber: 1)
+    let beyonce = TrackRecord(id: "bb-2", filePath: "/music/Beyonce/Baby Boy.flac", folderPath: "/music/Beyonce", title: "Baby Boy", artist: "Beyoncé", album: "Baby Boy", albumArtist: "Beyoncé", trackNumber: 1)
+    let crossFolderAnomalies = AlbumConsistencyAnalyzer.analyze(proposals: [cyndi, beyonce].map(BatchTagProposal.init))
+    try assertTrue(crossFolderAnomalies.isEmpty, "Unrelated artists sharing 'Baby Boy' across folders must produce 0 anomalies")
+
+    let cyndiFlat = TrackRecord(id: "bbf-1", filePath: "/music/Singles/王心凌 - Baby Boy.flac", folderPath: "/music/Singles", title: "Baby Boy", artist: "王心凌", album: "Baby Boy", albumArtist: "王心凌", trackNumber: 1)
+    let beyonceFlat = TrackRecord(id: "bbf-2", filePath: "/music/Singles/Beyonce - Baby Boy.flac", folderPath: "/music/Singles", title: "Baby Boy", artist: "Beyoncé", album: "Baby Boy", albumArtist: "Beyoncé", trackNumber: 1)
+    let flatFolderAnomalies = AlbumConsistencyAnalyzer.analyze(proposals: [cyndiFlat, beyonceFlat].map(BatchTagProposal.init))
+    try assertTrue(flatFolderAnomalies.isEmpty, "Unrelated artists sharing 'Baby Boy' in a flat folder must produce 0 anomalies")
+
+    // Only related artist variants cluster together, leaving unrelated Beyoncé untouched!
+    let cyndiFeat = TrackRecord(id: "bb-3", filePath: "/music/王心凌2/Baby Boy Remix.flac", folderPath: "/music/王心凌2", title: "Baby Boy", artist: "王心凌 / 嘉宾", album: "Baby Boy", albumArtist: "", trackNumber: 2)
+    let mixedAnomalies = AlbumConsistencyAnalyzer.analyze(proposals: [cyndi, cyndiFeat, beyonce].map(BatchTagProposal.init))
+    try assertEqual(mixedAnomalies.count, 1, "Only the related 王心凌 tracks should form a split-album group")
+    try assertEqual(Set(mixedAnomalies[0].trackIDs), Set(["bb-1", "bb-3"]), "Beyoncé must never be pulled into 王心凌's merge group")
+
+    // 3. Album-aware confidence scoring: Meteora studio track #3 beats Somewhere I Belong Single track #1
+    let singleScore = BatchTagEngine.matchConfidence(
+        targetTitle: "Somewhere I Belong",
+        targetArtist: "Linkin Park",
+        targetDuration: 213,
+        candTitle: "Somewhere I Belong",
+        candArtist: "Linkin Park",
+        candDuration: 213,
+        candAlbum: "Somewhere I Belong - Single",
+        targetAlbum: "Meteora",
+        candTrackNumber: 1
+    )
+    let studioScore = BatchTagEngine.matchConfidence(
+        targetTitle: "Somewhere I Belong",
+        targetArtist: "Linkin Park",
+        targetDuration: 213,
+        candTitle: "Somewhere I Belong",
+        candArtist: "Linkin Park",
+        candDuration: 213,
+        candAlbum: "Meteora",
+        targetAlbum: "Meteora",
+        candTrackNumber: 3
+    )
+    try assertTrue(studioScore > singleScore + 0.25, "Studio album Meteora (\(studioScore)) must decisively beat Single (\(singleScore))")
+
+    // 4. Batch Album-First Consensus Pass locks Meteora tracks onto 2003 Hard Rock release & track #3 (not Single #1 / 2012 Alternative)
+    var pStay = BatchTagProposal(track: TrackRecord(id: "m-2", filePath: "/music/LP/Meteora/02.flac", folderPath: "/music/LP/Meteora", title: "Don't Stay", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", trackNumber: 2))
+    pStay.candidates = [
+        OnlineMetadataCandidate(sourceId: "scraper-qqmusic", sourceName: "QQ 音乐", title: "Don't Stay", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", year: 2003, genre: "Hard Rock", trackNumber: 2, discNumber: 1, duration: 187, confidence: 0.96)
+    ]
+    var pBelong = BatchTagProposal(track: TrackRecord(id: "m-3", filePath: "/music/LP/Meteora/03.flac", folderPath: "/music/LP/Meteora", title: "Somewhere I Belong", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", trackNumber: 0))
+    pBelong.candidates = [
+        OnlineMetadataCandidate(sourceId: "scraper-qqmusic", sourceName: "QQ 音乐", title: "Somewhere I Belong", artist: "Linkin Park", album: "Somewhere I Belong", albumArtist: "Linkin Park", year: 2003, genre: "Hard Rock", trackNumber: 1, discNumber: 1, duration: 213, confidence: 0.90),
+        OnlineMetadataCandidate(sourceId: "scraper-qqmusic", sourceName: "QQ 音乐", title: "Somewhere I Belong", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", year: 2003, genre: "Hard Rock", trackNumber: 3, discNumber: 1, duration: 213, confidence: 0.88)
+    ]
+    var pLying = BatchTagProposal(track: TrackRecord(id: "m-4", filePath: "/music/LP/Meteora/04.flac", folderPath: "/music/LP/Meteora", title: "Lying from You", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", trackNumber: 4))
+    pLying.candidates = [
+        OnlineMetadataCandidate(sourceId: "builtin-itunes", sourceName: "iTunes", title: "Lying from You", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", year: 2012, genre: "Alternative", trackNumber: 4, discNumber: 1, duration: 175, confidence: 0.91)
+    ]
+    var pHit = BatchTagProposal(track: TrackRecord(id: "m-5", filePath: "/music/LP/Meteora/05.flac", folderPath: "/music/LP/Meteora", title: "Hit the Floor", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", trackNumber: 5))
+    pHit.candidates = [
+        OnlineMetadataCandidate(sourceId: "scraper-qqmusic", sourceName: "QQ 音乐", title: "Hit the Floor", artist: "Linkin Park", album: "Meteora", albumArtist: "Linkin Park", year: 2003, genre: "Hard Rock", trackNumber: 5, discNumber: 1, duration: 164, confidence: 0.96)
+    ]
+
+    let batch = [pStay, pBelong, pLying, pHit]
+    let chosen = BatchTagEngine.selectAlbumConsistentCandidates(proposals: batch, targetIndices: [0, 1, 2, 3])
+    try assertEqual(chosen[1]?.trackNumber, 3, "Consensus pass must select Meteora track #3 for Somewhere I Belong instead of Single track #1")
+    try assertEqual(chosen[2]?.year, 2003, "Consensus pass must harmonize Lying from You year to album consensus 2003")
+    try assertEqual(chosen[2]?.genre, "Hard Rock", "Consensus pass must harmonize Lying from You genre to album consensus Hard Rock")
+}
+
+func testQueueSingleHighlightGBFocusIPodDayNightAndDiscmanGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let lyricsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
+    let dmgSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Skins/GBDMG01View.swift"), encoding: .utf8)
+    let pocketSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Skins/GBPocketGreenView.swift"), encoding: .utf8)
+    let gbcSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Skins/GBCAtomicPurpleView.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let matSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Theme/HardwareMaterialKit.swift"), encoding: .utf8)
+    let discmanSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/CDDiscman/CDDiscmanDeckView.swift"), encoding: .utf8)
+    let cd100Src = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/CD100/CD100DeckView.swift"), encoding: .utf8)
+
+    // 1. Queue clears stale selection on track switch & separates selected vs playing style on LCD monochrome
+    try assertTrue(lyricsSrc.contains("queueSelection.selectedQueueIndex = nil"), "PlayQueueDrawerView must clear stale selection when playback advances")
+    try assertTrue(lyricsSrc.contains("let isSelectedOnly = isSelected && !isCurrent"), "PlayQueueRowView must visually separate manual selection from active playing track")
+
+    // 2. Zero ugly blue macOS focus ring on all 3 Game Boy top cartridge buttons
+    try assertTrue(dmgSrc.contains(".buttonStyle(.plain)\n        .focusEffectDisabled()\n        .contentShape(RoundedRectangle(cornerRadius: 6"), "GBDMGTopCartridgeView must disable blue macOS focus ring")
+    try assertTrue(pocketSrc.contains(".buttonStyle(.plain)\n                        .focusEffectDisabled()\n                        .frame(width: cartFrame.width"), "GBPocketGreenView cartridge button must disable blue macOS focus ring")
+    try assertTrue(gbcSrc.contains(".buttonStyle(.plain)\n        .focusEffectDisabled()\n        .contentShape(RoundedRectangle(cornerRadius: 7"), "GBCTopCartridgeView must disable blue macOS focus ring")
+
+    // 3. iPod Classic real macOS Day/Night sync immune to .preferredColorScheme override
+    try assertTrue(storeSrc.contains("public static var currentOSColorScheme: ColorScheme"), "TapeAmpStore must read real macOS AppleInterfaceStyle for Day/Night sync")
+    try assertTrue(storeSrc.contains("if activeSkin.supportsAppearanceMode {\n                syncHardwareDayNightVariant("), "Switching into iPod Classic or Walkman must sync Day/Night finish immediately")
+
+    // 4. Discman brushed titanium-silver palette & pure single-click CD lid (no double-click library toggle)
+    if let dmStart = matSrc.range(of: "case .cdDiscman:"),
+       let dmEnd = matSrc.range(of: "case .cassetteDeck:", range: dmStart.upperBound..<matSrc.endIndex) {
+        let dmBlock = String(matSrc[dmStart.lowerBound..<dmEnd.lowerBound])
+        try assertTrue(dmBlock.contains("isShellLight: true"), "Discman hardware material must be light brushed titanium-silver matching skin_cd_discman_shell.png")
+    } else {
+        throw TestFailure(message: "Could not locate case .cdDiscman in HardwareMaterialKit.swift")
+    }
+    try assertTrue(!discmanSrc.contains("双击切换曲库") && discmanSrc.contains("onDoubleTap: nil"), "Discman lid must drop double-click library toggle and keep lid state predictable")
+    try assertTrue(!cd100Src.contains("双击切换曲库") && cd100Src.contains("onDoubleTap: nil"), "CD-100 lid must drop double-click library toggle and keep lid state predictable")
+    try assertTrue(discmanSrc.contains("isDarkDesk: false") && discmanSrc.contains(".preferredColorScheme(.light)"), "Discman deck and micro dock must match brushed silver light chrome")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

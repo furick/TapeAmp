@@ -503,9 +503,6 @@ public struct PlayerSideTabDrawer: View {
     }
 
     @State private var activeTab: DrawerTab = .lyrics
-    @State private var queueSearchQuery: String = ""
-    @FocusState private var isQueueSearchFocused: Bool
-    @StateObject private var searchQueueSelection = PlayQueueSelectionStore()
 
     public init(store: TapeAmpStore, palette: SkinPalette) {
         self.store = store
@@ -514,17 +511,6 @@ public struct PlayerSideTabDrawer: View {
 
     private var commentsPlugin: InstalledPlugin? {
         store.primaryCommentsPlugin
-    }
-
-    private var filteredQueue: [(offset: Int, element: TrackRecord)] {
-        let q = queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let enumerated = Array(store.playQueue.enumerated())
-        guard !q.isEmpty else { return enumerated }
-        return enumerated.filter { _, t in
-            t.title.lowercased().contains(q)
-                || t.artist.lowercased().contains(q)
-                || t.album.lowercased().contains(q)
-        }
     }
 
     public var body: some View {
@@ -545,7 +531,7 @@ public struct PlayerSideTabDrawer: View {
             case .lyrics:
                 SyncedLyricsView(store: store, palette: palette, immersive: false)
             case .queue:
-                searchableQueueTab
+                PlayQueueDrawerView(store: store, palette: palette)
             case .comments:
                 if let plugin = commentsPlugin {
                     NetEaseCommentsPanelView(store: store, pluginId: plugin.id, palette: palette)
@@ -564,7 +550,14 @@ public struct PlayerSideTabDrawer: View {
             // Only steal focus when the Player window is active
             if NSApp.keyWindow?.title != "TapeAmp 曲库" {
                 activeTab = .queue
-                isQueueSearchFocused = true
+                DispatchQueue.main.async {
+                    store.queueSearchFocusToken &+= 1
+                }
+            }
+        }
+        .onChange(of: store.queueSearchFocusToken) { _, _ in
+            if activeTab != .queue {
+                activeTab = .queue
             }
         }
     }
@@ -587,103 +580,6 @@ public struct PlayerSideTabDrawer: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    private var searchableQueueTab: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(palette.secondaryText)
-                TextField("搜索队列曲目、歌手…", text: $queueSearchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(palette.primaryText)
-                    .focused($isQueueSearchFocused)
-                if !queueSearchQuery.isEmpty {
-                    Button(action: { queueSearchQuery = "" }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(palette.secondaryText)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text("⌘F")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(palette.secondaryText.opacity(0.55))
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5.5)
-            .background(palette.cardSurface)
-            .cornerRadius(8)
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-
-            if queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                PlayQueueDrawerView(store: store, palette: palette)
-            } else {
-                let hits = filteredQueue
-                if hits.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 22))
-                            .foregroundColor(palette.secondaryText.opacity(0.45))
-                        Text("当前队列中无匹配曲目")
-                            .font(.system(size: 12))
-                            .foregroundColor(palette.secondaryText)
-                        Button("在曲库中查找 (⌘L)") {
-                            store.searchQuery = queueSearchQuery
-                            store.onOpenLibraryWindow?()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    LayoutIsolationBarrier {
-                        ScrollView {
-                            LazyVStack(spacing: 3) {
-                                ForEach(hits, id: \.offset) { idx, t in
-                                    PlayQueueRowView(
-                                        queueSelection: searchQueueSelection,
-                                        index: idx,
-                                        title: t.title,
-                                        artist: t.artist,
-                                        artworkKey: t.artworkKey,
-                                        localAudioPath: t.originType == .local ? t.filePath : nil,
-                                        isRemote: t.originType == .remote,
-                                        isCached: t.originType == .remote && store.isTrackPrefixCached(t),
-                                        isCurrent: idx == store.queueIndex,
-                                        isLCDMonochrome: palette.isLCDMonochrome,
-                                        paletteSignature: "\(store.activeSkin.rawValue)|\(palette.isLight)|\(store.walkmanColorway.rawValue)|\(store.ipodClassicFinish.rawValue)",
-                                        accent: palette.accent,
-                                        primaryText: palette.primaryText,
-                                        secondaryText: palette.secondaryText,
-                                        invertedHighlightBg: palette.invertedHighlightBg,
-                                        invertedHighlightText: palette.invertedHighlightText,
-                                        compactHeader: false,
-                                        onSelect: {
-                                            searchQueueSelection.selectedQueueIndex = idx
-                                        },
-                                        onPlay: {
-                                            guard !store.isSkinTransitionInputGuarded else { return }
-                                            searchQueueSelection.selectedQueueIndex = idx
-                                            store.queueIndex = idx
-                                            store.commandBus.playTrack(t, inQueue: store.playQueue)
-                                        }
-                                    )
-                                    .equatable()
-                                }
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 6)
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1144,6 +1040,7 @@ public struct SkinSwitcherPopoverView: View {
                     let isDay = store.walkmanColorway.isDay
                     Button("银蓝日间") {
                         store.walkmanColorway = .dayBlueSilver
+                        store.libraryAppearance = .light
                     }
                     .font(.system(size: 10.5, weight: isDay ? .bold : .medium))
                     .padding(.horizontal, 8)
@@ -1156,6 +1053,7 @@ public struct SkinSwitcherPopoverView: View {
 
                     Button("黑金夜间") {
                         store.walkmanColorway = .nightBlackGold
+                        store.libraryAppearance = .dark
                     }
                     .font(.system(size: 10.5, weight: !isDay ? .bold : .medium))
                     .padding(.horizontal, 8)
@@ -1173,6 +1071,7 @@ public struct SkinSwitcherPopoverView: View {
                     let isDay = store.ipodClassicFinish.isDay
                     Button("阳极银") {
                         store.ipodClassicFinish = .silverDay
+                        store.libraryAppearance = .light
                     }
                     .font(.system(size: 10.5, weight: isDay ? .bold : .medium))
                     .padding(.horizontal, 8)
@@ -1185,6 +1084,7 @@ public struct SkinSwitcherPopoverView: View {
 
                     Button("曜石黑") {
                         store.ipodClassicFinish = .obsidianNight
+                        store.libraryAppearance = .dark
                     }
                     .font(.system(size: 10.5, weight: !isDay ? .bold : .medium))
                     .padding(.horizontal, 8)

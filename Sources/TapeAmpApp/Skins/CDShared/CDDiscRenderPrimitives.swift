@@ -988,6 +988,7 @@ public struct CDDeckMicroControlDock: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help("上一曲")
 
                     Button(action: { bus.playPause() }) {
@@ -998,6 +999,7 @@ public struct CDDeckMicroControlDock: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help(bus.isPlaying ? "暂停" : "播放")
 
                     Button(action: { bus.nextTrack() }) {
@@ -1008,6 +1010,7 @@ public struct CDDeckMicroControlDock: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help("下一曲")
                 }
                 .padding(.horizontal, 3)
@@ -1030,6 +1033,7 @@ public struct CDDeckMicroControlDock: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help(bus.isShuffled ? "随机播放：开启" : "随机播放：关闭")
 
                     Button(action: { bus.cycleRepeatMode() }) {
@@ -1040,6 +1044,7 @@ public struct CDDeckMicroControlDock: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help("循环模式：\(bus.repeatMode.rawValue)")
                 }
 
@@ -1053,6 +1058,7 @@ public struct CDDeckMicroControlDock: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .disabled(bus.currentTrack == nil)
                     .help(bus.isCurrentTrackFavorite ? "取消红心收藏" : "红心收藏")
                 }
@@ -1084,6 +1090,7 @@ public struct CDDeckMicroControlDock: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help(bus.isEQEnabled ? "均衡器：\(store.activeEQShortLabel)（点击设置）" : "均衡器与高解析 DAC 设置")
 
                 // Desktop lyrics toggle ([词]) — shown only in Solo mode to prevent duplication beside Companion bezel

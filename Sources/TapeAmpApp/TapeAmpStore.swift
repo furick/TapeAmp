@@ -239,6 +239,7 @@ public final class TapeAmpStore: ObservableObject {
     }
     @Published public var searchQuery: String = ""
     @Published public var searchFocusToken: Int = 0
+    @Published public var queueSearchFocusToken: Int = 0
     @Published public var libraryFilter: LibraryQueryFilter = LibraryQueryFilter()
     @Published public var availableGenres: [String] = []
     @Published public var tracks: [TrackRecord] = []
@@ -325,6 +326,9 @@ public final class TapeAmpStore: ObservableObject {
             }
             showSkinPopover = false
             guard activeSkin != oldValue else { return }
+            if activeSkin.supportsAppearanceMode {
+                syncHardwareDayNightVariant(for: libraryAppearance, systemScheme: Self.currentOSColorScheme)
+            }
             updateMeterActivation()
             onSkinChanged?(activeSkin)
             ensureAlbumsLoadedForRackSkinIfNeeded()
@@ -582,24 +586,35 @@ public final class TapeAmpStore: ObservableObject {
         ((isMainWindowVisible && !isWindowOccluded) || isMiniPlayerVisible) && playbackState == .playing
     }
 
-    /// Explicit Day/Night appearance setter that also synchronizes capable hardware skins (Walkman, CD Player).
+    /// True macOS system Light/Dark appearance, immune to any `.preferredColorScheme(...)` override on SwiftUI windows.
+    public static var currentOSColorScheme: ColorScheme {
+        if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle"),
+           style.caseInsensitiveCompare("Dark") == .orderedSame {
+            return .dark
+        }
+        return .light
+    }
+
+    /// Explicit Day/Night appearance setter that also synchronizes capable hardware skins (Walkman, iPod Classic).
     public func setAppearanceMode(_ mode: LibraryAppearanceMode, systemScheme: ColorScheme) {
-        lastObservedSystemScheme = systemScheme
+        let trueSystem = Self.currentOSColorScheme
+        lastObservedSystemScheme = trueSystem
         libraryAppearance = mode
-        syncHardwareDayNightVariant(for: mode, systemScheme: systemScheme)
+        syncHardwareDayNightVariant(for: mode, systemScheme: trueSystem)
     }
 
     /// Keeps Follow-System appearance synced when macOS toggles Dark/Light mode live.
     public func syncSystemAppearanceIfNeeded(_ systemScheme: ColorScheme) {
-        let changed = lastObservedSystemScheme != systemScheme
-        lastObservedSystemScheme = systemScheme
+        let trueSystem = Self.currentOSColorScheme
+        let changed = lastObservedSystemScheme != trueSystem
+        lastObservedSystemScheme = trueSystem
         guard changed, libraryAppearance == .system, activeSkin.supportsAppearanceMode else { return }
-        syncHardwareDayNightVariant(for: .system, systemScheme: systemScheme)
+        syncHardwareDayNightVariant(for: .system, systemScheme: trueSystem)
     }
 
     /// Effective ColorScheme for Day/Night-capable skins.
     public func resolvedColorScheme(systemScheme: ColorScheme) -> ColorScheme {
-        libraryAppearance.colorScheme ?? systemScheme
+        libraryAppearance.colorScheme ?? Self.currentOSColorScheme
     }
 
     private func syncHardwareDayNightVariant(for mode: LibraryAppearanceMode, systemScheme: ColorScheme) {
@@ -710,6 +725,9 @@ public final class TapeAmpStore: ObservableObject {
             self.libraryAppearance = libApp
         } else if persistedRawSkin == "液态琉璃 · 浅" {
             self.libraryAppearance = .light
+        }
+        if self.activeSkin.supportsAppearanceMode {
+            syncHardwareDayNightVariant(for: self.libraryAppearance, systemScheme: Self.currentOSColorScheme)
         }
         if let rawIcon = UserDefaults.standard.string(forKey: "com.tapeamp.appIconStyle"),
            let icon = AppIconStyle(rawValue: rawIcon) {
@@ -1023,6 +1041,12 @@ public final class TapeAmpStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Ensures the active track's artwork is hydrated whenever any player surface becomes visible or switches skins.
+    public func ensureCurrentTrackArtworkLoaded() {
+        guard let cur = currentTrack, currentArtworkImage == nil else { return }
+        loadArtworkForCurrentTrack(cur)
     }
 
     /// Hydrates the main/library window when opened or focused.
@@ -2954,12 +2978,20 @@ public final class TapeAmpStore: ObservableObject {
                 }
             }
             let remoteURL = track.remoteDirectURL.flatMap(URL.init(string:))
-            let img = await artworkCache.loadImage(
+            var img = await artworkCache.loadImage(
                 key: track.artworkKey,
                 localAudioPath: localPath,
                 remoteCoverURL: track.originType == .remote ? remoteURL : nil,
                 bucket: .player
             )
+            if img == nil {
+                img = await artworkCache.loadImage(
+                    key: track.artworkKey,
+                    localAudioPath: localPath,
+                    remoteCoverURL: track.originType == .remote ? remoteURL : nil,
+                    bucket: .wall
+                )
+            }
             guard self.currentTrack?.id == trackID else { return }
             self.currentArtworkImage = img
             // Encode Now Playing artwork ONCE off main thread (never every 0.8s on main thread!)

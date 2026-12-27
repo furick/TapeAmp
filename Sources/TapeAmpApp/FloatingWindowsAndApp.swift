@@ -226,113 +226,114 @@ public struct ModernMiniCapsuleView: View {
                 MiniExpandableCoverThumb(
                     image: store.currentArtworkImage,
                     cardSurface: pal.cardSurface,
-                    secondaryText: pal.secondaryText
+                    secondaryText: pal.secondaryText,
+                    border: pal.border
                 ) {
                     store.onToggleMiniPlayer?()
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 2.5) {
                     Text(store.currentTrack?.title ?? "TapeAmp")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(pal.primaryText)
                         .lineLimit(1)
-                    Text(store.currentTrack.map { "\($0.artist) · \($0.specBadge)" } ?? "未在播放")
-                        .font(.system(size: 10.5))
+                        .truncationMode(.tail)
+                    Text(store.currentTrack?.artist ?? "未在播放")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(pal.secondaryText)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
+                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
 
-                Spacer(minLength: 4)
-
-                HStack(spacing: 6) {
-                    if let track = store.currentTrack {
-                        Button(action: { store.toggleFavorite(for: track) }) {
-                            Image(systemName: track.isFavorite ? "heart.fill" : "heart")
-                                .font(.system(size: 12))
-                                .foregroundColor(track.isFavorite ? Color(hex: "#f43f5e") : pal.secondaryText)
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
+                HStack(spacing: 4) {
+                    let isFav = store.currentTrack?.isFavorite == true
+                    MiniCapsuleIconButton(
+                        systemName: isFav ? "heart.fill" : "heart",
+                        fontSize: 12,
+                        foreground: store.currentTrack == nil
+                            ? pal.secondaryText.opacity(0.35)
+                            : (isFav ? Color(hex: "#F43F5E") : pal.secondaryText),
+                        hoverFill: pal.cardSurface,
+                        isDisabled: store.currentTrack == nil,
+                        helpText: store.currentTrack == nil
+                            ? "暂无正在播放的歌曲"
+                            : (isFav ? "取消红心收藏" : "红心收藏"),
+                        accessibilityLabelText: isFav ? "取消红心收藏" : "红心收藏"
+                    ) {
+                        if let track = store.currentTrack {
+                            store.toggleFavorite(for: track)
                         }
-                        .buttonStyle(.plain)
-                        .help(track.isFavorite ? "取消红心收藏" : "红心收藏")
                     }
 
-                    Button(action: { store.playPreviousTrack() }) {
-                        Image(systemName: "backward.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(pal.primaryText)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                    MiniCapsuleIconButton(
+                        systemName: "backward.fill",
+                        fontSize: 11.5,
+                        foreground: pal.primaryText,
+                        hoverFill: pal.cardSurface,
+                        helpText: "上一曲",
+                        accessibilityLabelText: "上一曲"
+                    ) {
+                        store.playPreviousTrack()
                     }
-                    .buttonStyle(.plain)
-                    .help("上一曲")
 
                     Button(action: { store.togglePlayPause() }) {
                         Image(systemName: store.playbackState == .playing ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 27))
+                            .font(.system(size: 28))
                             .foregroundColor(pal.accent)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("播放 / 暂停")
+                    .focusEffectDisabled()
+                    .help(store.playbackState == .playing ? "暂停" : "播放")
+                    .accessibilityLabel(store.playbackState == .playing ? "暂停" : "播放")
 
-                    Button(action: { store.playNextTrack() }) {
-                        Image(systemName: "forward.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(pal.primaryText)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                    MiniCapsuleIconButton(
+                        systemName: "forward.fill",
+                        fontSize: 11.5,
+                        foreground: pal.primaryText,
+                        hoverFill: pal.cardSurface,
+                        helpText: "下一曲",
+                        accessibilityLabelText: "下一曲"
+                    ) {
+                        store.playNextTrack()
                     }
-                    .buttonStyle(.plain)
-                    .help("下一曲")
 
-                    Button(action: { store.toggleMute() }) {
-                        Image(systemName: store.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(store.volume <= 0.001 ? pal.accent : pal.secondaryText)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                    MiniCapsuleIconButton(
+                        systemName: store.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        fontSize: 11,
+                        foreground: store.volume <= 0.001 ? pal.accent : pal.secondaryText,
+                        hoverFill: pal.cardSurface,
+                        helpText: store.volume <= 0.001 ? "恢复音量" : "点击静音",
+                        accessibilityLabelText: store.volume <= 0.001 ? "恢复音量" : "静音"
+                    ) {
+                        store.toggleMute()
                     }
-                    .buttonStyle(.plain)
-                    .help(store.volume <= 0.001 ? "恢复音量" : "点击静音")
-
-                    DesktopLyricsBadgeButton(
-                        store: store,
-                        accent: pal.accent,
-                        secondaryText: pal.secondaryText
-                    )
 
                     Rectangle()
                         .fill(pal.border)
-                        .frame(width: 1, height: 18)
-                        .padding(.horizontal, 1)
+                        .frame(width: 1, height: 16)
+                        .padding(.horizontal, 2)
 
-                    Button(action: { store.onToggleLibraryWindow?() }) {
-                        Image(systemName: store.isLibraryWindowVisible ? "books.vertical.fill" : "books.vertical")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(store.isLibraryWindowVisible ? pal.accent : pal.secondaryText)
-                            .frame(width: 26, height: 26)
-                            .background(pal.cardSurface)
-                            .cornerRadius(6)
-                            .contentShape(Rectangle())
+                    MiniCapsuleIconButton(
+                        systemName: "pip.exit",
+                        fontSize: 12,
+                        foreground: pal.secondaryText,
+                        hoverFill: pal.cardSurface.opacity(1.2),
+                        baseFill: pal.cardSurface,
+                        size: 26,
+                        cornerRadius: 6,
+                        helpText: "还原播放端窗口 (⌘⇧M)",
+                        accessibilityLabelText: "还原播放端窗口"
+                    ) {
+                        store.onToggleMiniPlayer?()
                     }
-                    .buttonStyle(.plain)
-                    .help("打开 / 关闭曲库 (⌘L)")
-
-                    Button(action: { store.onToggleMiniPlayer?() }) {
-                        Image(systemName: "pip.exit")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(pal.secondaryText)
-                            .frame(width: 26, height: 26)
-                            .background(pal.cardSurface)
-                            .cornerRadius(6)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("还原播放端窗口 (⌘⇧M)")
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 2)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(pal.windowBackground)
@@ -342,6 +343,42 @@ public struct ModernMiniCapsuleView: View {
                 .strokeBorder(pal.border, lineWidth: 1)
         )
         .ignoresSafeArea()
+    }
+}
+
+private struct MiniCapsuleIconButton: View {
+    let systemName: String
+    let fontSize: CGFloat
+    let foreground: Color
+    let hoverFill: Color
+    var baseFill: Color = .clear
+    var size: CGFloat = 24
+    var cornerRadius: CGFloat = 12
+    var isDisabled: Bool = false
+    let helpText: String
+    let accessibilityLabelText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: fontSize, weight: .medium))
+                .foregroundColor(foreground)
+                .frame(width: size, height: size)
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(isHovered && !isDisabled ? hoverFill : baseFill)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabelText)
     }
 }
 
@@ -363,7 +400,7 @@ private struct MiniProgressHairline: View {
         GeometryReader { geo in
             let frac = progressClock.duration > 0 ? max(0, min(1, progressClock.currentTime / progressClock.duration)) : 0
             ZStack(alignment: .leading) {
-                Rectangle().fill(border).frame(height: isHovered ? 4.5 : 2.5)
+                Rectangle().fill(border.opacity(0.65)).frame(height: isHovered ? 4.5 : 2.5)
                 Rectangle().fill(accent).frame(width: geo.size.width * frac, height: isHovered ? 4.5 : 2.5)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -378,7 +415,7 @@ private struct MiniProgressHairline: View {
                     }
             )
         }
-        .frame(height: 6)
+        .frame(height: 5)
     }
 }
 
@@ -386,6 +423,7 @@ private struct MiniExpandableCoverThumb: View {
     let image: NSImage?
     let cardSurface: Color
     let secondaryText: Color
+    let border: Color
     let onRestore: () -> Void
     @State private var hovered = false
 
@@ -407,12 +445,18 @@ private struct MiniExpandableCoverThumb: View {
                         .foregroundColor(.white)
                 }
             }
-            .frame(width: 48, height: 48)
+            .frame(width: 44, height: 44)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(border.opacity(0.75), lineWidth: 0.6)
+            )
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovered = $0 }
         .help("点击还原播放端窗口")
+        .accessibilityLabel("还原播放端窗口")
     }
 }
 
@@ -796,7 +840,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         // Option B single-window morph: returning to Hardware Deck closes the fused Library window cleanly first.
         if skin.isSingleWindowHardware && (hardwareLibraryWindow != nil || store.isHardwareLibraryExpanded) {
             hardwareDeckHiddenForLibrary = false
-            closeHardwareLibraryWindow(saveFrame: true, preserveExpansionFlag: false, restoreHardwareDeck: false)
+            closeHardwareLibraryWindow(
+                saveFrame: true,
+                preserveExpansionFlag: false,
+                restoreHardwareDeck: false,
+                allowBackgroundLowMemory: false
+            )
         }
 
         if let win = mainWindow {
@@ -810,6 +859,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             updateAggregateWindowOcclusion()
             if skin.isModernDeck {
                 store.prepareLibraryWindowForDisplay()
+            } else {
+                store.ensureCurrentTrackArtworkLoaded()
             }
             store.updateMeterActivation()
             NSApp.activate(ignoringOtherApps: true)
@@ -977,7 +1028,8 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private func closeHardwareLibraryWindow(
         saveFrame: Bool,
         preserveExpansionFlag: Bool,
-        restoreHardwareDeck: Bool = true
+        restoreHardwareDeck: Bool = true,
+        allowBackgroundLowMemory: Bool = true
     ) {
         if let win = hardwareLibraryWindow {
             if saveFrame {
@@ -1001,6 +1053,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 deckWin.makeKeyAndOrderFront(nil)
                 store.isMainWindowVisible = true
                 updateAggregateWindowOcclusion()
+                store.ensureCurrentTrackArtworkLoaded()
                 store.updateMeterActivation()
                 NSApp.activate(ignoringOtherApps: true)
                 return
@@ -1011,7 +1064,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
 
         updateAggregateWindowOcclusion()
-        if !isAnyPrimaryWindowOpen {
+        if allowBackgroundLowMemory && !isAnyPrimaryWindowOpen {
             store.enterBackgroundLowMemoryMode()
         }
     }
@@ -1252,11 +1305,17 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 closeUnifiedMainWindow(saveFrame: true)
             }
             hardwareDeckHiddenForLibrary = false
-            closeHardwareLibraryWindow(saveFrame: true, preserveExpansionFlag: true, restoreHardwareDeck: false)
+            closeHardwareLibraryWindow(
+                saveFrame: true,
+                preserveExpansionFlag: true,
+                restoreHardwareDeck: false,
+                allowBackgroundLowMemory: false
+            )
             store.showImmersiveView = false
             store.isMiniPlayerVisible = false
             currentPlayerFamily = .winamp
             winampDockController.showCluster(anchorCenter: anchorCenter)
+            store.ensureCurrentTrackArtworkLoaded()
             return
         }
 
@@ -1267,7 +1326,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
         if skin.isModernDeck {
             hardwareDeckHiddenForLibrary = false
-            closeHardwareLibraryWindow(saveFrame: true, preserveExpansionFlag: true, restoreHardwareDeck: false)
+            closeHardwareLibraryWindow(
+                saveFrame: true,
+                preserveExpansionFlag: true,
+                restoreHardwareDeck: false,
+                allowBackgroundLowMemory: false
+            )
             store.isLibraryWindowVisible = true
         } else {
             store.showImmersiveView = false
@@ -1357,6 +1421,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             }
         }
         store.ensureAlbumsLoadedForRackSkinIfNeeded()
+        store.ensureCurrentTrackArtworkLoaded()
     }
 
     private func clampFrameToScreen(_ frame: NSRect, screen: NSScreen?) -> NSRect {
@@ -1372,7 +1437,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     // MARK: - Unified Compact Horizontal Mini-Mode Morph (All Non-Winamp Skins)
 
     private func preferredMiniSize(for skin: SkinKind) -> NSSize {
-        return NSSize(width: 364, height: 66)
+        return NSSize(width: 404, height: 64)
     }
 
     public func toggleMiniMode() {
@@ -1385,7 +1450,12 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
         if store.activeSkin.isSingleWindowHardware && hardwareLibraryWindow != nil {
             hardwareDeckHiddenForLibrary = false
-            closeHardwareLibraryWindow(saveFrame: true, preserveExpansionFlag: false, restoreHardwareDeck: false)
+            closeHardwareLibraryWindow(
+                saveFrame: true,
+                preserveExpansionFlag: false,
+                restoreHardwareDeck: false,
+                allowBackgroundLowMemory: false
+            )
         }
         if mainWindow == nil {
             openOrFocusMainWindow()
@@ -1436,6 +1506,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         win.hasShadow = true
         win.isMovableByWindowBackground = true
         win.setFrame(NSRect(origin: origin, size: targetSize), display: true, animate: true)
+        store.ensureCurrentTrackArtworkLoaded()
     }
 
     private func exitMiniMode(for win: NSWindow) {
@@ -1615,10 +1686,22 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         if store.activeSkin == .winampClassic {
             winampDockController.focusMediaLibrarySearch()
         } else if store.activeSkin.isSingleWindowHardware {
-            openLibraryView()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                self?.store.searchFocusToken &+= 1
+            let libraryIsKey = hardwareLibraryWindow?.isKeyWindow == true
+            if libraryIsKey {
+                store.searchFocusToken &+= 1
+            } else if !store.isHardwarePeripheralHidden && !store.isMiniPlayerVisible {
+                store.hardwareSubTab = .queue
+                DispatchQueue.main.async { [weak self] in
+                    self?.store.queueSearchFocusToken &+= 1
+                }
+            } else {
+                openLibraryView()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    self?.store.searchFocusToken &+= 1
+                }
             }
+        } else if store.activeSkin == .hifiStudio || store.showImmersiveView || store.activeRightPanel == .queue {
+            store.queueSearchFocusToken &+= 1
         } else {
             store.searchFocusToken &+= 1
         }

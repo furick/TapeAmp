@@ -115,7 +115,7 @@ public struct HardwareMaterialProfile: Sendable {
                 shellSecondary: Color(hex: "#19503A"),
                 shellTopBevel: Color(hex: "#6EE7B7").opacity(0.28),
                 shellBottomShadow: Color.black.opacity(0.42),
-                seamColor: Color.black.opacity(0.38),
+                seamColor: Color.black.opacity(0.45),
                 bezelDarkFrame: Color(hex: "#2B3630"),
                 screenBg: Color(hex: "#C5D1B7"),
                 screenSidebarBg: Color(hex: "#B4C2A5"),
@@ -125,12 +125,12 @@ public struct HardwareMaterialProfile: Sendable {
                 screenActiveText: Color(hex: "#C5D1B7"),
                 isLCDMonochrome: true,
                 lcdPixelGridOpacity: 0.045,
-                keycapBg: Color(hex: "#2B7A5A"),
-                keycapActiveBg: Color(hex: "#184A35"),
-                keycapText: Color(hex: "#D1FAE5"),
+                keycapBg: Color(hex: "#1F6347"),
+                keycapActiveBg: Color(hex: "#14422F"),
+                keycapText: Color(hex: "#F0FDF4"),
                 keycapActiveText: Color(hex: "#FFFFFF"),
-                keycapBorder: Color(hex: "#103727").opacity(0.85),
-                ledAccent: Color(hex: "#2EC27E"),
+                keycapBorder: Color(hex: "#0D2F21").opacity(0.88),
+                ledAccent: Color(hex: "#6EE7B7"),
                 toggleLedAccent: Color(hex: "#4ADE80"),
                 isShellLight: false
             )
@@ -222,31 +222,32 @@ public struct HardwareMaterialProfile: Sendable {
             )
 
         case .cdDiscman:
+            // Brushed Titanium-Silver Discman Aluminum + Crisp Cool-Silver Console matching `skin_cd_discman_shell`
             return HardwareMaterialProfile(
                 isHardware: true,
                 texture: .brushedAluminum,
-                shellBase: Color(hex: "#222732"),
-                shellSecondary: Color(hex: "#181C24"),
-                shellTopBevel: Color.white.opacity(0.16),
-                shellBottomShadow: Color.black.opacity(0.55),
-                seamColor: Color.white.opacity(0.10),
-                bezelDarkFrame: Color(hex: "#0F131A"),
-                screenBg: Color(hex: "#121721"),
-                screenSidebarBg: Color(hex: "#181F2C"),
-                screenPrimaryText: Color(hex: "#E2E8F0"),
-                screenSecondaryText: Color(hex: "#94A3B8"),
-                screenActiveBg: Color(hex: "#38BDF8").opacity(0.20),
-                screenActiveText: Color(hex: "#38BDF8"),
+                shellBase: Color(hex: "#D6DAE0"),
+                shellSecondary: Color(hex: "#C4C9D2"),
+                shellTopBevel: Color.white.opacity(0.84),
+                shellBottomShadow: Color(hex: "#78808D").opacity(0.42),
+                seamColor: Color(hex: "#64748B").opacity(0.36),
+                bezelDarkFrame: Color(hex: "#9FA7B4"),
+                screenBg: Color(hex: "#F1F4F8"),
+                screenSidebarBg: Color(hex: "#E4E8EF"),
+                screenPrimaryText: Color(hex: "#0F172A"),
+                screenSecondaryText: Color(hex: "#475569"),
+                screenActiveBg: Color(hex: "#0284C7").opacity(0.16),
+                screenActiveText: Color(hex: "#0369A1"),
                 isLCDMonochrome: false,
-                lcdPixelGridOpacity: 0.015,
-                keycapBg: Color(hex: "#2B3240"),
-                keycapActiveBg: Color(hex: "#1C222D"),
-                keycapText: Color(hex: "#CBD5E1"),
-                keycapActiveText: Color(hex: "#38BDF8"),
-                keycapBorder: Color.white.opacity(0.14),
-                ledAccent: Color(hex: "#38BDF8"),
-                toggleLedAccent: Color(hex: "#38BDF8"),
-                isShellLight: false
+                lcdPixelGridOpacity: 0,
+                keycapBg: Color(hex: "#ECEFF4"),
+                keycapActiveBg: Color(hex: "#D0D6E0"),
+                keycapText: Color(hex: "#334155"),
+                keycapActiveText: Color(hex: "#0369A1"),
+                keycapBorder: Color(hex: "#8E98A8").opacity(0.58),
+                ledAccent: Color(hex: "#0284C7"),
+                toggleLedAccent: Color(hex: "#0284C7"),
+                isShellLight: true
             )
 
         case .cassetteDeck:
@@ -373,7 +374,7 @@ public struct HardwareMaterialProfile: Sendable {
                 shellSecondary: Color(hex: "#076396"),
                 shellTopBevel: Color(hex: "#7DD3FC").opacity(0.45),
                 shellBottomShadow: Color.black.opacity(0.45),
-                seamColor: Color(hex: "#03456B").opacity(0.55),
+                seamColor: Color(hex: "#022C47").opacity(0.68),
                 bezelDarkFrame: Color(hex: "#0A1929"),
                 screenBg: Color(hex: "#0D1724"),
                 screenSidebarBg: Color(hex: "#122133"),
@@ -383,12 +384,12 @@ public struct HardwareMaterialProfile: Sendable {
                 screenActiveText: Color(hex: "#7DD3FC"),
                 isLCDMonochrome: false,
                 lcdPixelGridOpacity: 0,
-                keycapBg: Color(hex: "#1094D8"),
-                keycapActiveBg: Color(hex: "#075B8A"),
-                keycapText: Color(hex: "#E0F2FE"),
+                keycapBg: Color(hex: "#0A6EA6"),
+                keycapActiveBg: Color(hex: "#064870"),
+                keycapText: Color(hex: "#FFFFFF"),
                 keycapActiveText: Color.white,
-                keycapBorder: Color(hex: "#05476E").opacity(0.80),
-                ledAccent: Color(hex: "#38BDF8"),
+                keycapBorder: Color(hex: "#033B5C").opacity(0.85),
+                ledAccent: Color(hex: "#7DD3FC"),
                 toggleLedAccent: Color(hex: "#4ADE80"),
                 isShellLight: false
             )
@@ -748,16 +749,189 @@ public struct HardwareToggleSwitch: View {
     }
 }
 
-/// Small circular recessed utility icon button for the top bezel (`♡`, `词`, `🎨`, `↙`, `—`, `×`).
+/// Fast, borderless-window-safe SwiftUI hover tooltip bubble (native `.help()` often delays >1.5s or fails inside borderless panels).
+/// Strictly 0 Hz at rest; cancels its 110ms dwell task immediately on hover exit or view disappearance.
+private struct HardwareHoverTooltipModifier: ViewModifier {
+    let text: String
+    let isHovered: Bool
+    let alignment: Alignment
+    let suppressed: Bool
+    let yOffset: CGFloat
+
+    @State private var showBubble: Bool = false
+    @State private var dwellTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: alignment) {
+                if showBubble && !suppressed && !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.black.opacity(0.86))
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7)
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.38), radius: 6, y: 3)
+                        .offset(y: yOffset)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
+            .zIndex(showBubble && !suppressed ? 80 : 0)
+            .onChange(of: isHovered) { _, hovered in
+                dwellTask?.cancel()
+                dwellTask = nil
+                if hovered && !suppressed && !text.isEmpty {
+                    dwellTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 110_000_000)
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            showBubble = true
+                        }
+                    }
+                } else if showBubble {
+                    withAnimation(.easeOut(duration: 0.08)) {
+                        showBubble = false
+                    }
+                }
+            }
+            .onChange(of: suppressed) { _, isSuppressed in
+                if isSuppressed {
+                    dwellTask?.cancel()
+                    dwellTask = nil
+                    showBubble = false
+                }
+            }
+            .onDisappear {
+                dwellTask?.cancel()
+                dwellTask = nil
+                showBubble = false
+            }
+    }
+}
+
+/// Tactile top-bezel navigation/morphology pill (`[|< 收起]`, `[📚 曲库]`, `[⤡]`) with icon + optional label and zero fake LEDs.
+public struct HardwareBezelActionPill: View {
+    public let systemName: String
+    public let title: String?
+    public let isActive: Bool
+    public let material: HardwareMaterialProfile
+    public let helpText: String
+    public let tooltipText: String?
+    public let tooltipAlignment: Alignment
+    public let suppressTooltip: Bool
+    public let accessibilityLabelText: String
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        systemName: String,
+        title: String? = nil,
+        isActive: Bool = false,
+        material: HardwareMaterialProfile,
+        helpText: String,
+        tooltipText: String? = nil,
+        tooltipAlignment: Alignment = .bottom,
+        suppressTooltip: Bool = false,
+        accessibilityLabelText: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.systemName = systemName
+        self.title = title
+        self.isActive = isActive
+        self.material = material
+        self.helpText = helpText
+        self.tooltipText = tooltipText
+        self.tooltipAlignment = tooltipAlignment
+        self.suppressTooltip = suppressTooltip
+        self.accessibilityLabelText = accessibilityLabelText ?? title ?? helpText
+        self.action = action
+    }
+
+    public var body: some View {
+        let fg: Color = isActive
+            ? material.keycapActiveText
+            : (isHovered ? material.keycapActiveText : material.keycapText.opacity(material.isShellLight ? 0.92 : 0.96))
+
+        Button(action: action) {
+            HStack(spacing: title == nil ? 0 : 4) {
+                Image(systemName: systemName)
+                    .font(.system(size: title == nil ? 10 : 9.5, weight: .semibold))
+                if let title {
+                    Text(title)
+                        .font(.system(size: 10.5, weight: isActive ? .bold : .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .foregroundColor(fg)
+            .padding(.horizontal, title == nil ? 0 : 8)
+            .frame(minWidth: 24, minHeight: 24)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? material.keycapActiveBg : (isHovered ? material.keycapBg.opacity(1.08) : material.keycapBg))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: isActive
+                                ? [Color.black.opacity(0.24), material.shellTopBevel.opacity(0.45)]
+                                : [material.shellTopBevel.opacity(0.85), material.keycapBorder],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.95
+                    )
+            )
+            .shadow(color: Color.black.opacity(isActive ? 0.05 : 0.14), radius: isActive ? 0.5 : 1.4, y: isActive ? 0.4 : 1.0)
+            .offset(y: isActive ? 0.5 : 0)
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .modifier(
+            HardwareHoverTooltipModifier(
+                text: tooltipText ?? helpText,
+                isHovered: isHovered,
+                alignment: tooltipAlignment,
+                suppressed: suppressTooltip,
+                yOffset: 27
+            )
+        )
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabelText)
+    }
+}
+
+/// Small circular recessed utility icon button for the top bezel (`♡`, `EQ`, `🎨`, `📌`, `×`).
 /// Clearly smaller and rounder than the bottom rectangular function keycaps!
 public struct HardwareMicroCircleButton: View {
     public let systemName: String?
     public let textGlyph: String?
     public let isActive: Bool
     public let activeColor: Color?
+    public let isDisabled: Bool
     public let material: HardwareMaterialProfile
-    public var diameter: CGFloat = 22
+    public var diameter: CGFloat = 24
     public let helpText: String
+    public let tooltipText: String?
+    public let tooltipAlignment: Alignment
+    public let suppressTooltip: Bool
+    public let accessibilityLabelText: String?
+    public let accessibilityValueText: String?
     public let action: () -> Void
 
     @State private var isHovered = false
@@ -767,36 +941,55 @@ public struct HardwareMicroCircleButton: View {
         textGlyph: String? = nil,
         isActive: Bool = false,
         activeColor: Color? = nil,
+        isDisabled: Bool = false,
         material: HardwareMaterialProfile,
-        diameter: CGFloat = 22,
+        diameter: CGFloat = 24,
         helpText: String,
+        tooltipText: String? = nil,
+        tooltipAlignment: Alignment = .bottom,
+        suppressTooltip: Bool = false,
+        accessibilityLabelText: String? = nil,
+        accessibilityValueText: String? = nil,
         action: @escaping () -> Void
     ) {
         self.systemName = systemName
         self.textGlyph = textGlyph
         self.isActive = isActive
         self.activeColor = activeColor
+        self.isDisabled = isDisabled
         self.material = material
         self.diameter = diameter
         self.helpText = helpText
+        self.tooltipText = tooltipText
+        self.tooltipAlignment = tooltipAlignment
+        self.suppressTooltip = suppressTooltip
+        self.accessibilityLabelText = accessibilityLabelText
+        self.accessibilityValueText = accessibilityValueText
         self.action = action
     }
 
     public var body: some View {
-        let fg: Color = isActive
-            ? (activeColor ?? material.ledAccent)
-            : (isHovered ? material.keycapActiveText : material.keycapText.opacity(0.82))
+        let baseOpacity: Double = material.isShellLight ? 0.88 : 0.94
+        let fg: Color = isDisabled
+            ? material.keycapText.opacity(0.36)
+            : (isActive
+                ? (activeColor ?? material.ledAccent)
+                : (isHovered ? material.keycapActiveText : material.keycapText.opacity(baseOpacity)))
 
         Button(action: action) {
             ZStack {
                 Circle()
-                    .fill(isActive ? material.keycapActiveBg : (isHovered ? material.keycapBg.opacity(1.06) : material.keycapBg))
+                    .fill(
+                        isActive && !isDisabled
+                            ? material.keycapActiveBg
+                            : (isHovered && !isDisabled ? material.keycapBg.opacity(1.08) : material.keycapBg)
+                    )
                 Circle()
                     .strokeBorder(
                         LinearGradient(
-                            colors: isActive
-                                ? [Color.black.opacity(0.24), material.shellTopBevel.opacity(0.4)]
-                                : [material.shellTopBevel.opacity(0.8), material.keycapBorder],
+                            colors: isActive && !isDisabled
+                                ? [Color.black.opacity(0.24), material.shellTopBevel.opacity(0.45)]
+                                : [material.shellTopBevel.opacity(0.82), material.keycapBorder],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
@@ -809,18 +1002,31 @@ public struct HardwareMicroCircleButton: View {
                         .foregroundColor(fg)
                 } else if let icon = systemName {
                     Image(systemName: icon)
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(fg)
                 }
             }
             .frame(width: diameter, height: diameter)
-            .shadow(color: Color.black.opacity(isActive ? 0.05 : 0.14), radius: 1.2, y: 0.9)
+            .opacity(isDisabled ? 0.62 : 1.0)
+            .shadow(color: Color.black.opacity(isActive || isDisabled ? 0.05 : 0.14), radius: 1.2, y: 0.9)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
+        .modifier(
+            HardwareHoverTooltipModifier(
+                text: tooltipText ?? helpText,
+                isHovered: isHovered,
+                alignment: tooltipAlignment,
+                suppressed: suppressTooltip,
+                yOffset: diameter + 3
+            )
+        )
         .help(helpText)
+        .accessibilityLabel(accessibilityLabelText ?? helpText)
+        .accessibilityValue(accessibilityValueText ?? (isActive ? "已开启" : ""))
     }
 }
 
@@ -946,7 +1152,8 @@ public struct GameBoyCartridgeShape: Shape {
 
 /// Whole-chassis hover-revealed top micro-dock shown ONLY in Solo Bare Hardware mode.
 /// 100% invisible (`opacity = 0`) at rest so bare hardware silhouettes stay pure;
-/// fades in smoothly whenever the pointer hovers anywhere over the chassis (with grace delay so moving to the pill never flickers).
+/// mirrors the Expanded Companion Top Bezel's exact 1-click zero-overflow spatial grammar:
+/// `[ >| 侧栏 ] [ 📚 曲库 ] [ ⤡ ] | ( ♡ ) ( EQ ) ( 🎨 ) ( 📌 ) | ( × )`.
 public struct HardwareSoloHoverDock: View {
     @ObservedObject public var store: TapeAmpStore
     public let palette: SkinPalette
@@ -955,9 +1162,12 @@ public struct HardwareSoloHoverDock: View {
 
     @State private var isDockHovered: Bool = false
     @State private var showSkinPopover: Bool = false
+    @State private var hoveredDockID: String? = nil
 
     private var mat: HardwareMaterialProfile { palette.material }
     private var isCompactWidth: Bool { chassisWidth < 268 }
+    private var showInlineFavorite: Bool { chassisWidth >= 305 }
+    private var iconDiameter: CGFloat { isCompactWidth ? 22 : 23 }
     private var isVisible: Bool { isChassisHovered || isDockHovered || showSkinPopover }
 
     public init(
@@ -973,49 +1183,101 @@ public struct HardwareSoloHoverDock: View {
     }
 
     public var body: some View {
-        HStack(spacing: isCompactWidth ? 3 : 5) {
-            // Group 1: Expand Companion & Open Independent Library
+        let isFav = store.currentTrack?.isFavorite == true
+
+        HStack(spacing: isCompactWidth ? 2.5 : 3.5) {
+            // Group 1 (Left — All 3 Window Morphologies, mirrored 1:1 with Expanded Top Bezel)
             dockActionPill(
-                icon: "sidebar.right",
+                id: "expand",
+                icon: "chevron.right.to.line",
                 label: isCompactWidth ? nil : "侧栏",
                 isActive: false,
-                helpText: "展开侧栏（队列 / 歌词 / 热评）"
+                helpText: "展开侧栏（队列 / 歌词 / 热评）",
+                tooltipText: "展开侧栏",
+                tooltipAlignment: .bottomLeading,
+                accessibilityLabelText: "展开侧栏"
             ) {
                 store.isHardwarePeripheralHidden = false
             }
 
             dockActionPill(
+                id: "library",
                 icon: "books.vertical",
                 label: isCompactWidth ? nil : "曲库",
                 isActive: store.isHardwareLibraryExpanded,
-                helpText: store.isHardwareLibraryExpanded ? "关闭曲库 (⌘L)" : "打开曲库 (⌘L)"
+                helpText: store.isHardwareLibraryExpanded ? "关闭曲库 (⌘L)" : "打开完整曲库管理 (⌘L)",
+                tooltipText: "打开曲库 ⌘L",
+                tooltipAlignment: .bottomLeading,
+                accessibilityLabelText: "打开曲库"
             ) {
                 store.isHardwareLibraryExpanded.toggle()
             }
 
-            dockDivider
-
-            // Group 2: Pin on Top, Compact Mini Strip, Skin Switcher
-            dockIconButton(
-                icon: store.isHardwareDeckPinnedOnTop ? "pin.fill" : "pin",
-                isActive: store.isHardwareDeckPinnedOnTop,
-                helpText: store.isHardwareDeckPinnedOnTop ? "取消机身置顶" : "将机身置顶悬浮在其他窗口上方"
-            ) {
-                store.isHardwareDeckPinnedOnTop.toggle()
-            }
-
-            dockIconButton(
-                icon: "rectangle.compress.vertical",
+            dockActionPill(
+                id: "mini",
+                icon: "pip.enter",
+                label: nil,
                 isActive: false,
-                helpText: "迷你模式 (⌘⇧M)"
+                helpText: "迷你模式 (⌘⇧M)",
+                tooltipText: "迷你模式 ⌘⇧M",
+                tooltipAlignment: .bottom,
+                accessibilityLabelText: "切换迷你模式"
             ) {
                 store.onToggleMiniPlayer?()
             }
 
+            dockDivider
+
+            // Group 2 (Middle — Direct Stateful Deck Controls, Zero Hidden Menus)
+            if showInlineFavorite {
+                dockIconButton(
+                    id: "favorite",
+                    icon: isFav ? "heart.fill" : "heart",
+                    isActive: isFav,
+                    activeColor: Color(hex: "#F43F5E"),
+                    isDisabled: store.currentTrack == nil,
+                    helpText: store.currentTrack == nil
+                        ? "暂无正在播放的歌曲"
+                        : (isFav ? "取消红心收藏" : "红心收藏当前歌曲"),
+                    tooltipText: store.currentTrack == nil
+                        ? "暂无播放歌曲"
+                        : (isFav ? "取消红心" : "红心收藏"),
+                    tooltipAlignment: .bottom,
+                    accessibilityLabelText: isFav ? "取消红心收藏" : "红心收藏当前歌曲"
+                ) {
+                    if let cur = store.currentTrack {
+                        store.toggleFavorite(for: cur)
+                    }
+                }
+            }
+
             dockIconButton(
+                id: "eq",
+                icon: "slider.horizontal.3",
+                isActive: store.isEQEnabled,
+                activeColor: mat.ledAccent,
+                helpText: store.isEQEnabled
+                    ? "均衡器已开启：\(store.activeEQShortLabel) (⌘,)"
+                    : "均衡器与音频设置 (⌘,)",
+                tooltipText: store.isEQEnabled
+                    ? "均衡器 · \(store.activeEQShortLabel)"
+                    : "均衡器 ⌘,",
+                tooltipAlignment: .bottom,
+                accessibilityLabelText: "均衡器与音频设置"
+            ) {
+                store.showAudioSettingsSheet = true
+            }
+
+            dockIconButton(
+                id: "skin",
                 icon: "paintpalette",
                 isActive: showSkinPopover,
-                helpText: "切换皮肤外观 (⌘⇧T)"
+                activeColor: mat.ledAccent,
+                helpText: "切换皮肤外观与同系列机型 (⌘⇧T)",
+                tooltipText: "切换皮肤 ⌘⇧T",
+                tooltipAlignment: .bottomTrailing,
+                suppressTooltip: showSkinPopover,
+                accessibilityLabelText: "切换皮肤外观"
             ) {
                 showSkinPopover.toggle()
             }
@@ -1025,26 +1287,43 @@ public struct HardwareSoloHoverDock: View {
                 }
             }
 
+            dockIconButton(
+                id: "pin",
+                icon: store.isHardwareDeckPinnedOnTop ? "pin.fill" : "pin",
+                isActive: store.isHardwareDeckPinnedOnTop,
+                activeColor: mat.ledAccent,
+                helpText: store.isHardwareDeckPinnedOnTop ? "取消机身置顶" : "机身始终置顶",
+                tooltipText: store.isHardwareDeckPinnedOnTop ? "取消置顶" : "机身置顶",
+                tooltipAlignment: .bottomTrailing,
+                accessibilityLabelText: store.isHardwareDeckPinnedOnTop ? "取消机身置顶" : "机身始终置顶"
+            ) {
+                store.isHardwareDeckPinnedOnTop.toggle()
+            }
+
             dockDivider
 
-            // Group 3: Close Window (keeps audio playing in background)
+            // Group 3 (Far Right — Isolated Safe Close Window)
             dockIconButton(
+                id: "close",
                 icon: "xmark",
                 isActive: false,
-                helpText: "关闭窗口（后台继续播放）"
+                helpText: "关闭窗口（后台继续播放）",
+                tooltipText: "关闭窗口（后台播放）",
+                tooltipAlignment: .bottomTrailing,
+                accessibilityLabelText: "关闭窗口"
             ) {
                 store.onCloseMainWindow?()
             }
         }
-        .padding(.horizontal, 7)
+        .padding(.horizontal, isCompactWidth ? 5 : 6.5)
         .padding(.vertical, 4)
         .background(
             Capsule(style: .continuous)
-                .fill(mat.isShellLight ? Color(hex: "#F5F4F0").opacity(0.95) : Color(hex: "#161922").opacity(0.94))
+                .fill(mat.isShellLight ? Color(hex: "#F5F4F0").opacity(0.96) : Color(hex: "#161922").opacity(0.95))
         )
         .overlay(
             Capsule(style: .continuous)
-                .stroke(mat.isShellLight ? Color.black.opacity(0.14) : Color.white.opacity(0.16), lineWidth: 0.9)
+                .stroke(mat.isShellLight ? Color.black.opacity(0.14) : Color.white.opacity(0.18), lineWidth: 0.9)
         )
         .shadow(color: .black.opacity(0.32), radius: 10, x: 0, y: 4)
         .opacity(isVisible ? 1.0 : 0.0)
@@ -1061,66 +1340,111 @@ public struct HardwareSoloHoverDock: View {
 
     private var dockDivider: some View {
         Rectangle()
-            .fill(mat.isShellLight ? Color.black.opacity(0.14) : Color.white.opacity(0.16))
+            .fill(mat.isShellLight ? Color.black.opacity(0.16) : Color.white.opacity(0.20))
             .frame(width: 1, height: 14)
-            .padding(.horizontal, 1)
+            .padding(.horizontal, isCompactWidth ? 1 : 1.5)
     }
 
     private func dockActionPill(
+        id: String,
         icon: String,
         label: String?,
         isActive: Bool,
         helpText: String,
+        tooltipText: String,
+        tooltipAlignment: Alignment,
+        accessibilityLabelText: String,
         action: @escaping () -> Void
     ) -> some View {
         let fg: Color = isActive
             ? mat.ledAccent
-            : (mat.isShellLight ? Color(hex: "#1E242B") : Color.white.opacity(0.92))
+            : (mat.isShellLight ? Color(hex: "#1E242B") : Color.white.opacity(0.94))
         let bg: Color = isActive
             ? mat.ledAccent.opacity(0.16)
-            : (mat.isShellLight ? Color.black.opacity(0.06) : Color.white.opacity(0.09))
+            : (mat.isShellLight ? Color.black.opacity(0.06) : Color.white.opacity(0.10))
         return Button(action: action) {
-            HStack(spacing: 3.5) {
+            HStack(spacing: label == nil ? 0 : 3.5) {
                 Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: isCompactWidth ? 9.5 : 10, weight: .semibold))
                 if let label {
                     Text(label)
                         .font(.system(size: 10.5, weight: .semibold))
-                        .fixedSize()
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .foregroundColor(fg)
-            .padding(.horizontal, label == nil ? 0 : 7)
-            .frame(minWidth: 26, minHeight: 24)
+            .padding(.horizontal, label == nil ? 0 : 6.5)
+            .frame(minWidth: iconDiameter, minHeight: iconDiameter)
             .background(Capsule(style: .continuous).fill(bg))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { isIn in
+            if isIn { hoveredDockID = id }
+            else if hoveredDockID == id { hoveredDockID = nil }
+        }
+        .modifier(
+            HardwareHoverTooltipModifier(
+                text: tooltipText,
+                isHovered: hoveredDockID == id,
+                alignment: tooltipAlignment,
+                suppressed: false,
+                yOffset: iconDiameter + 6
+            )
+        )
         .help(helpText)
+        .accessibilityLabel(accessibilityLabelText)
     }
 
     private func dockIconButton(
+        id: String,
         icon: String,
         isActive: Bool,
+        activeColor: Color? = nil,
+        isDisabled: Bool = false,
         helpText: String,
+        tooltipText: String,
+        tooltipAlignment: Alignment,
+        suppressTooltip: Bool = false,
+        accessibilityLabelText: String,
         action: @escaping () -> Void
     ) -> some View {
-        let fg: Color = isActive
-            ? mat.ledAccent
-            : (mat.isShellLight ? Color(hex: "#272D35") : Color.white.opacity(0.88))
+        let resolvedAccent = activeColor ?? mat.ledAccent
+        let fg: Color = isDisabled
+            ? (mat.isShellLight ? Color.black.opacity(0.28) : Color.white.opacity(0.32))
+            : (isActive
+                ? resolvedAccent
+                : (mat.isShellLight ? Color(hex: "#272D35") : Color.white.opacity(0.92)))
         return Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: isCompactWidth ? 9.5 : 10, weight: .semibold))
                 .foregroundColor(fg)
-                .frame(width: 24, height: 24)
+                .frame(width: iconDiameter, height: iconDiameter)
                 .background(
                     Circle()
-                        .fill(isActive ? mat.ledAccent.opacity(0.16) : Color.clear)
+                        .fill(isActive && !isDisabled ? resolvedAccent.opacity(0.18) : Color.clear)
                 )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .focusEffectDisabled()
+        .onHover { isIn in
+            if isIn { hoveredDockID = id }
+            else if hoveredDockID == id { hoveredDockID = nil }
+        }
+        .modifier(
+            HardwareHoverTooltipModifier(
+                text: tooltipText,
+                isHovered: hoveredDockID == id,
+                alignment: tooltipAlignment,
+                suppressed: suppressTooltip,
+                yOffset: iconDiameter + 6
+            )
+        )
         .help(helpText)
+        .accessibilityLabel(accessibilityLabelText)
     }
 }
 
@@ -1171,11 +1495,12 @@ public struct HardwareDualBayPeripheralView: View {
         let compactSize = store.activeSkin.compactPeripheralSize
 
         VStack(spacing: 0) {
-            // 1. TOP BEZEL: Fixed-origin grouped controls (never shifts horizontally!)
+            // 1. TOP BEZEL: Fixed-origin grouped controls (elevated zIndex so downward hover tooltips float over sub-screen!)
             topUtilityBezel
                 .padding(.horizontal, 11)
                 .padding(.top, 9)
                 .padding(.bottom, 8)
+                .zIndex(60)
 
             // 2. FULL-HEIGHT SUB-SCREEN (`队列 / 歌词 / 热评`) + 3 Embossed Keycaps
             VStack(spacing: 8) {
@@ -1231,34 +1556,87 @@ public struct HardwareDualBayPeripheralView: View {
                 showSkinPopover.toggle()
             }
         }
+        .onChange(of: store.queueSearchFocusToken) { _, _ in
+            if store.activeSkin.isSingleWindowHardware && !store.isHardwarePeripheralHidden {
+                store.hardwareSubTab = .queue
+            }
+        }
     }
 
-    // MARK: - Top Bezel (Fixed-Origin Grouped Controls — Zero Teleporting, Zero Twin Icons)
+    // MARK: - Top Bezel (Direct 1-Click 3-Zone Grammar — Zero Hidden Menus, Mirrored 1:1 with Solo Hover Dock)
+    // Zone 1 (Left, rounded keycaps = Window Morphology): [ |< 收起 ] [ 📚 曲库 ] [ ⤡ 迷你 ]
+    // Zone 2 (Right-Center, circular buttons = Stateful Deck Tools): ( ♡ ) ( EQ ) ( 🎨 ) ( 📌 )
+    // Zone 3 (Far Right, isolated safe exit): | ( × )
 
     private var topUtilityBezel: some View {
-        HStack(spacing: 5) {
-            // Group 1 (Left): Independent Library Window Toggle (`⌘L`) — single indicator LED inside switch
-            HardwareToggleSwitch(
-                title: "曲库",
-                isOn: store.isHardwareLibraryExpanded,
-                material: mat
-            ) {
-                store.isHardwareLibraryExpanded.toggle()
+        let isFav = store.currentTrack?.isFavorite == true
+
+        return HStack(spacing: 5) {
+            // Zone 1 (Left, hugging chassis hinge seam): All 3 Window Morphology transitions together
+            HStack(spacing: 4.5) {
+                HardwareBezelActionPill(
+                    systemName: "chevron.left.to.line",
+                    title: "收起",
+                    isActive: false,
+                    material: mat,
+                    helpText: "收起侧栏，仅保留机身（悬停机身顶部可展开）",
+                    tooltipText: "收起侧栏（悬停机身可展开）",
+                    tooltipAlignment: .bottomLeading,
+                    accessibilityLabelText: "收起侧栏"
+                ) {
+                    showSkinPopover = false
+                    store.isHardwarePeripheralHidden = true
+                }
+
+                HardwareBezelActionPill(
+                    systemName: "books.vertical",
+                    title: "曲库",
+                    isActive: store.isHardwareLibraryExpanded,
+                    material: mat,
+                    helpText: store.isHardwareLibraryExpanded ? "关闭曲库返回播放机 (⌘L)" : "打开完整曲库管理 (⌘L)",
+                    tooltipText: "打开曲库 ⌘L",
+                    tooltipAlignment: .bottomLeading,
+                    accessibilityLabelText: "打开曲库"
+                ) {
+                    showSkinPopover = false
+                    store.isHardwareLibraryExpanded.toggle()
+                }
+
+                HardwareBezelActionPill(
+                    systemName: "pip.enter",
+                    title: nil,
+                    isActive: false,
+                    material: mat,
+                    helpText: "迷你模式 (⌘⇧M)",
+                    tooltipText: "迷你模式 ⌘⇧M",
+                    tooltipAlignment: .bottom,
+                    accessibilityLabelText: "切换迷你模式"
+                ) {
+                    showSkinPopover = false
+                    store.onToggleMiniPlayer?()
+                }
             }
-            .help(store.isHardwareLibraryExpanded ? "关闭曲库返回播放机 (⌘L)" : "打开完整曲库管理 (⌘L)")
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 8)
 
-            // Group 2 (Song & Lyrics · 2 items)
-            HStack(spacing: 4) {
-                let isFav = store.currentTrack?.isFavorite == true
+            // Zone 2 (Right-Center — 4 Direct Stateful Deck Controls, Every Button 1-Click & Honest)
+            HStack(spacing: 4.5) {
                 HardwareMicroCircleButton(
                     systemName: isFav ? "heart.fill" : "heart",
                     isActive: isFav,
-                    activeColor: Color(hex: "#E11D48"),
+                    activeColor: Color(hex: "#F43F5E"),
+                    isDisabled: store.currentTrack == nil,
                     material: mat,
                     diameter: 24,
-                    helpText: isFav ? "取消红心收藏" : "红心收藏当前歌曲"
+                    helpText: store.currentTrack == nil
+                        ? "暂无正在播放的歌曲"
+                        : (isFav ? "取消红心收藏" : "红心收藏当前歌曲"),
+                    tooltipText: store.currentTrack == nil
+                        ? "暂无播放歌曲"
+                        : (isFav ? "取消红心" : "红心收藏"),
+                    tooltipAlignment: .bottom,
+                    accessibilityLabelText: isFav ? "取消红心收藏" : "红心收藏当前歌曲",
+                    accessibilityValueText: isFav ? "已收藏" : "未收藏"
                 ) {
                     if let cur = store.currentTrack {
                         store.toggleFavorite(for: cur)
@@ -1266,28 +1644,36 @@ public struct HardwareDualBayPeripheralView: View {
                 }
 
                 HardwareMicroCircleButton(
-                    textGlyph: "词",
-                    isActive: store.showDesktopLyrics,
+                    systemName: "slider.horizontal.3",
+                    isActive: store.isEQEnabled,
                     activeColor: mat.ledAccent,
                     material: mat,
                     diameter: 24,
-                    helpText: store.showDesktopLyrics ? "关闭桌面悬浮歌词" : "开启桌面悬浮歌词"
+                    helpText: store.isEQEnabled
+                        ? "均衡器已开启：\(store.activeEQShortLabel) (⌘,)"
+                        : "均衡器与音频设置 (⌘,)",
+                    tooltipText: store.isEQEnabled
+                        ? "均衡器 · \(store.activeEQShortLabel)"
+                        : "均衡器与音频 ⌘,",
+                    tooltipAlignment: .bottom,
+                    accessibilityLabelText: "均衡器与音频设置",
+                    accessibilityValueText: store.isEQEnabled ? "已开启 \(store.activeEQShortLabel)" : "直通"
                 ) {
-                    store.showDesktopLyrics.toggle()
+                    showSkinPopover = false
+                    store.showAudioSettingsSheet = true
                 }
-            }
 
-            bezelDivider
-
-            // Group 3 (Skin, More/Mini/Import Menu, Clear Collapse-to-Solo Pill · 3 items)
-            HStack(spacing: 4) {
                 HardwareMicroCircleButton(
                     systemName: "paintpalette",
                     isActive: showSkinPopover,
                     activeColor: mat.ledAccent,
                     material: mat,
                     diameter: 24,
-                    helpText: "切换皮肤外观与同系列机型 (⌘⇧T)"
+                    helpText: "切换皮肤外观与同系列机型 (⌘⇧T)",
+                    tooltipText: "切换皮肤 ⌘⇧T",
+                    tooltipAlignment: .bottomTrailing,
+                    suppressTooltip: showSkinPopover,
+                    accessibilityLabelText: "切换皮肤外观"
                 ) {
                     showSkinPopover.toggle()
                     store.showFilterPopover = false
@@ -1298,132 +1684,50 @@ public struct HardwareDualBayPeripheralView: View {
                     }
                 }
 
-                Menu {
-                    Button {
-                        store.onToggleMiniPlayer?()
-                    } label: {
-                        Label("迷你模式 (⌘⇧M)", systemImage: "rectangle.compress.vertical")
-                    }
-
-                    Toggle(isOn: $store.isHardwareDeckPinnedOnTop) {
-                        Label("机身始终置顶", systemImage: "pin")
-                    }
-
-                    Divider()
-
-                    Button {
-                        store.pickAndQueueTemporaryLocalMedia(append: false)
-                    } label: {
-                        Label("添加本地音乐…", systemImage: "music.note.list")
-                    }
-
-                    Button {
-                        store.pickAndImportLocalFolder()
-                    } label: {
-                        Label("导入目录到曲库… (⌘O)", systemImage: "folder.badge.plus")
-                    }
-
-                    Button {
-                        store.showAddRemoteSourceSheet = true
-                    } label: {
-                        Label("添加 NAS / 网盘音源…", systemImage: "externaldrive.connected.to.line.below")
-                    }
-
-                    Divider()
-
-                    Button {
-                        store.showAudioSettingsSheet = true
-                    } label: {
-                        Label("均衡器与音频设置… (⌘,)", systemImage: "slider.horizontal.3")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(store.isHardwareDeckPinnedOnTop ? mat.ledAccent : mat.keycapText.opacity(0.86))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
+                HardwareMicroCircleButton(
+                    systemName: store.isHardwareDeckPinnedOnTop ? "pin.fill" : "pin",
+                    isActive: store.isHardwareDeckPinnedOnTop,
+                    activeColor: mat.ledAccent,
+                    material: mat,
+                    diameter: 24,
+                    helpText: store.isHardwareDeckPinnedOnTop ? "取消机身置顶" : "机身始终置顶",
+                    tooltipText: store.isHardwareDeckPinnedOnTop ? "取消置顶" : "机身置顶",
+                    tooltipAlignment: .bottomTrailing,
+                    accessibilityLabelText: "机身始终置顶",
+                    accessibilityValueText: store.isHardwareDeckPinnedOnTop ? "已置顶" : "未置顶"
+                ) {
+                    store.isHardwareDeckPinnedOnTop.toggle()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .focusEffectDisabled()
-                .frame(width: 24, height: 24)
-                .background(
-                    Circle()
-                        .fill(store.isHardwareDeckPinnedOnTop ? mat.keycapActiveBg : mat.keycapBg)
-                )
-                .overlay(
-                    Circle()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [mat.shellTopBevel.opacity(0.8), mat.keycapBorder],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.9
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.14), radius: 1.2, y: 0.9)
-                .help("迷你模式、置顶、添加音乐与均衡器")
-
-                Button(action: {
-                    store.isHardwarePeripheralHidden = true
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.left.to.line")
-                            .font(.system(size: 9, weight: .bold))
-                        Text("收起")
-                            .font(.system(size: 10, weight: .semibold))
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundColor(mat.keycapActiveText)
-                    .padding(.horizontal, 7)
-                    .frame(height: 24)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(mat.keycapBg)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(mat.keycapBorder, lineWidth: 0.9)
-                    )
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .focusEffectDisabled()
-                .help("收起侧栏，仅保留机身（悬停机身顶部可展开）")
             }
 
             bezelDivider
 
-            // Group 4 (Window Controls · 2 items)
-            HStack(spacing: 3) {
-                HardwareMicroCircleButton(
-                    systemName: "minus",
-                    material: mat,
-                    diameter: 20,
-                    helpText: "最小化窗口"
-                ) {
-                    store.onMinimizeMainWindow?()
-                }
-
-                HardwareMicroCircleButton(
-                    systemName: "xmark",
-                    material: mat,
-                    diameter: 20,
-                    helpText: "关闭窗口（后台继续播放）"
-                ) {
-                    store.onCloseMainWindow?()
-                }
+            // Zone 3 (Far Right — Isolated Safe Close; Minimize remains available via ⌘M)
+            HardwareMicroCircleButton(
+                systemName: "xmark",
+                material: mat,
+                diameter: 24,
+                helpText: "关闭窗口（后台继续播放）",
+                tooltipText: "关闭窗口（后台播放）",
+                tooltipAlignment: .bottomTrailing,
+                accessibilityLabelText: "关闭窗口"
+            ) {
+                showSkinPopover = false
+                store.onCloseMainWindow?()
             }
         }
     }
 
     private var bezelDivider: some View {
-        Rectangle()
-            .fill(mat.seamColor)
-            .frame(width: 1, height: 13)
-            .padding(.horizontal, 1)
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(mat.seamColor)
+                .frame(width: 1, height: 14)
+            Rectangle()
+                .fill(mat.shellTopBevel.opacity(mat.isShellLight ? 0.65 : 0.25))
+                .frame(width: 0.75, height: 14)
+        }
+        .padding(.horizontal, 4)
     }
 
     // MARK: - Persistent Full-Height Sub-Screen Content

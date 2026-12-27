@@ -360,6 +360,7 @@ public struct GBPocketGreenSandwichPlate: View {
                             .offset(y: (!isCalibrationMode && !isMiniMode && isCartridgeHovered) ? -4 : 0)
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                         .frame(width: cartFrame.width, height: cartFrame.height)
                         .contentShape(Rectangle())
                         .position(
@@ -711,12 +712,13 @@ private struct GBPocketLiveFSTNDisplay: View {
                 GBPocketFSTNDitherFilter.renderFSTNDitheredCGImage(from: cg, pixelSize: 92)
             }.value
 
-            guard !Task.isCancelled else { return }
             if let outCG {
                 let dithered = NSImage(cgImage: outCG, size: NSSize(width: 92, height: 92))
                 GBPocketDitherCoverCache.shared.store(dithered, forTrackID: tid, artworkToken: artToken)
-                cachedFSTNCover = dithered
-                cachedCoverKey = fullKey
+                if self.artworkTaskKey == fullKey {
+                    cachedFSTNCover = dithered
+                    cachedCoverKey = fullKey
+                }
             }
         }
     }
@@ -737,13 +739,32 @@ private struct GBPocketLiveFSTNDisplay: View {
             }
             return store.currentTrack?.specBadge ?? "FSTN MONO READY"
         }()
+        let resolvedFSTNCover: NSImage? = {
+            let key = artworkTaskKey
+            if cachedCoverKey == key, let img = cachedFSTNCover {
+                return img
+            }
+            let tid = store.currentTrack?.id ?? ""
+            guard let src = store.currentArtworkImage else { return nil }
+            let artToken = ObjectIdentifier(src).hashValue
+            if let hit = GBPocketDitherCoverCache.shared.image(forTrackID: tid, artworkToken: artToken) {
+                return hit
+            }
+            if let cg = src.cgImage(forProposedRect: nil, context: nil, hints: nil),
+               let outCG = GBPocketFSTNDitherFilter.renderFSTNDitheredCGImage(from: cg, pixelSize: 92) {
+                let dithered = NSImage(cgImage: outCG, size: NSSize(width: 92, height: 92))
+                GBPocketDitherCoverCache.shared.store(dithered, forTrackID: tid, artworkToken: artToken)
+                return dithered
+            }
+            return nil
+        }()
 
         return VStack(spacing: 4.5 * s) {
             HStack(spacing: 7 * s) {
                 // 4-Shade Bayer Ordered Dithered FSTN Album Cover (92×92 nearest-neighbor!)
                 ZStack {
                     GBPocketFSTNPalette.mid1
-                    if let img = cachedFSTNCover {
+                    if let img = resolvedFSTNCover {
                         Image(nsImage: img)
                             .resizable()
                             .interpolation(.none)

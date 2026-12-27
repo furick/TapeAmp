@@ -679,8 +679,8 @@ public struct AlbumWallView: View {
             switch store.cassetteRackViewMode {
             case .cases:
                 ScrollView {
-                    let cols = [GridItem(.adaptive(minimum: compact ? 128 : 142, maximum: 172), spacing: 14)]
-                    LazyVGrid(columns: cols, spacing: 18) {
+                    let cols = [GridItem(.adaptive(minimum: compact ? 132 : 148, maximum: 178), spacing: 16)]
+                    LazyVGrid(columns: cols, spacing: 20) {
                         albumGridEntries(visibleAlbums: visibleAlbums, alphaIndex: alphaIndex) { album in
                             let isLoaded = store.currentTrack.map { album.matches(track: $0) } ?? false
                             CassetteCaseAlbumCardView(
@@ -1078,8 +1078,24 @@ private struct AlbumCardItemView: View {
 // 1b. Skin-Native Album Showcases inside Unified Library (Walkman / CD / Game Boy)
 // ============================================================================
 
-/// Walkman Norelco Clear-Acrylic Cassette J-Card Case (`专辑盒` view inside unified Library `专辑`).
-/// Strictly 0 Hz static SwiftUI geometry (zero blur, zero Canvas, downsampled AsyncArtworkView).
+/// Process-wide singleton cache for the 2 pre-rendered 3D optical acrylic cassette box textures:
+/// - `shell`: Porter-Duff pre-composited polystyrene n=1.59 TIR dark refraction + Fresnel glossy shell (zero `.blendMode`!)
+/// - `wear`:  Authentic lived-in polystyrene shelf-slide scratches, micro-swirls, corner rub & dust (GPU sign-flip ±1 per album).
+/// Shared across all 2,245+ album cards (~2.5 MB VRAM total, 0 Hz static, zero per-card Canvas/blur).
+@MainActor
+private enum CassetteCaseAcrylicTextures {
+    static let shellImage: NSImage? = SkinPlateAssetLoader.shared
+        .loadPlate(named: "skin_cassette_case_acrylic_shell")?.image
+    static let wearImage: NSImage? = SkinPlateAssetLoader.shared
+        .loadPlate(named: "skin_cassette_case_acrylic_wear")?.image
+}
+
+/// Walkman 3D Molded Clear-Acrylic Norelco Cassette Album Box (`专辑盒` view inside unified Library `专辑`).
+/// - Authentic tall portrait retail Norelco cassette box (`0.668:1`) showcasing a heroic full-bleed J-Card album cover,
+///   folded left spine with vertical album title, harmonized retail J-Card bottom strip (`STEREO · CrO₂` + iridescent
+///   Hi-Res/DSD laser foil seal), and clean external 2-line caption beneath the physical plastic case.
+/// - Overlaid with 2 shared pre-rendered 3D optical polystyrene textures (`shell` + GPU-flipped `wear`) for
+///   zero-lag 60/120fps scrolling across 2,245+ albums with genuine lived-in injection-molded plastic texture.
 private struct CassetteCaseAlbumCardView: View {
     let album: AlbumSummary
     let isLoaded: Bool
@@ -1090,22 +1106,25 @@ private struct CassetteCaseAlbumCardView: View {
 
     @State private var isHovered = false
 
-    private static let lightStripeSwatches: [Color] = [
-        Color(hex: "#22416b"), // Deep cobalt
-        Color(hex: "#8c323a"), // Iron oxide crimson
-        Color(hex: "#245953"), // Pine teal
-        Color(hex: "#8c5628"), // Warm ochre-umber
-        Color(hex: "#3a4452"), // Slate graphite
-        Color(hex: "#47593a")  // Vintage olive
-    ]
+    private struct JCardTheme {
+        let spine: Color
+        let footerTop: Color
+        let footerBot: Color
+    }
 
-    private static let darkStripeSwatches: [Color] = [
-        Color(hex: "#4b7bb8"),
-        Color(hex: "#c25760"),
-        Color(hex: "#3e8e85"),
-        Color(hex: "#c48347"),
-        Color(hex: "#748499"),
-        Color(hex: "#728c5f")
+    private static let jCardThemes: [JCardTheme] = [
+        // 0: Deep Sony Cobalt + Midnight Ink
+        JCardTheme(spine: Color(hex: "#1f4b82"), footerTop: Color(hex: "#172234"), footerBot: Color(hex: "#0e1522")),
+        // 1: Warm Terracotta Umber + Espresso Paper
+        JCardTheme(spine: Color(hex: "#a44b2a"), footerTop: Color(hex: "#3a2219"), footerBot: Color(hex: "#21140f")),
+        // 2: Vintage Slate Graphite + Obsidian Foil
+        JCardTheme(spine: Color(hex: "#414b59"), footerTop: Color(hex: "#1c2028"), footerBot: Color(hex: "#11141a")),
+        // 3: Pine Emerald + Deep Forest Ink
+        JCardTheme(spine: Color(hex: "#245c53"), footerTop: Color(hex: "#152a27"), footerBot: Color(hex: "#0d1b19")),
+        // 4: Iron Crimson Oxide + Claret Paper
+        JCardTheme(spine: Color(hex: "#86313a"), footerTop: Color(hex: "#2f171b"), footerBot: Color(hex: "#1c0e11")),
+        // 5: Warm Bronze Ochre + Dark Walnut
+        JCardTheme(spine: Color(hex: "#785532"), footerTop: Color(hex: "#292018"), footerBot: Color(hex: "#17120e"))
     ]
 
     private var stableHash: UInt64 {
@@ -1116,27 +1135,36 @@ private struct CassetteCaseAlbumCardView: View {
         return hash
     }
 
+    private var theme: JCardTheme {
+        Self.jCardThemes[Int(stableHash % UInt64(Self.jCardThemes.count))]
+    }
+
     private var isDSD: Bool {
         album.primaryFormat == "DSF" || album.primaryFormat == "DFF"
     }
 
-    private var hiResTagText: String {
-        isDSD ? "DSD" : "HI-RES"
+    private var wearFlipX: Bool {
+        (stableHash & 1) == 1
     }
 
-    private var stripeColor: Color {
-        if isLoaded { return palette.accent }
-        let swatches = palette.isLight ? Self.lightStripeSwatches : Self.darkStripeSwatches
-        return swatches[Int(stableHash % UInt64(swatches.count))]
+    private var wearFlipY: Bool {
+        ((stableHash >> 1) & 1) == 1
     }
 
-    private var tapeGradeLabel: String {
-        if album.isHiRes { return hiResTagText }
-        return stableHash % 2 == 0 ? "CrO₂" : "TYPE II"
+    private var jCardSpecLine: String {
+        let grade = isDSD ? "DSD" : (album.isHiRes ? "METAL" : (stableHash % 2 == 0 ? "CrO₂" : "TYPE II"))
+        if album.year > 0 {
+            return "STEREO · \(grade) · \(String(album.year))"
+        }
+        return "STEREO · \(grade)"
     }
 
-    private var metaText: String {
-        album.year > 0 ? "\(String(album.year)) · \(album.trackCount)首" : "\(album.trackCount)首"
+    private var captionSubtitle: String {
+        var parts: [String] = []
+        if !album.albumArtist.isEmpty { parts.append(album.albumArtist) }
+        if album.year > 0 { parts.append(String(album.year)) }
+        parts.append("\(album.trackCount)首")
+        return parts.joined(separator: " · ")
     }
 
     private var tooltipText: String {
@@ -1144,390 +1172,262 @@ private struct CassetteCaseAlbumCardView: View {
     }
 
     var body: some View {
-        Color.clear
-            .aspectRatio(0.70, contentMode: .fit)
-            .overlay {
-                GeometryReader { geo in
-                    caseBody(size: geo.size)
+        VStack(alignment: .leading, spacing: 7) {
+            Color.clear
+                .aspectRatio(0.668, contentMode: .fit)
+                .overlay {
+                    GeometryReader { geo in
+                        norelcoAcrylicBoxBody(size: geo.size)
+                    }
                 }
+                .offset(y: isHovered ? -3 : 0)
+                .animation(.easeOut(duration: 0.16), value: isHovered)
+
+            // Crisp external 2-line album caption directly beneath the physical acrylic cassette box
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
+                    Text(album.album)
+                        .font(.system(size: 11.8, weight: isLoaded ? .bold : .semibold))
+                        .foregroundColor(isLoaded ? palette.accent : palette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if isLoaded {
+                        Spacer(minLength: 2)
+                        HStack(spacing: 2.5) {
+                            Circle()
+                                .fill(palette.accent)
+                                .frame(width: 4.5, height: 4.5)
+                            Text("播放中")
+                                .font(.system(size: 8.2, weight: .bold))
+                                .foregroundColor(palette.accent)
+                        }
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(palette.accent.opacity(palette.isLight ? 0.13 : 0.20))
+                        )
+                        .fixedSize()
+                    }
+                }
+
+                Text(captionSubtitle)
+                    .font(.system(size: 10, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .offset(y: isHovered ? -3 : 0)
-            .animation(.easeOut(duration: 0.15), value: isHovered)
-            .contentShape(Rectangle())
-            .onHover { isHovered = $0 }
-            .onTapGesture(perform: onSelect)
-            .help(tooltipText)
-            .contextMenu {
-                Button("装入磁带播放", action: onPlay)
-                Button("查看专辑详情", action: onSelect)
-                Divider()
-                Button("编辑元信息…", action: onScrapeAlbum)
-            }
+            .padding(.horizontal, 2)
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: onSelect)
+        .help(tooltipText)
+        .contextMenu {
+            Button("装入磁带播放", action: onPlay)
+            Button("查看专辑详情", action: onSelect)
+            Divider()
+            Button("编辑元信息…", action: onScrapeAlbum)
+        }
     }
 
     @ViewBuilder
-    private func caseBody(size: CGSize) -> some View {
-        let w = max(40, size.width)
-        let h = max(56, size.height)
-        let cornerRadius: CGFloat = 6
-        let outerShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let inset: CGFloat = 1.5
-        let innerRadius = max(2, cornerRadius - inset)
-        let innerShape = RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
-        let innerW = max(36, w - inset * 2)
-        let innerH = max(52, h - inset * 2)
-        let hingeW = max(14, round(innerW * 0.11))
-        let faceW = max(22, innerW - hingeW)
-        let coverSide = faceW
-        let labelH = max(46, innerH - coverSide)
+    private func norelcoAcrylicBoxBody(size: CGSize) -> some View {
+        let w = max(60, size.width)
+        let h = max(90, size.height)
+        let outerCorner: CGFloat = 5.5
+        let outerShape = RoundedRectangle(cornerRadius: outerCorner, style: .continuous)
+        let inset: CGFloat = 2.6
+        let innerW = max(54, w - inset * 2)
+        let innerH = max(84, h - inset * 2)
+        let spineW = round(w * 0.156) - inset
+        let faceW = max(36, innerW - spineW)
+        // Heroic cover height (~70-72% of J-card; gently bounded to <= 1.18x width so square covers never lose faces/titles)
+        let coverH = min(round(innerH * 0.72), round(faceW * 1.18))
+        let footerH = max(34, innerH - coverH)
+        let spineColor = isLoaded ? palette.accent : theme.spine
 
         ZStack {
-            // Outer clear-acrylic Norelco polycarbonate shell backing
-            outerShape
-                .fill(
-                    palette.isLight
-                        ? Color(hex: "#E6ECF5").opacity(0.68)
-                        : Color(hex: "#0D1119").opacity(0.92)
-                )
+            // 1. Recessed dark molded Norelco rear tray base
+            outerShape.fill(Color(hex: "#141820"))
 
-            // Inner 2-column assembly: Left 11% clear-acrylic hinge + Right 89% J-Card face
+            // 2. Printed Retail J-Card Inside Clear Acrylic Shell (Folded Spine + Heroic Big Cover + Harmonized Strip)
             HStack(spacing: 0) {
-                hingeSpine(width: hingeW, height: innerH)
-                jCardFace(width: faceW, coverSide: coverSide, labelHeight: labelH)
+                // Left Folded J-Card Spine visible behind curved clear-plastic hinge barrel
+                ZStack {
+                    spineColor
+                    Text(album.album.uppercased())
+                        .font(.system(size: 6.2, weight: .bold))
+                        .tracking(0.55)
+                        .foregroundColor(.white.opacity(0.86))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: innerH * 0.56)
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: spineW, height: innerH * 0.56)
+                }
+                .frame(width: spineW, height: innerH)
+
+                // Right Tall Front J-Card Face
+                VStack(spacing: 0) {
+                    // Heroic Full-Width Album Artwork
+                    AsyncArtworkView(
+                        artworkKey: album.sampleArtworkKey,
+                        localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
+                        remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
+                        size: max(faceW, coverH),
+                        cornerRadius: 0
+                    )
+                    .frame(width: faceW, height: coverH)
+                    .clipped()
+
+                    // Harmonized Retail J-Card Bottom Band (zero generic white app footer!)
+                    ZStack {
+                        LinearGradient(
+                            colors: [theme.footerTop, theme.footerBot],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+
+                        VStack(spacing: 0) {
+                            Rectangle()
+                                .fill(spineColor)
+                                .frame(height: 2.2)
+
+                            Spacer(minLength: 2)
+
+                            HStack(alignment: .center, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(album.album)
+                                        .font(.system(size: 8.4, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+
+                                    Text(verbatim: jCardSpecLine)
+                                        .font(.system(size: 5.8, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.58))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+
+                                Spacer(minLength: 2)
+
+                                if album.isHiRes {
+                                    // Authentic subtle silver-rainbow round holographic foil seal (Sony Music / BMG tribute)
+                                    ZStack {
+                                        Circle()
+                                            .fill(
+                                                AngularGradient(
+                                                    colors: [
+                                                        Color(hex: "#e2e8f0"),
+                                                        Color(hex: "#93c5fd"),
+                                                        Color(hex: "#f9a8d4"),
+                                                        Color(hex: "#fde68a"),
+                                                        Color(hex: "#a7f3d0"),
+                                                        Color(hex: "#e2e8f0")
+                                                    ],
+                                                    center: .center
+                                                )
+                                            )
+                                        Text(isDSD ? "DSD" : "HR")
+                                            .font(.system(size: 4.8, weight: .black, design: .monospaced))
+                                            .foregroundColor(Color(hex: "#1e293b").opacity(0.86))
+                                    }
+                                    .frame(width: 15, height: 15)
+                                    .overlay(Circle().stroke(Color.white.opacity(0.65), lineWidth: 0.5))
+                                } else {
+                                    Image(systemName: "recordingtape")
+                                        .font(.system(size: 8.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.44))
+                                }
+                            }
+                            .padding(.horizontal, 6.5)
+
+                            Spacer(minLength: 2)
+                        }
+                    }
+                    .frame(width: faceW, height: footerH)
+                }
             }
             .frame(width: innerW, height: innerH)
-            .clipShape(innerShape)
+            .clipShape(RoundedRectangle(cornerRadius: max(2, outerCorner - inset), style: .continuous))
 
-            // Single restrained top-left clear-acrylic diagonal sheen overlay
-            LinearGradient(
-                stops: [
-                    .init(color: Color.white.opacity(palette.isLight ? 0.34 : 0.16), location: 0.0),
-                    .init(color: Color.white.opacity(palette.isLight ? 0.11 : 0.05), location: 0.22),
-                    .init(color: Color.clear, location: 0.44),
-                    .init(color: Color.clear, location: 0.78),
-                    .init(color: Color.black.opacity(palette.isLight ? 0.05 : 0.16), location: 1.0)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .clipShape(outerShape)
-            .allowsHitTesting(false)
+            // 3. Shared Pre-Composited 3D Polystyrene Acrylic Shell (1 single GPU texture, zero `.blendMode`!)
+            if let shell = CassetteCaseAcrylicTextures.shellImage {
+                Image(nsImage: shell)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: w, height: h)
+                    .allowsHitTesting(false)
+            }
 
-            // Inner molded acrylic rim catchlight (topLeading bright -> bottomTrailing dark)
-            outerShape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(palette.isLight ? 0.88 : 0.30),
-                            Color.white.opacity(palette.isLight ? 0.26 : 0.08),
-                            Color.black.opacity(palette.isLight ? 0.16 : 0.42)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.15
-                )
-                .allowsHitTesting(false)
+            // 4. Shared Lived-In Polystyrene Scratches & Shelf Scuffs (zero-copy GPU ±1 matrix flip per album hash!)
+            if let wear = CassetteCaseAcrylicTextures.wearImage {
+                Image(nsImage: wear)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: w, height: h)
+                    .scaleEffect(x: wearFlipX ? -1 : 1, y: wearFlipY ? -1 : 1)
+                    .opacity(palette.isLight ? 0.94 : 0.80)
+                    .allowsHitTesting(false)
+            }
+
+            // 5. Hover Quick-Play Button (cleanly tucked over bottom-right corner of cover art)
+            if isHovered {
+                Button(action: onPlay) {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.white.opacity(0.48), lineWidth: 0.9)
+                        )
+                        .overlay(
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .offset(x: 1)
+                        )
+                        .shadow(color: .black.opacity(0.44), radius: 5, y: 2)
+                }
+                .buttonStyle(.plain)
+                .help("装入磁带播放")
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.trailing, 8)
+                .padding(.bottom, footerH + 8)
+                .transition(.scale(scale: 0.88).combined(with: .opacity))
+            }
         }
         .frame(width: w, height: h)
+        .clipShape(outerShape)
         .overlay(
             outerShape
                 .stroke(
                     isLoaded
                         ? palette.accent
-                        : (palette.isLight
-                            ? Color(hex: "#64748B").opacity(isHovered ? 0.48 : 0.28)
-                            : Color.white.opacity(isHovered ? 0.34 : 0.18)),
-                    lineWidth: isLoaded ? 1.7 : 0.9
+                        : Color.black.opacity(palette.isLight ? (isHovered ? 0.34 : 0.22) : (isHovered ? 0.65 : 0.48)),
+                    lineWidth: isLoaded ? 1.8 : 0.8
                 )
                 .allowsHitTesting(false)
         )
         .shadow(
-            color: isLoaded ? palette.accent.opacity(palette.isLight ? 0.30 : 0.45) : .clear,
-            radius: isLoaded ? 6.5 : 0,
+            color: isLoaded ? palette.accent.opacity(palette.isLight ? 0.34 : 0.50) : .clear,
+            radius: isLoaded ? 7 : 0,
             x: 0,
-            y: isLoaded ? 1 : 0
+            y: isLoaded ? 1.5 : 0
         )
         .shadow(
             color: Color.black.opacity(
                 palette.isLight
-                    ? (isHovered ? 0.20 : 0.12)
-                    : (isHovered ? 0.48 : 0.32)
+                    ? (isHovered ? 0.26 : 0.18)
+                    : (isHovered ? 0.58 : 0.42)
             ),
-            radius: isHovered ? 9.5 : 4.5,
-            x: 0,
-            y: isHovered ? 5.5 : 2.5
+            radius: isHovered ? 10.5 : 6.5,
+            x: 1.5,
+            y: isHovered ? 6 : 4
         )
-    }
-
-    private func hingeSpine(width: CGFloat, height: CGFloat) -> some View {
-        let notchW = max(6, width * 0.48)
-        let notchPad = max(8, height * 0.11)
-
-        return ZStack {
-            // Translucent clear-acrylic hinge column
-            LinearGradient(
-                colors: palette.isLight
-                    ? [Color.white.opacity(0.76), Color(hex: "#E2E8F2").opacity(0.58), Color.white.opacity(0.68)]
-                    : [Color.white.opacity(0.11), Color.white.opacity(0.05), Color.white.opacity(0.09)],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-
-            // Left-edge subtle vertical refraction rib
-            HStack(spacing: 0) {
-                Rectangle()
-                    .fill(Color.white.opacity(palette.isLight ? 0.65 : 0.16))
-                    .frame(width: 1)
-                    .padding(.leading, 1.5)
-                Spacer(minLength: 0)
-            }
-
-            // Two molded top/bottom hinge notches + centered vertical SIDE A micro-mark
-            VStack(spacing: 0) {
-                Spacer()
-                    .frame(height: notchPad)
-                hingeNotch(width: notchW)
-                Spacer(minLength: 4)
-                Text("SIDE A")
-                    .font(.system(size: 6.5, weight: .semibold, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundColor(
-                        palette.isLight
-                            ? Color(hex: "#334155").opacity(0.45)
-                            : Color.white.opacity(0.45)
-                    )
-                    .lineLimit(1)
-                    .fixedSize()
-                    .rotationEffect(.degrees(-90))
-                Spacer(minLength: 4)
-                hingeNotch(width: notchW)
-                Spacer()
-                    .frame(height: notchPad)
-            }
-
-            // Right-edge vertical inner bevel seam separating hinge from J-Card face
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
-                Rectangle()
-                    .fill(palette.isLight ? Color(hex: "#64748B").opacity(0.32) : Color.black.opacity(0.62))
-                    .frame(width: 0.8)
-                Rectangle()
-                    .fill(Color.white.opacity(palette.isLight ? 0.72 : 0.14))
-                    .frame(width: 0.7)
-            }
-        }
-        .frame(width: width, height: height)
-        .allowsHitTesting(false)
-    }
-
-    private func hingeNotch(width: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 1, style: .continuous)
-            .fill(palette.isLight ? Color(hex: "#94A3B8").opacity(0.30) : Color.black.opacity(0.45))
-            .frame(width: width, height: 3.5)
-            .overlay(
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                palette.isLight ? Color(hex: "#64748B").opacity(0.38) : Color.black.opacity(0.65),
-                                Color.white.opacity(palette.isLight ? 0.78 : 0.18)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.6
-                    )
-            )
-    }
-
-    private func jCardFace(width: CGFloat, coverSide: CGFloat, labelHeight: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            // Top square full-bleed J-Card cover artwork
-            ZStack {
-                AsyncArtworkView(
-                    artworkKey: album.sampleArtworkKey,
-                    localAudioPath: album.sampleFilePath.isEmpty ? nil : album.sampleFilePath,
-                    remoteCoverURL: album.sampleRemoteURL.flatMap(URL.init(string:)),
-                    size: coverSide,
-                    cornerRadius: 0
-                )
-
-                Rectangle()
-                    .strokeBorder(
-                        palette.isLight ? Color.black.opacity(0.08) : Color.white.opacity(0.08),
-                        lineWidth: 0.5
-                    )
-                    .allowsHitTesting(false)
-
-                if isLoaded {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 4, height: 4)
-                        Text("PLAYING")
-                            .font(.system(size: 6.0, weight: .black, design: .monospaced))
-                            .tracking(0.35)
-                            .foregroundColor(.white)
-                    }
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(palette.accent.opacity(0.94))
-                    )
-                    .shadow(color: .black.opacity(0.32), radius: 2, y: 1)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(5)
-                    .allowsHitTesting(false)
-                }
-
-                if album.isHiRes {
-                    Text(hiResTagText)
-                        .font(.system(size: 6.2, weight: .heavy, design: .monospaced))
-                        .tracking(0.4)
-                        .foregroundColor(Color(hex: "#F5D076"))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1.8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [
-                                            Color(hex: "#191712").opacity(0.88),
-                                            Color(hex: "#2D2617").opacity(0.86)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .stroke(Color(hex: "#F5D076").opacity(0.50), lineWidth: 0.5)
-                        )
-                        .shadow(color: .black.opacity(0.30), radius: 2, y: 1)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(5)
-                        .allowsHitTesting(false)
-                }
-
-                if isHovered {
-                    Button(action: onPlay) {
-                        Circle()
-                            .fill(palette.accent)
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.white.opacity(0.42), lineWidth: 0.9)
-                            )
-                            .overlay(
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .offset(x: 1)
-                            )
-                            .shadow(color: .black.opacity(0.40), radius: 5, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .help("装入磁带播放")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(6)
-                    .transition(.scale(scale: 0.88).combined(with: .opacity))
-                }
-            }
-            .frame(width: width, height: coverSide)
-            .clipped()
-
-            // Bottom vintage printed J-Card paper label strip
-            VStack(alignment: .leading, spacing: 0) {
-                // Retro double-stripe TDK/Maxell accent rule
-                VStack(spacing: 1.2) {
-                    Rectangle()
-                        .fill(stripeColor.opacity(palette.isLight ? 0.90 : 0.88))
-                        .frame(height: 2.2)
-                    Rectangle()
-                        .fill(stripeColor.opacity(palette.isLight ? 0.38 : 0.42))
-                        .frame(height: 0.8)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(album.album)
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(
-                            isLoaded
-                                ? palette.accent
-                                : (palette.isLight ? Color(hex: "#161B24") : Color(hex: "#F1F5F9"))
-                        )
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Text(album.albumArtist)
-                        .font(.system(size: 10, weight: .regular))
-                        .foregroundColor(
-                            palette.isLight ? Color(hex: "#525D6E") : Color(hex: "#94A3B8")
-                        )
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 2)
-
-                    Rectangle()
-                        .fill(palette.isLight ? Color.black.opacity(0.08) : Color.white.opacity(0.08))
-                        .frame(height: 0.5)
-                        .padding(.bottom, 1)
-
-                    HStack(spacing: 4) {
-                        Text(metaText)
-                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(
-                                palette.isLight ? Color(hex: "#5C6676") : Color(hex: "#8A95A8")
-                            )
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-
-                        Spacer(minLength: 2)
-
-                        Text(tapeGradeLabel)
-                            .font(.system(size: 7.2, weight: .bold, design: .monospaced))
-                            .tracking(0.25)
-                            .foregroundColor(
-                                (isLoaded || album.isHiRes)
-                                    ? palette.accent
-                                    : (palette.isLight ? Color(hex: "#475569") : Color(hex: "#94A3B8"))
-                            )
-                            .padding(.horizontal, 3.5)
-                            .padding(.vertical, 1)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .stroke(
-                                        (isLoaded || album.isHiRes)
-                                            ? palette.accent.opacity(0.55)
-                                            : (palette.isLight
-                                                ? Color(hex: "#94A3B8").opacity(0.55)
-                                                : Color.white.opacity(0.20)),
-                                        lineWidth: 0.6
-                                    )
-                            )
-                            .fixedSize()
-                    }
-                }
-                .padding(.horizontal, 7)
-                .padding(.top, 5)
-                .padding(.bottom, 5.5)
-            }
-            .frame(width: width, height: labelHeight, alignment: .topLeading)
-            .background(
-                LinearGradient(
-                    colors: palette.isLight
-                        ? [Color(hex: "#FAF8F2"), Color(hex: "#F4F1E8")]
-                        : [Color(hex: "#1B1F29"), Color(hex: "#151820")],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-        }
     }
 }
 
