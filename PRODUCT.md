@@ -55,7 +55,7 @@ Hi-Fi music collectors on macOS normally face a split market: players that prior
 
 ## Evidence on Hand
 
-- Production macOS codebase in `Sources/` (`CAudioBridge`, `TapeAmpAudio`, `TapeAmpSources`, `TapeAmpLibrary`, `TapeAmpPlugins`, `TapeAmpApp`) with self-contained verification suite (`Sources/TapeAmpTestsRunner/main.swift`, 42 checks using synthetic fixtures).
+- Production macOS codebase in `Sources/` (`CAudioBridge`, `TapeAmpAudio`, `TapeAmpSources`, `TapeAmpLibrary`, `TapeAmpPlugins`, `TapeAmpApp`) with self-contained verification suite (`Sources/TapeAmpTestsRunner/main.swift`, 64 checks using synthetic fixtures).
 - Existing product overview and engineering invariants in `README.md` and `AGENTS.md`.
 - Bundled hardware skin plates (`Assets/Skins/`), icon masters (`Assets/Icons/`), EQ presets (`Assets/EQ/`), and official plugins (`Plugins/`).
 - No external user testimonials, press quotes, or public download metrics on hand—do not fabricate any.

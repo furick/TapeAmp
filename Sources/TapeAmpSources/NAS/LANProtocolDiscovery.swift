@@ -818,17 +818,23 @@ public enum LANProtocolDiscovery {
 
     private static func quickTCPProbe(host: String, port: Int, timeout: Double) async -> Bool {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return false }
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func tryConsume() -> Bool {
+                lock.withLock {
+                    if done { return false }
+                    done = true
+                    return true
+                }
+            }
+        }
         return await withCheckedContinuation { cont in
             let queue = DispatchQueue(label: "com.tapeamp.lanprobe.\(host).\(port)")
             let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-            let gate = NSLock()
-            var finished = false
-            func finish(_ ok: Bool) {
-                gate.lock()
-                let already = finished
-                finished = true
-                gate.unlock()
-                guard !already else { return }
+            let flag = OnceFlag()
+            let finish: @Sendable (Bool) -> Void = { ok in
+                guard flag.tryConsume() else { return }
                 conn.cancel()
                 cont.resume(returning: ok)
             }

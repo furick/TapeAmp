@@ -257,9 +257,8 @@ public final class NetFSMountSource: MountedFileResolvingProvider, @unchecked Se
             )
         }
 
-        let password = keychain.get(forKey: config.secretKeyRef)
-        let user: CFString? = config.username.isEmpty ? nil : (config.username as CFString)
-        let pass: CFString? = (password?.isEmpty ?? true) ? nil : (password! as CFString)
+        let usernameStr = config.username
+        let passwordStr = keychain.get(forKey: config.secretKeyRef)
 
         let preExistingVolumes = Set(
             ((try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? [])
@@ -268,6 +267,8 @@ public final class NetFSMountSource: MountedFileResolvingProvider, @unchecked Se
 
         let (mountPointPath, createdByUs): (String, Bool) = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                let user: CFString? = usernameStr.isEmpty ? nil : (usernameStr as CFString)
+                let pass: CFString? = (passwordStr?.isEmpty ?? true) ? nil : (passwordStr! as CFString)
                 var mountPoints: Unmanaged<CFArray>?
                 let openOpts: NSMutableDictionary = [
                     kNAUIOptionKey: kNAUIOptionNoUI,

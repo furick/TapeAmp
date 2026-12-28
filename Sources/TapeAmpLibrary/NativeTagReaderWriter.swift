@@ -1195,13 +1195,33 @@ public enum NativeTagReaderWriter {
         let inFH = try FileHandle(forReadingFrom: url)
         defer { try? inFH.close() }
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-        guard fileSize >= 42, let magic = try inFH.read(upToCount: 4), magic == Data("fLaC".utf8) else {
+        guard fileSize >= 42, let probe = try inFH.read(upToCount: 10), probe.count >= 4 else {
+            throw TagWriteError.ioFailed("不是有效的 FLAC 文件")
+        }
+
+        // Support FLAC files carrying a legacy prepended ID3v2 header before `fLaC`
+        // (strips the non-standard prepended ID3v2 header on write while verifying 100% bit-exact FLAC audio frames).
+        var flacStart: UInt64 = 0
+        if probe.count >= 10 && probe.prefix(3) == Data("ID3".utf8) {
+            let flags = probe[5]
+            let id3BodySize = syncsafeInt(probe[6], probe[7], probe[8], probe[9])
+            let footerLen = (flags & 0x10) != 0 ? 10 : 0
+            let id3Total = UInt64(10 + id3BodySize + footerLen)
+            if id3Total + 4 <= UInt64(fileSize) {
+                flacStart = id3Total
+            }
+        }
+
+        try inFH.seek(toOffset: flacStart)
+        guard let magic = try inFH.read(upToCount: 4), magic == Data("fLaC".utf8) else {
             throw TagWriteError.ioFailed("不是有效的 FLAC 文件")
         }
 
         // Walk ONLY metadata blocks (tiny header!) to locate exact start of raw FLAC audio frames
         var preservedBlocks: [(type: UInt8, body: Data)] = []
-        var offset: UInt64 = 4
+        var hasPreservedPictureBlock = false
+        var vorbisFallbackPicture: (data: Data, mime: String)? = nil
+        var offset: UInt64 = flacStart + 4
         while offset + 4 <= UInt64(fileSize) {
             try inFH.seek(toOffset: offset)
             guard let hdr = try inFH.read(upToCount: 4), hdr.count == 4 else { break }
@@ -1210,9 +1230,21 @@ public enum NativeTagReaderWriter {
             let len = (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
             offset += 4
             guard offset + UInt64(len) <= UInt64(fileSize) else { throw TagWriteError.ioFailed("FLAC 元数据块损坏") }
-            if type != 4 && type != 1 && !(type == 6 && (metadata.removeArtwork || metadata.artworkData != nil)) {
+
+            if type == 4 && !metadata.removeArtwork && metadata.artworkData == nil && len > 0 && len <= 16 * 1024 * 1024 {
+                // Preserve cover art stored solely inside legacy Vorbis Comment `METADATA_BLOCK_PICTURE`
+                // so editing text tags never silently drops embedded artwork.
+                if let oldVorbis = try inFH.read(upToCount: len), oldVorbis.count == len {
+                    var probeMeta = AudioTagMetadata()
+                    parseVorbisComment(oldVorbis, includeArtwork: true, into: &probeMeta)
+                    if let picData = probeMeta.artworkData, !picData.isEmpty {
+                        vorbisFallbackPicture = (picData, probeMeta.artworkMimeType)
+                    }
+                }
+            } else if type != 4 && type != 1 && !(type == 6 && (metadata.removeArtwork || metadata.artworkData != nil)) {
                 if let body = try inFH.read(upToCount: len) {
                     preservedBlocks.append((type, body))
+                    if type == 6 { hasPreservedPictureBlock = true }
                 }
             }
             offset += UInt64(len)
@@ -1222,8 +1254,12 @@ public enum NativeTagReaderWriter {
         let audioFramesOffset = offset
         var newBlocks = preservedBlocks
         newBlocks.append((4, buildVorbisCommentBlock(metadata)))
-        if !metadata.removeArtwork, let art = metadata.artworkData, !art.isEmpty {
-            newBlocks.append((6, buildFLACPictureBlock(data: art, mime: metadata.artworkMimeType)))
+        if !metadata.removeArtwork {
+            if let art = metadata.artworkData, !art.isEmpty {
+                newBlocks.append((6, buildFLACPictureBlock(data: art, mime: metadata.artworkMimeType)))
+            } else if !hasPreservedPictureBlock, let fallback = vorbisFallbackPicture {
+                newBlocks.append((6, buildFLACPictureBlock(data: fallback.data, mime: fallback.mime)))
+            }
         }
         newBlocks.append((1, Data(count: 4096)))
 

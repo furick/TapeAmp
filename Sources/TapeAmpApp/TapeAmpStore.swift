@@ -1079,6 +1079,7 @@ public final class TapeAmpStore: ObservableObject {
         audioEngine.meterEngine.isEnabled = false
         artworkCache.purgeMemory()
         SkinPlateAssetLoader.shared.clearCache()
+        WalkmanHDPlateDeckView.clearPlateSliceCache()
         eqRepository.purgeCatalogMemory()
         streamCache.purgeMemoryCache()
         pluginHost.unloadIdleContexts(olderThan: 0)

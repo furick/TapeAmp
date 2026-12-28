@@ -8,6 +8,8 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 RESOURCES_DIR="$CONTENTS/Resources"
+APP_VERSION="${TAPEAMP_VERSION:-0.9.0}"
+BUILD_NUMBER="${TAPEAMP_BUILD_NUMBER:-$(git -C "$PROJECT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
 
 echo "==> [1/6] Building TapeAmp (Release arm64)..."
 swift build --disable-sandbox -c release --package-path "$PROJECT_DIR"
@@ -37,7 +39,7 @@ if [[ -d "$PROJECT_DIR/Assets/EQ" ]]; then
     cp -R "$PROJECT_DIR/Assets/EQ/"* "$RESOURCES_DIR/EQ/"
 fi
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -59,9 +61,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key>
@@ -154,4 +156,5 @@ codesign --force --deep --sign - "$APP_BUNDLE"
 echo ""
 echo "✅ TapeAmp.app built successfully at:"
 echo "   $APP_BUNDLE"
+echo "   Version: $APP_VERSION ($BUILD_NUMBER)"
 echo "   Size: $(du -sh "$APP_BUNDLE" | awk '{print $1}')"

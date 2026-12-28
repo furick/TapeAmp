@@ -1084,10 +1084,13 @@ private struct AlbumCardItemView: View {
 /// Shared across all 2,245+ album cards (~2.5 MB VRAM total, 0 Hz static, zero per-card Canvas/blur).
 @MainActor
 private enum CassetteCaseAcrylicTextures {
-    static let shellImage: NSImage? = SkinPlateAssetLoader.shared
-        .loadPlate(named: "skin_cassette_case_acrylic_shell")?.image
-    static let wearImage: NSImage? = SkinPlateAssetLoader.shared
-        .loadPlate(named: "skin_cassette_case_acrylic_wear")?.image
+    // Query SkinPlateAssetLoader dynamically (O(1) cached while window is open, automatically freed to 0 B in background low-memory mode).
+    static var shellImage: NSImage? {
+        SkinPlateAssetLoader.shared.loadPlate(named: "skin_cassette_case_acrylic_shell")?.image
+    }
+    static var wearImage: NSImage? {
+        SkinPlateAssetLoader.shared.loadPlate(named: "skin_cassette_case_acrylic_wear")?.image
+    }
 }
 
 /// Walkman 3D Molded Clear-Acrylic Norelco Cassette Album Box (`专辑盒` view inside unified Library `专辑`).

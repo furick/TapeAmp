@@ -1240,10 +1240,23 @@ public final class BatchTagEngine: @unchecked Sendable {
                 if url.host?.contains("gtimg.cn") == true {
                     req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
                 }
-                if let (raw, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-                   raw.count > 256 {
-                    newCoverData = raw
+                var downloadError: String?
+                do {
+                    let (raw, resp) = try await session.data(for: req)
+                    let status = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                    if status >= 400 {
+                        downloadError = "HTTP \(status)"
+                    } else if raw.count <= 256 {
+                        downloadError = "图片内容为空"
+                    } else {
+                        newCoverData = raw
+                    }
+                } catch {
+                    downloadError = error.localizedDescription
+                }
+                if newCoverData == nil {
+                    failed.append((prop.track.id, prop.track.title, "在线封面下载失败（\(downloadError ?? "网络异常")）"))
+                    continue
                 }
             }
             if let raw = newCoverData, compressCoverMaxPx > 0 {

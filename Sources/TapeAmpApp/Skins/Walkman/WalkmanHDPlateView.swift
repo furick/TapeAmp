@@ -57,6 +57,11 @@ public struct WalkmanHDPlateDeckView: View {
         self.store = store
     }
 
+    @MainActor
+    public static func clearPlateSliceCache() {
+        WalkmanPlateSliceCache.shared.clearCache()
+    }
+
     private var isDoorVisiblyOpen: Bool {
         doorState == .openEmpty || doorState == .ejecting
     }
@@ -1494,6 +1499,12 @@ private final class WalkmanPlateSliceCache {
     private var lastSourceID: ObjectIdentifier?
     private var keySlices: [String: NSImage] = [:]
     private var maskedPlates: [String: NSImage] = [:]
+
+    func clearCache() {
+        lastSourceID = nil
+        keySlices.removeAll(keepingCapacity: false)
+        maskedPlates.removeAll(keepingCapacity: false)
+    }
 
     private func resetIfSourceChanged(_ plate: NSImage) {
         let oid = ObjectIdentifier(plate)

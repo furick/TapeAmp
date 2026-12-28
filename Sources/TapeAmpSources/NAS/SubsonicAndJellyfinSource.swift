@@ -231,12 +231,12 @@ public final class JellyfinSource: RemoteSourceProvider, @unchecked Sendable {
     }
 
     private func ensureAuthenticated() async throws -> (token: String, userId: String) {
-        lock.lock()
-        if let t = accessToken, let u = userId {
-            lock.unlock()
-            return (t, u)
+        if let cached: (String, String) = lock.withLock({
+            if let t = accessToken, let u = userId { return (t, u) }
+            return nil
+        }) {
+            return cached
         }
-        lock.unlock()
 
         let secret = keychain.get(forKey: config.secretKeyRef) ?? ""
         let base = try baseURL()
@@ -248,7 +248,10 @@ public final class JellyfinSource: RemoteSourceProvider, @unchecked Sendable {
             let (data, _) = try await session.data(for: req)
             if let users = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                let firstId = users.first?["Id"] as? String {
-                lock.lock(); accessToken = secret; userId = firstId; lock.unlock()
+                lock.withLock {
+                    accessToken = secret
+                    userId = firstId
+                }
                 return (secret, firstId)
             }
             throw AudioSourceError.authenticationFailed("Jellyfin API Key 无效")
@@ -271,7 +274,10 @@ public final class JellyfinSource: RemoteSourceProvider, @unchecked Sendable {
               let uid = user["Id"] as? String else {
             throw AudioSourceError.authenticationFailed("Jellyfin / Emby 登录失败")
         }
-        lock.lock(); accessToken = tok; userId = uid; lock.unlock()
+        lock.withLock {
+            accessToken = tok
+            userId = uid
+        }
         return (tok, uid)
     }
 

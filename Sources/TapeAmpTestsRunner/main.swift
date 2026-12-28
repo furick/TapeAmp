@@ -1068,6 +1068,10 @@ func runV2Tests() async {
         try testQueueSingleHighlightGBFocusIPodDayNightAndDiscmanGuard()
     }
 
+    await runTest("FLAC Prepended-ID3v2 & Vorbis Picture Preservation, Cover Download Failure Guard & Background Cache Purge") {
+        try await testFLACEdgeCasesCoverFailureAndBackgroundCachePurgeGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -4286,6 +4290,128 @@ func testQueueSingleHighlightGBFocusIPodDayNightAndDiscmanGuard() throws {
     try assertTrue(!discmanSrc.contains("双击切换曲库") && discmanSrc.contains("onDoubleTap: nil"), "Discman lid must drop double-click library toggle and keep lid state predictable")
     try assertTrue(!cd100Src.contains("双击切换曲库") && cd100Src.contains("onDoubleTap: nil"), "CD-100 lid must drop double-click library toggle and keep lid state predictable")
     try assertTrue(discmanSrc.contains("isDarkDesk: false") && discmanSrc.contains(".preferredColorScheme(.light)"), "Discman deck and micro dock must match brushed silver light chrome")
+}
+
+func testFLACEdgeCasesCoverFailureAndBackgroundCachePurgeGuard() async throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_bugfix_reg_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func appendU32BE(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8((v >> 24) & 0xFF)); d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF)); d.append(UInt8(v & 0xFF))
+    }
+    func appendU32LE(_ d: inout Data, _ v: UInt32) {
+        d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF)); d.append(UInt8((v >> 24) & 0xFF))
+    }
+
+    // 1. Legacy FLAC with prepended ID3v2.3 header before `fLaC`
+    let baseFLACPath = dir.appendingPathComponent("base.flac").path
+    try makeSyntheticMinimalFLAC(at: baseFLACPath)
+    let rawFLAC = try Data(contentsOf: URL(fileURLWithPath: baseFLACPath))
+    let expectedAudioFrames = rawFLAC.suffix(512)
+    let expectedAudioHash = SHA256.hash(data: expectedAudioFrames)
+
+    var fakeID3 = Data("ID3".utf8)
+    fakeID3.append(contentsOf: [0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]) // 16-byte ID3 body
+    fakeID3.append(Data(count: 16))
+    let id3FLACPath = dir.appendingPathComponent("prepended_id3.flac").path
+    try (fakeID3 + rawFLAC).write(to: URL(fileURLWithPath: id3FLACPath))
+
+    try NativeTagReaderWriter.writeTagsSafely(toFilePath: id3FLACPath, metadata: AudioTagMetadata(
+        title: "前置ID3测试", artist: "测试歌手", album: "测试专辑", year: 2025, comment: "修复成功"
+    ))
+    let rewrittenID3FLAC = try Data(contentsOf: URL(fileURLWithPath: id3FLACPath))
+    try assertEqual(rewrittenID3FLAC.prefix(4), Data("fLaC".utf8), "Rewritten FLAC must start cleanly with fLaC")
+    try assertEqual(SHA256.hash(data: rewrittenID3FLAC.suffix(512)), expectedAudioHash, "Raw FLAC audio frames must stay 100% bit-identical")
+    let readID3FLAC = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: id3FLACPath, includeArtwork: false)
+    try assertEqual(readID3FLAC.title, "前置ID3测试")
+    try assertEqual(readID3FLAC.comment, "修复成功")
+
+    // 2. FLAC whose cover lives ONLY inside Vorbis Comment `METADATA_BLOCK_PICTURE` (no blockType == 6)
+    let coverPNG = try makeSyntheticCoverPNG(.fourSidedWhiteArt)
+    var picPayload = Data()
+    appendU32BE(&picPayload, 3) // Front Cover
+    let mime = Data("image/png".utf8)
+    appendU32BE(&picPayload, UInt32(mime.count)); picPayload.append(mime)
+    appendU32BE(&picPayload, 0) // desc
+    appendU32BE(&picPayload, 0); appendU32BE(&picPayload, 0); appendU32BE(&picPayload, 0); appendU32BE(&picPayload, 0)
+    appendU32BE(&picPayload, UInt32(coverPNG.count)); picPayload.append(coverPNG)
+    let mbpComment = Data("METADATA_BLOCK_PICTURE=\(picPayload.base64EncodedString())".utf8)
+    let titleComment = Data("TITLE=原曲名".utf8)
+
+    var vorbisBody = Data()
+    let vendor = Data("LegacyEncoder".utf8)
+    appendU32LE(&vorbisBody, UInt32(vendor.count)); vorbisBody.append(vendor)
+    appendU32LE(&vorbisBody, 2)
+    appendU32LE(&vorbisBody, UInt32(titleComment.count)); vorbisBody.append(titleComment)
+    appendU32LE(&vorbisBody, UInt32(mbpComment.count)); vorbisBody.append(mbpComment)
+
+    var mbpFLAC = Data("fLaC".utf8)
+    // STREAMINFO (not last, len 34) copied from rawFLAC[8..<42]
+    mbpFLAC.append(contentsOf: [0x00, 0x00, 0x00, 34])
+    mbpFLAC.append(rawFLAC.subdata(in: 8..<42))
+    // VORBIS_COMMENT (last: 0x80 | 4 = 0x84)
+    let vLen = vorbisBody.count
+    mbpFLAC.append(contentsOf: [0x84, UInt8((vLen >> 16) & 0xFF), UInt8((vLen >> 8) & 0xFF), UInt8(vLen & 0xFF)])
+    mbpFLAC.append(vorbisBody)
+    mbpFLAC.append(expectedAudioFrames)
+
+    let mbpFLACPath = dir.appendingPathComponent("vorbis_mbp.flac").path
+    try mbpFLAC.write(to: URL(fileURLWithPath: mbpFLACPath))
+
+    // Edit text tags ONLY (`artworkData == nil`, `removeArtwork == false`) -> embedded cover MUST survive!
+    try NativeTagReaderWriter.writeTagsSafely(toFilePath: mbpFLACPath, metadata: AudioTagMetadata(
+        title: "改名不丢图", artist: "测试歌手", album: "测试专辑", year: 2026, comment: "保留封面"
+    ))
+    let afterTextEdit = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: mbpFLACPath, includeArtwork: true)
+    try assertEqual(afterTextEdit.title, "改名不丢图")
+    try assertEqual(afterTextEdit.year, 2026)
+    try assertTrue(afterTextEdit.hasEmbeddedArtwork && afterTextEdit.artworkData == coverPNG, "Text-only edit must preserve FLAC Vorbis METADATA_BLOCK_PICTURE cover losslessly")
+
+    // Explicit removeArtwork == true MUST delete the promoted cover cleanly
+    var delMeta = afterTextEdit
+    delMeta.artworkData = nil
+    delMeta.removeArtwork = true
+    try NativeTagReaderWriter.writeTagsSafely(toFilePath: mbpFLACPath, metadata: delMeta)
+    let afterDelete = NativeTagReaderWriter.readEmbeddedMetadataOnly(path: mbpFLACPath, includeArtwork: true)
+    try assertTrue(!afterDelete.hasEmbeddedArtwork && afterDelete.artworkData == nil, "Explicit removeArtwork must clear promoted FLAC cover")
+
+    // 3. Online cover download failure must be surfaced in `failed`, never silently reported as `succeeded`
+    let db = try LibraryDatabase(path: dir.appendingPathComponent("coverfail.sqlite").path)
+    let cache = ArtworkCache(diskDirectory: dir.appendingPathComponent("art"))
+    let suite = "com.tapeamp.covfail.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 1.5
+    cfg.timeoutIntervalForResource = 1.5
+    let failSession = URLSession(configuration: cfg)
+
+    let track = TrackRecord(id: "cf-1", filePath: id3FLACPath, folderPath: dir.path, title: "前置ID3测试", artist: "测试歌手", album: "测试专辑")
+    db.upsertTracksBatch([track])
+    let engine = BatchTagEngine(database: db, artworkCache: cache, session: failSession, userDefaults: defaults)
+    var prop = BatchTagProposal(track: track)
+    prop.proposedCoverURL = URL(string: "http://127.0.0.1:1/unreachable-cover.jpg")
+    let res = await engine.commitProposals([prop], writeToAudioFiles: true)
+    try assertEqual(res.succeeded, 0, "Failed cover download must NOT be counted as succeeded")
+    try assertEqual(res.failed.count, 1, "Failed cover download must be reported in failed list")
+    try assertTrue(res.failed[0].error.contains("在线封面下载失败"), "Failure reason must clearly report cover download failure")
+
+    // 4. Background low-memory image cache purge guard
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let browserSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift"), encoding: .utf8)
+    try assertTrue(!browserSrc.contains("static let shellImage: NSImage?"), "CassetteCaseAcrylicTextures must not retain shellImage in a permanent static let")
+    try assertTrue(!browserSrc.contains("static let wearImage: NSImage?"), "CassetteCaseAcrylicTextures must not retain wearImage in a permanent static let")
+    try assertTrue(browserSrc.contains("static var shellImage: NSImage?"), "CassetteCaseAcrylicTextures must resolve shellImage dynamically via SkinPlateAssetLoader")
+
+    let walkmanSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/Walkman/WalkmanHDPlateView.swift"), encoding: .utf8)
+    try assertTrue(walkmanSrc.contains("func clearCache()") && walkmanSrc.contains("static func clearPlateSliceCache()"), "WalkmanPlateSliceCache must expose clearCache() via WalkmanHDPlateDeckView.clearPlateSliceCache()")
+
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    try assertTrue(storeSrc.contains("WalkmanHDPlateDeckView.clearPlateSliceCache()"), "enterBackgroundLowMemoryMode must purge WalkmanPlateSliceCache")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).
