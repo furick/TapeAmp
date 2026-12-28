@@ -1072,6 +1072,18 @@ func runV2Tests() async {
         try await testFLACEdgeCasesCoverFailureAndBackgroundCachePurgeGuard()
     }
 
+    await runTest("Crossfade Policy Planner (Album-Aware / CUE / DSD DoP / Short-Track / Persistence)") {
+        try testCrossfadePlannerRulesAndPersistence()
+    }
+
+    await runTest("Crossfade 64-bit Equal-Power Mixer, Soft-Limiter & Multi-Format HAL Packing") {
+        try testCrossfadeEqualPowerMixerSoftLimiterAndMultiFormat()
+    }
+
+    await runTest("Crossfade Heterogeneous 96kHz->44.1kHz Resampler Alignment & Store/UI Wiring Guard") {
+        try testCrossfadeHeterogeneousResamplerAndUIWiringGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -4412,6 +4424,393 @@ func testFLACEdgeCasesCoverFailureAndBackgroundCachePurgeGuard() async throws {
 
     let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
     try assertTrue(storeSrc.contains("WalkmanHDPlateDeckView.clearPlateSliceCache()"), "enterBackgroundLowMemoryMode must purge WalkmanPlateSliceCache")
+}
+
+func testCrossfadePlannerRulesAndPersistence() throws {
+    // 1. Default config & Codable backwards-compatibility + clamping
+    let def = CrossfadeConfiguration()
+    try assertTrue(!def.enabled, "Crossfade must default to disabled")
+    try assertEqual(def.clampedDuration, 4.0, "Default crossfade duration must be 4.0s")
+    try assertTrue(!def.skipConsecutiveAlbumTracks, "Default enabled behavior must include consecutive album tracks")
+    try assertTrue(def.protectCueSheetSeamless, "CUE seamless protection must default to true")
+
+    let decodedEmpty = try JSONDecoder().decode(CrossfadeConfiguration.self, from: Data("{}".utf8))
+    try assertEqual(decodedEmpty, def, "Empty JSON must decode cleanly to defaults")
+
+    var clampedCfg = CrossfadeConfiguration(enabled: true, durationSeconds: 0.2)
+    try assertEqual(clampedCfg.durationSeconds, 1.0, "Duration below 1.0s must clamp to 1.0s")
+    clampedCfg.durationSeconds = 42.0
+    try assertEqual(clampedCfg.durationSeconds, 12.0, "Duration above 12.0s must clamp to 12.0s")
+
+    let albumKey = LibraryTextNormalizer.albumGroupingKey(album: "The Dark Side of the Moon", albumArtist: "Pink Floyd")
+    let track1 = PlayableTrackDescriptor(
+        id: "t1", title: "Speak to Me", artist: "Pink Floyd", album: "The Dark Side of the Moon",
+        albumGroupingKey: albumKey, discNumber: 1, trackNumber: 1, backingSourceKey: "local|/music/01.flac"
+    )
+    let track2 = PlayableTrackDescriptor(
+        id: "t2", title: "Breathe", artist: "Pink Floyd", album: "The Dark Side of the Moon",
+        albumGroupingKey: albumKey, discNumber: 1, trackNumber: 2, backingSourceKey: "local|/music/02.flac"
+    )
+    let track9 = PlayableTrackDescriptor(
+        id: "t9", title: "Brain Damage", artist: "Pink Floyd", album: "The Dark Side of the Moon",
+        albumGroupingKey: albumKey, discNumber: 1, trackNumber: 9, backingSourceKey: "local|/music/09.flac"
+    )
+    let disc2Track1 = PlayableTrackDescriptor(
+        id: "d2t1", title: "Disc 2 Opener", artist: "Pink Floyd", album: "The Dark Side of the Moon",
+        albumGroupingKey: albumKey, discNumber: 2, trackNumber: 1, backingSourceKey: "local|/music/d2_01.flac"
+    )
+    let otherAlbum = PlayableTrackDescriptor(
+        id: "other", title: "Time", artist: "Hans Zimmer", album: "Inception",
+        albumGroupingKey: LibraryTextNormalizer.albumGroupingKey(album: "Inception", albumArtist: "Hans Zimmer"),
+        discNumber: 1, trackNumber: 12, backingSourceKey: "local|/music/inception.flac"
+    )
+    let unknownAlbum1 = PlayableTrackDescriptor(
+        id: "u1", title: "Demo A", artist: "Artist", album: "未知专辑",
+        albumGroupingKey: LibraryTextNormalizer.albumGroupingKey(album: "未知专辑", albumArtist: "Artist"),
+        discNumber: 1, trackNumber: 1, backingSourceKey: "local|/music/u1.flac"
+    )
+    let unknownAlbum2 = PlayableTrackDescriptor(
+        id: "u2", title: "Demo B", artist: "Artist", album: "未知专辑",
+        albumGroupingKey: LibraryTextNormalizer.albumGroupingKey(album: "未知专辑", albumArtist: "Artist"),
+        discNumber: 1, trackNumber: 2, backingSourceKey: "local|/music/u2.flac"
+    )
+
+    // Disabled -> gapless
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: CrossfadeConfiguration(enabled: false, durationSeconds: 4.0),
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .gapless(reason: .disabled)
+    )
+
+    // Enabled default (skipConsecutiveAlbumTracks == false) -> crossfades even consecutive album tracks!
+    let defaultEnabled = CrossfadeConfiguration(enabled: true, durationSeconds: 4.0, skipConsecutiveAlbumTracks: false)
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: track1, incomingTrack: track2,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .crossfade(durationSeconds: 4.0)
+    )
+
+    // Enabled with skipConsecutiveAlbumTracks == true
+    let albumAware = CrossfadeConfiguration(enabled: true, durationSeconds: 4.0, skipConsecutiveAlbumTracks: true)
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: albumAware,
+            outgoingTrack: track1, incomingTrack: track2,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .gapless(reason: .sameAlbumConsecutive),
+        "Consecutive same-disc tracks must skip crossfade when album-aware is enabled"
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: albumAware,
+            outgoingTrack: track9, incomingTrack: disc2Track1,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .gapless(reason: .sameAlbumConsecutive),
+        "Disc N -> Disc N+1 Track 1 must skip crossfade when album-aware is enabled"
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: albumAware,
+            outgoingTrack: track2, incomingTrack: track9,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .crossfade(durationSeconds: 4.0),
+        "Shuffled non-consecutive tracks on same album must still crossfade"
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: albumAware,
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .crossfade(durationSeconds: 4.0)
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: albumAware,
+            outgoingTrack: unknownAlbum1, incomingTrack: unknownAlbum2,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .crossfade(durationSeconds: 4.0),
+        "Placeholder unknown album must not falsely suppress crossfade"
+    )
+
+    // CUE single-file contiguous protection
+    let cue1 = PlayableTrackDescriptor(
+        id: "cue1", title: "Part I", artist: "Symphony", album: "Live",
+        backingSourceKey: "local|/music/live.flac", cueStartFrame: 0, cueEndFrame: 4_410_000
+    )
+    let cue2 = PlayableTrackDescriptor(
+        id: "cue2", title: "Part II", artist: "Symphony", album: "Live",
+        backingSourceKey: "local|/music/live.flac", cueStartFrame: 4_410_000, cueEndFrame: 8_820_000
+    )
+    let cue5 = PlayableTrackDescriptor(
+        id: "cue5", title: "Encore", artist: "Symphony", album: "Live",
+        backingSourceKey: "local|/music/live.flac", cueStartFrame: 20_000_000, cueEndFrame: 0
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: cue1, incomingTrack: cue2,
+            outgoingDuration: 100, incomingDuration: 100,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .gapless(reason: .cueSeamlessProtected),
+        "Contiguous same-file CUE subtracks must stay gapless"
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: cue1, incomingTrack: cue5,
+            outgoingDuration: 100, incomingDuration: 100,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .crossfade(durationSeconds: 4.0),
+        "Non-contiguous CUE jump may crossfade normally"
+    )
+
+    // DSD DoP protection
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: true, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .gapless(reason: .dsdDoPProtected)
+    )
+
+    // Short track proportional clamp & <3s fallback
+    let sixSecCfg = CrossfadeConfiguration(enabled: true, durationSeconds: 6.0)
+    if case .crossfade(let eff) = CrossfadePlanner.evaluate(
+        config: sixSecCfg,
+        outgoingTrack: track1, incomingTrack: otherAlbum,
+        outgoingDuration: 8.0, incomingDuration: 200.0,
+        outgoingUsesDoP: false, incomingUsesDoP: false,
+        outgoingChannels: 2, incomingChannels: 2
+    ) {
+        try assertTrue(abs(eff - 2.8) < 0.0001, "Expected 8.0 * 0.35 = 2.8s, got \(eff)")
+    } else {
+        throw TestFailure(message: "Expected proportionally clamped crossfade for 8s track")
+    }
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: sixSecCfg,
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 2.5, incomingDuration: 200.0,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2
+        ),
+        .gapless(reason: .trackTooShort)
+    )
+
+    // Channel layout compatibility: mono<->stereo allowed, 5.1->stereo falls back to gapless
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 100, incomingDuration: 100,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 1, incomingChannels: 2
+        ),
+        .crossfade(durationSeconds: 4.0)
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 100, incomingDuration: 100,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 6, incomingChannels: 2
+        ),
+        .gapless(reason: .incompatibleChannels)
+    )
+    // Hardware sample-rate / bit-depth HAL reconfigure guard (eliminates 210ms mid-intro stutter)
+    try assertEqual(
+        CrossfadePlanner.evaluate(
+            config: defaultEnabled,
+            outgoingTrack: track1, incomingTrack: otherAlbum,
+            outgoingDuration: 200, incomingDuration: 200,
+            outgoingUsesDoP: false, incomingUsesDoP: false,
+            outgoingChannels: 2, incomingChannels: 2,
+            requiresHALReconfigureAfterFade: true
+        ),
+        .gapless(reason: .hardwareFormatSwitchRequired),
+        "Mismatched HAL rate/format must cleanly fall back to gapless instead of stalling HAL mid-intro"
+    )
+}
+
+func testCrossfadeEqualPowerMixerSoftLimiterAndMultiFormat() throws {
+    // 1. Equal-power law & exact endpoints
+    let startG = CrossfadeCurve.equalPowerGains(progress: 0.0)
+    let endG = CrossfadeCurve.equalPowerGains(progress: 1.0)
+    try assertEqual(startG.outgoing, 1.0)
+    try assertEqual(startG.incoming, 0.0)
+    try assertEqual(endG.outgoing, 0.0)
+    try assertEqual(endG.incoming, 1.0)
+    for step in 0...100 {
+        let p = Double(step) / 100.0
+        let g = CrossfadeCurve.equalPowerGains(progress: p)
+        let powerSum = g.outgoing * g.outgoing + g.incoming * g.incoming
+        try assertTrue(abs(powerSum - 1.0) < 1e-12, "Equal power invariant violated at p=\(p): \(powerSum)")
+    }
+
+    // 2. Transparent soft-limiter
+    try assertEqual(CrossfadeCurve.softLimit(0.75), 0.75, "Below 0.98 must be bit-transparent")
+    try assertEqual(CrossfadeCurve.softLimit(-0.98), -0.98, "Boundary -0.98 must be linear")
+    let peakPos = CrossfadeCurve.softLimit(1.8)
+    let peakNeg = CrossfadeCurve.softLimit(-1.8)
+    try assertTrue(peakPos > 0.98 && peakPos < 1.0, "Positive overload must soft-limit cleanly below 1.0")
+    try assertTrue(peakNeg < -0.98 && peakNeg > -1.0, "Negative overload must soft-limit cleanly above -1.0")
+    try assertEqual(CrossfadeCurve.softLimit(.nan), 0.0, "NaN must sanitize to 0.0")
+
+    // 3. Multi-format 64-bit mixing verification (.s16, .s32, .f32, .f64)
+    let totalFrames = 2048
+    let channels = 2
+    let outDoubles = [Double](repeating: 0.5, count: totalFrames * channels)
+    let inDoubles = [Double](repeating: -0.5, count: totalFrames * channels)
+    let outDataF64 = outDoubles.withUnsafeBufferPointer { Data(buffer: $0) }
+
+    for fmt in [AudioSampleFormat.f64, .f32, .s32, .s16] {
+        let mixer = CrossfadeMixer(totalFadeFrames: totalFrames, channels: channels, outputFormat: fmt, ditherMode: .autoTPDF)
+        let mixed = mixer.mixFrames(
+            outgoingData: outDataF64,
+            outgoingFormat: .f64,
+            outgoingFrameCount: totalFrames,
+            outgoingChannels: channels,
+            incomingDoubles: inDoubles,
+            incomingFrameCount: totalFrames,
+            frameCount: totalFrames
+        )
+        try assertTrue(mixer.isComplete, "Mixer must complete after totalFrames")
+        try assertEqual(mixed.count, totalFrames * channels * fmt.bytesPerSample)
+
+        let tol: Double = (fmt == .s16) ? 0.002 : 0.0001
+        let decodedFirst = mixed.withUnsafeBytes { DoublePCMFIFO.readNormalizedDouble(raw: $0, format: fmt, index: 0) }
+        let decodedMid = mixed.withUnsafeBytes { DoublePCMFIFO.readNormalizedDouble(raw: $0, format: fmt, index: (totalFrames / 2) * channels) }
+        let decodedLast = mixed.withUnsafeBytes { DoublePCMFIFO.readNormalizedDouble(raw: $0, format: fmt, index: (totalFrames - 1) * channels) }
+        try assertTrue(abs(decodedFirst - 0.5) < tol, "Format \(fmt): start sample should be ~+0.5, got \(decodedFirst)")
+        try assertTrue(abs(decodedMid) < tol, "Format \(fmt): midpoint of +0.5/-0.5 must cancel to ~0.0, got \(decodedMid)")
+        try assertTrue(abs(decodedLast - (-0.5)) < tol + 0.002, "Format \(fmt): end sample should approach -0.5, got \(decodedLast)")
+    }
+
+    // 4. Early outgoing EOF gracefully ramps incoming to full scale without NaN/pop
+    let eofMixer = CrossfadeMixer(totalFadeFrames: 1000, channels: 2, outputFormat: .f64, ditherMode: .off)
+    let tailIn = [Double](repeating: 0.4, count: 1000 * 2)
+    let eofMixed = eofMixer.mixFrames(
+        outgoingData: Data(),
+        outgoingFormat: .f64,
+        outgoingFrameCount: 0,
+        outgoingChannels: 2,
+        incomingDoubles: tailIn,
+        incomingFrameCount: 1000,
+        frameCount: 1000
+    )
+    let lastVal = eofMixed.withUnsafeBytes { $0.bindMemory(to: Double.self)[999 * 2] }
+    try assertTrue(lastVal > 0.39 && lastVal <= 0.4001, "Early outgoing EOF must still ramp incoming smoothly to ~0.4")
+}
+
+func testCrossfadeHeterogeneousResamplerAndUIWiringGuard() throws {
+    // 1. 96kHz incoming -> 44.1kHz active HAL rate via TemporaryFloat64Resampler + DoublePCMFIFO + CrossfadeMixer
+    guard let resampler = TemporaryFloat64Resampler(
+        inRate: 96000, outRate: 44100, channels: 2, quality: .vhq, minimumPhase: false
+    ) else {
+        throw TestFailure(message: "Failed to create TemporaryFloat64Resampler")
+    }
+    let inFrames96k = 9600 // 0.1s at 96kHz
+    var sine96k = [Int32](repeating: 0, count: inFrames96k * 2)
+    for f in 0..<inFrames96k {
+        let s = sin(2.0 * .pi * 1000.0 * Double(f) / 96000.0) * 0.5
+        let q = Int32(s * 2_147_483_647.0)
+        sine96k[f * 2] = q
+        sine96k[f * 2 + 1] = q
+    }
+    let raw96k = sine96k.withUnsafeBufferPointer { Data(buffer: $0) }
+    let fifo = DoublePCMFIFO(channels: 2)
+    resampler.process(data: raw96k, format: .s32, frameCount: inFrames96k, inputChannels: 2, into: fifo)
+    resampler.flush(into: fifo)
+    try assertTrue(fifo.availableFrames >= 4300 && fifo.availableFrames <= 4500, "Expected ~4410 resampled frames, got \(fifo.availableFrames)")
+
+    let mixFrames = 2048
+    var popped: [Double] = []
+    let got = fifo.popFrames(mixFrames, into: &popped)
+    try assertEqual(got, mixFrames)
+
+    var out44k = [Int16](repeating: 0, count: mixFrames * 2)
+    for f in 0..<mixFrames {
+        let s = sin(2.0 * .pi * 440.0 * Double(f) / 44100.0) * 0.5
+        let q = Int16(s * 32767.0)
+        out44k[f * 2] = q
+        out44k[f * 2 + 1] = q
+    }
+    let out44kData = out44k.withUnsafeBufferPointer { Data(buffer: $0) }
+    let mixer = CrossfadeMixer(totalFadeFrames: mixFrames, channels: 2, outputFormat: .s16, ditherMode: .autoTPDF)
+    let mixedS16 = mixer.mixFrames(
+        outgoingData: out44kData, outgoingFormat: .s16, outgoingFrameCount: mixFrames, outgoingChannels: 2,
+        incomingDoubles: popped, incomingFrameCount: got, frameCount: mixFrames
+    )
+    try assertEqual(mixedS16.count, mixFrames * 2 * 2)
+
+    // 2. Store persistence, AudioEngine signalPath, and Settings UI wiring guards
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let engineSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/TapeAmpAudioEngine.swift"), encoding: .utf8)
+    let settingsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/BatchTagAndSourceWizards.swift"), encoding: .utf8)
+
+    try assertTrue(storeSrc.contains("com.tapeamp.crossfadeConfig") && storeSrc.contains("applyCrossfadeConfig()"), "TapeAmpStore must persist and sync CrossfadeConfiguration")
+    try assertTrue(storeSrc.contains("albumGroupingKey: track.albumGroupingKey") && storeSrc.contains("backingSourceKey: backingKey"), "makePlayableDescriptor must pass albumGroupingKey and backingSourceKey for planner rules")
+    try assertTrue(engineSrc.contains("CrossfadePlanner.evaluate(") && engineSrc.contains("title: \"曲间交叉淡化\""), "TapeAmpAudioEngine must evaluate CrossfadePlanner and surface live crossfade in SignalPathSnapshot")
+    try assertTrue(settingsSrc.contains("Text(\"曲间淡入淡出\")") && settingsSrc.contains("if store.crossfadeConfig.enabled {") && settingsSrc.contains("Toggle(\"曲间淡入淡出跳过同专辑连续曲目\""), "Audio Settings panel must expose clean single-switch Crossfade control with expandable slider and advanced album-skip toggle")
+
+    // 3. Queue search focus isolation & non-layout-shifting ⌘F overlay guard (prevents 6,790+ row re-diff & CursorUIViewService cancel)
+    let lyricsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
+    try assertTrue(lyricsSrc.contains("private struct PlayQueueSearchBarView: View"), "PlayQueueDrawerView must isolate @FocusState inside PlayQueueSearchBarView")
+    try assertTrue(lyricsSrc.contains("private final class PlayQueueSearchSnapshotCache"), "PlayQueueDrawerView must cache queue search snapshots by fingerprint")
+    try assertTrue(lyricsSrc.contains(".overlay(alignment: .trailing)"), "PlayQueueSearchBarView must render ⌘F hint via non-layout-shifting overlay")
+    if let drawerStart = lyricsSrc.range(of: "public struct PlayQueueDrawerView: View"),
+       let drawerEnd = lyricsSrc.range(of: "public init(store: TapeAmpStore", range: drawerStart.upperBound..<lyricsSrc.endIndex) {
+        let drawerProps = String(lyricsSrc[drawerStart.lowerBound..<drawerEnd.lowerBound])
+        try assertTrue(!drawerProps.contains("@FocusState"), "PlayQueueDrawerView must NOT hold @FocusState directly on the parent list container")
+    }
+
+    // 4. Real-time macOS Light/Dark auto-sync (native KVO only, zero IPC) & full-queue persistence (>2000 tracks + quit flush)
+    let appSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/FloatingWindowsAndApp.swift"), encoding: .utf8)
+    let walkmanPlateSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/Walkman/WalkmanHDPlateView.swift"), encoding: .utf8)
+    let walkmanBaySrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/Walkman/WalkmanCassetteBayView.swift"), encoding: .utf8)
+    try assertTrue(storeSrc.contains("NSApp?.observe(\\.effectiveAppearance"), "TapeAmpStore must KVO-observe NSApp.effectiveAppearance for real-time Day/Night auto-switch")
+    try assertTrue(!storeSrc.contains("DistributedNotificationCenter"), "TapeAmpStore should rely on lean in-process KVO without redundant DistributedNotificationCenter IPC")
+    try assertTrue(storeSrc.contains("@Published public private(set) var observedOSColorScheme"), "TapeAmpStore must publish observedOSColorScheme so views re-render even under .preferredColorScheme")
+    try assertTrue(!storeSrc.contains("playQueue.prefix(2000)"), "Play queue persistence must NOT hard-truncate queues at 2,000 tracks")
+    try assertTrue(storeSrc.contains("var currentTrackID: String?") && storeSrc.contains("var trackIDs: [String]?"), "PersistedQueueSession v2 must preserve full ordered trackIDs and exact currentTrackID")
+    try assertTrue(appSrc.contains("store?.flushPersistedPlayQueueNow()"), "applicationWillTerminate must synchronously flush the persisted play queue")
+    try assertTrue(walkmanBaySrc.contains("if !isDoorDetached && displayInfo.isLoaded") && walkmanPlateSrc.contains("private func handleCloseDoorAction()"), "Walkman cassette bay must never materialize a phantom unloaded cassette on close and must re-insert current track when closing door")
+    try assertTrue(walkmanPlateSrc.contains("let minVisualHold: Double = isTopPlunger") && walkmanPlateSrc.contains("releaseHoldTask"), "Walkman top red/orange plunger must enforce minimum visual press hold on quick clicks")
+    try assertTrue(storeSrc.contains("com.tapeamp.isShuffled") && storeSrc.contains("com.tapeamp.repeatMode"), "TapeAmpStore must persist and restore isShuffled and repeatMode across launches")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

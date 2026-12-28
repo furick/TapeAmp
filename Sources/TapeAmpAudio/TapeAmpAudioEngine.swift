@@ -131,6 +131,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
     private var _selectedDeviceUID: String?
     private var _activeDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var _fullMemoryPreloadEnabled: Bool = false // Default OFF to uphold ~20-35MB background RAM target!
+    private var _crossfadeConfig: CrossfadeConfiguration = CrossfadeConfiguration()
 
     // Dedicated playback/decode worker (halLoopLock serializes HAL/DSP ownership across track switches)
     private let halLoopLock = NSLock()
@@ -322,6 +323,18 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         dspPipeline.updateConfig(config)
     }
 
+    public var crossfadeConfig: CrossfadeConfiguration {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _crossfadeConfig
+    }
+
+    public func updateCrossfadeConfig(_ config: CrossfadeConfiguration) {
+        stateLock.lock()
+        _crossfadeConfig = config
+        stateLock.unlock()
+    }
+
     public func setNextGaplessTrack(_ track: PlayableTrackDescriptor?) {
         stateLock.lock()
         nextGaplessTrack = track
@@ -457,7 +470,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
     // MARK: - Decode & Feeder Loop (Dedicated High-Priority Thread)
 
-    private final class OpenedStream {
+    private final class OpenedStream: @unchecked Sendable {
         let track: PlayableTrackDescriptor
         let format: AudioStreamFormat
         var ffmpegDecoder: OpaquePointer?
@@ -491,6 +504,139 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             avioBridge = nil
             dsdDecoder = nil
             preloadedPCM = nil
+        }
+    }
+
+    /// Lock-guarded async pre-open slot so slow NAS/cloud next-track opens never stall active audio decoding.
+    private final class PreopenSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var targetTrackID: String?
+        private var inFlight: Bool = false
+        private var openedStream: OpenedStream?
+        private var cancelled: Bool = false
+
+        func beginIfNeeded(
+            track: PlayableTrackDescriptor,
+            openWork: @escaping @Sendable () -> OpenedStream?
+        ) {
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                return
+            }
+            if targetTrackID == track.id && (inFlight || openedStream?.track.id == track.id) {
+                lock.unlock()
+                return
+            }
+            let stale = openedStream
+            openedStream = nil
+            targetTrackID = track.id
+            inFlight = true
+            lock.unlock()
+            stale?.close()
+
+            let expectedID = track.id
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let result = openWork()
+                guard let self else {
+                    result?.close()
+                    return
+                }
+                self.lock.lock()
+                if self.cancelled || self.targetTrackID != expectedID {
+                    self.lock.unlock()
+                    result?.close()
+                    return
+                }
+                let old = self.openedStream
+                self.openedStream = result
+                self.inFlight = false
+                self.lock.unlock()
+                old?.close()
+            }
+        }
+
+        func invalidateIfTargetDiffers(from trackID: String?) {
+            lock.lock()
+            guard targetTrackID != trackID else {
+                lock.unlock()
+                return
+            }
+            let stale = openedStream
+            openedStream = nil
+            targetTrackID = nil
+            inFlight = false
+            lock.unlock()
+            stale?.close()
+        }
+
+        func peekReadyMetadata(matching trackID: String) -> (format: AudioStreamFormat, useDoP: Bool)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let s = openedStream, s.track.id == trackID else { return nil }
+            return (s.format, s.useDoP)
+        }
+
+        func takeIfMatching(_ trackID: String) -> OpenedStream? {
+            lock.lock()
+            guard let s = openedStream, s.track.id == trackID else {
+                lock.unlock()
+                return nil
+            }
+            openedStream = nil
+            targetTrackID = nil
+            inFlight = false
+            lock.unlock()
+            return s
+        }
+
+        func cancelAndClose() {
+            lock.lock()
+            cancelled = true
+            let stale = openedStream
+            openedStream = nil
+            targetTrackID = nil
+            inFlight = false
+            lock.unlock()
+            stale?.close()
+        }
+    }
+
+    /// Ephemeral local-window state alive strictly during an active automatic crossfade overlap.
+    private final class ActiveCrossfadeSession {
+        let incomingStream: OpenedStream
+        let fadeDurationSeconds: Double
+        let mixer: CrossfadeMixer
+        let incomingFIFO: DoublePCMFIFO
+        let secondaryDSP: DSPPipeline
+        var incomingDecodeBuf: Data
+        var incomingPopBuf: [Double] = []
+        var outgoingEOF: Bool = false
+        var incomingEOF: Bool = false
+        var flushedSecondaryResampler: Bool = false
+        let outputChannels: Int
+
+        init(
+            incomingStream: OpenedStream,
+            fadeDurationSeconds: Double,
+            totalFadeFrames: Int,
+            outputChannels: Int,
+            outputFormat: AudioSampleFormat,
+            dspConfig: DSPConfiguration
+        ) {
+            self.incomingStream = incomingStream
+            self.fadeDurationSeconds = fadeDurationSeconds
+            self.outputChannels = max(1, outputChannels)
+            self.mixer = CrossfadeMixer(
+                totalFadeFrames: totalFadeFrames,
+                channels: self.outputChannels,
+                outputFormat: outputFormat,
+                ditherMode: dspConfig.ditherMode
+            )
+            self.incomingFIFO = DoublePCMFIFO(channels: self.outputChannels)
+            self.secondaryDSP = DSPPipeline(config: dspConfig)
+            let inStride = max(1, incomingStream.format.channels * incomingStream.format.sampleFormat.bytesPerSample)
+            self.incomingDecodeBuf = Data(count: 2048 * inStride)
         }
     }
 
@@ -551,30 +697,40 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
 
         var activeTrack = initialTrack
-        var preopenedNext: OpenedStream?
+        let preopenSlot = PreopenSlot()
+        var adoptedActiveStream: OpenedStream? = nil
+        var previousStreamInputChannels: Int = 0
         var isFirstTrackInGeneration = true
+        defer {
+            preopenSlot.cancelAndClose()
+            adoptedActiveStream?.close()
+        }
 
         while !isCancelled(generation) {
             guard var device = resolveOutputDevice() else {
                 preopenedInitial?.close()
-                preopenedNext?.close()
+                preopenSlot.cancelAndClose()
+                adoptedActiveStream?.close()
                 onError?("未找到可用的 macOS 音频输出设备")
                 return
             }
             var profile = deviceManager.profile(for: device)
             deviceManager.startMonitoring(activeDeviceID: device.id)
 
-            // Open stream (or adopt pre-opened initial / gapless stream!)
+            // Open stream (or adopt pre-opened initial / gapless / crossfade-promoted stream!)
             let stream: OpenedStream
-            if let initial = preopenedInitial {
+            var wasAdoptedFromCrossfade = false
+            if let adopted = adoptedActiveStream {
+                stream = adopted
+                adoptedActiveStream = nil
+                wasAdoptedFromCrossfade = true
+            } else if let initial = preopenedInitial {
                 stream = initial
                 preopenedInitial = nil
-            } else if let pre = preopenedNext, pre.track.id == activeTrack.id {
+            } else if let pre = preopenSlot.takeIfMatching(activeTrack.id) {
                 stream = pre
-                preopenedNext = nil
             } else {
-                preopenedNext?.close()
-                preopenedNext = nil
+                preopenSlot.invalidateIfTargetDiffers(from: nil)
                 do {
                     stream = try openStreamSync(track: activeTrack, device: device, profile: profile)
                 } catch {
@@ -600,6 +756,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             if isFirstTrackInGeneration {
                 isFirstTrackInGeneration = false
                 halOutput.flushRingBuffer()
+                dspPipeline.reset()
+            } else if wasAdoptedFromCrossfade {
+                // Cleanly reset outgoing filter state so Track B enters fresh Pure Direct / DSP state
                 dspPipeline.reset()
             }
 
@@ -643,19 +802,41 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             let initialNonBypassFormat: AudioSampleFormat = (dspInitialCfg.processingPrecision == .float64) ? .f64 : .f32
             let outputSampleFormat: AudioSampleFormat = bitExactPath ? stream.format.sampleFormat : initialNonBypassFormat
 
-            // Configure & start CoreAudio HAL (reuse active IOProc for gapless ONLY after verifying hardware is genuinely running!)
+            // Configure & start CoreAudio HAL (reuse active IOProc for gapless/crossfade ONLY after verifying hardware is genuinely running!)
             var activeHAL: CoreAudioHALOutput.ActiveOutputConfig
+            let inputChannelsMatch = (previousStreamInputChannels == 0 || previousStreamInputChannels == stream.format.channels)
             if let existing = halOutput.activeConfig,
                existing.deviceID == device.id,
                abs(existing.sampleRate - Double(targetRate)) < 1.0,
                existing.inputFormat == outputSampleFormat,
                existing.channels >= stream.format.channels,
+               inputChannelsMatch,
                (wantPausedNow || halOutput.ensureHardwareRunning()) {
                 activeHAL = existing
                 if wantPausedNow {
                     halOutput.pauseHardware()
                 }
             } else {
+                // When promoted out of a crossfade into a different native sample rate or bit-depth/channel count
+                // (e.g. 44.1kHz -> 96kHz on Auto-SR USB DAC), let the short ~0.25s mixed tail finish playing
+                // smoothly before switching CoreAudio HAL hardware configuration.
+                if wasAdoptedFromCrossfade && !wantPausedNow {
+                    stateLock.lock()
+                    let pendingJump = (seekTargetSeconds != nil) || deviceSwitchRequested || hardwareRecoveryRequested
+                    stateLock.unlock()
+                    if !pendingJump {
+                        let drainStart = CFAbsoluteTimeGetCurrent()
+                        while halOutput.ringBufferAvailableRead > 0
+                            && !isCancelled(generation)
+                            && (CFAbsoluteTimeGetCurrent() - drainStart) < 0.6 {
+                            stateLock.lock()
+                            let abortDrain = pausedFlag || (seekTargetSeconds != nil) || deviceSwitchRequested || hardwareRecoveryRequested
+                            stateLock.unlock()
+                            if abortDrain { break }
+                            usleep(5_000)
+                        }
+                    }
+                }
                 do {
                     activeHAL = try halOutput.configureAndStart(
                         device: device,
@@ -674,9 +855,10 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     return
                 }
             }
+            previousStreamInputChannels = stream.format.channels
 
-            // Optional opt-in Full-Track Memory Preload (only if user explicitly toggled ON and track <= 250MB PCM)
-            if wantPreload && !stream.format.isDSD, let dec = stream.ffmpegDecoder {
+            // Optional opt-in Full-Track Memory Preload (only if user explicitly toggled ON, not mid-stream from crossfade, and track <= 250MB PCM)
+            if wantPreload && !wasAdoptedFromCrossfade && !stream.format.isDSD, let dec = stream.ffmpegDecoder {
                 let estBytes = Int64(stream.format.durationSeconds * Double(sourceRate))
                     * Int64(stream.format.channels * stream.format.sampleFormat.bytesPerSample)
                 if estBytes > 0 && estBytes <= 250 * 1024 * 1024 {
@@ -701,7 +883,18 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             _activeDeviceID = activeHAL.deviceID
             _state = pausedFlag ? .paused : .playing
             let effectiveState = _state
-            let initialEmitTime = seekTargetSeconds ?? 0
+            let initialEmitTime: Double
+            if let explicitSeek = seekTargetSeconds {
+                initialEmitTime = explicitSeek
+            } else if wasAdoptedFromCrossfade {
+                initialEmitTime = currentElapsedSeconds(
+                    stream: stream,
+                    activeRate: activeHAL.sampleRate,
+                    halBytesPerSample: activeHAL.inputFormat.bytesPerSample
+                )
+            } else {
+                initialEmitTime = 0
+            }
             stateLock.unlock()
 
             emitStatus(
@@ -723,8 +916,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             var ioWatchdog = HALIOProcWatchdog(stallThresholdSeconds: 0.40)
             ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
             var eof = false
-            var remotePrefetchAttempted = false
-            var gaplessPreopenAttempted = false
+            var completedViaCrossfade = false
+            var activeCrossfade: ActiveCrossfadeSession? = nil
+            var remotePrefetchedTrackID: String? = nil
             var currentHALFormat = activeHAL.inputFormat
 
             func rebuildOrSwitchOutputHardware(
@@ -923,7 +1117,29 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 let wantRecovery = hardwareRecoveryRequested
                 if wantRecovery { hardwareRecoveryRequested = false }
                 let liveVol = _volume
+                let liveCrossfadeCfg = _crossfadeConfig
                 stateLock.unlock()
+
+                // If a manual seek, device switch, or hardware recovery happens mid-crossfade,
+                // immediately abort the fading-out track and promote the incoming track cleanly.
+                if let cf = activeCrossfade, (pendingSeek != nil || wantRecovery || wantDeviceSwitch) {
+                    cf.incomingFIFO.clear()
+                    adoptedActiveStream = cf.incomingStream
+                    activeTrack = cf.incomingStream.track
+                    activeCrossfade = nil
+                    completedViaCrossfade = true
+                    stateLock.lock()
+                    if let targetSec = pendingSeek {
+                        seekTargetSeconds = targetSec
+                    }
+                    if wantDeviceSwitch { deviceSwitchRequested = true }
+                    if wantRecovery { hardwareRecoveryRequested = true }
+                    stateLock.unlock()
+                    if pendingSeek != nil {
+                        halOutput.flushRingBuffer()
+                    }
+                    break
+                }
 
                 if wantRecovery {
                     let target = resolveOutputDevice() ?? device
@@ -979,6 +1195,17 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     callbackCount: halOutput.ioProcCallbackCount
                 )
                 if case .rebuildHardware = watchdogAction {
+                    if let cf = activeCrossfade {
+                        cf.incomingFIFO.clear()
+                        adoptedActiveStream = cf.incomingStream
+                        activeTrack = cf.incomingStream.track
+                        activeCrossfade = nil
+                        completedViaCrossfade = true
+                        stateLock.lock()
+                        hardwareRecoveryRequested = true
+                        stateLock.unlock()
+                        break
+                    }
                     // Self-healing IOProc stall watchdog: CoreAudio HAL stopped invoking `ioProcCallback`
                     // (e.g. Bluetooth `HALC_ProxyIOContext` wedged after KVM DisplayPort hotplug or DarkWake
                     // even while `kAudioDevicePropertyDeviceIsRunning` still lies and returns `true`).
@@ -1000,66 +1227,324 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     continue
                 }
 
-                // Read next decoded PCM / DoP chunk
-                let framesRead: Int
-                let chunkData: Data
-                let chunkFormat: AudioSampleFormat
-
-                if let preloaded = stream.preloadedPCM {
-                    let remain = preloaded.count - stream.preloadCursorBytes
-                    if remain <= 0 {
-                        framesRead = 0
-                        chunkData = Data()
-                        chunkFormat = stream.format.sampleFormat
-                    } else {
-                        let bytesToTake = min(remain, chunkFrames * frameStride)
-                        let aligned = (bytesToTake / frameStride) * frameStride
-                        chunkData = preloaded.subdata(in: stream.preloadCursorBytes..<(stream.preloadCursorBytes + aligned))
-                        stream.preloadCursorBytes += aligned
-                        framesRead = aligned / frameStride
-                        chunkFormat = stream.format.sampleFormat
-                    }
-                } else if let dsd = stream.dsdDecoder {
-                    let sem = DispatchSemaphore(value: 0)
-                    var dsdData = Data()
-                    var dsdFrames = 0
-                    Task.detached(priority: .userInitiated) {
-                        if stream.useDoP {
-                            if let dop = try? await dsd.readNextDoPFrames(), !dop.isEmpty {
-                                dsdFrames = dop.count / stream.format.channels
-                                dsdData = dop.withUnsafeBufferPointer { Data(buffer: $0) }
+                // Helper to write mixed/processed bytes into lock-free ring buffer with stall watchdog.
+                func writeToRingBuffer(_ bytes: Data) {
+                    var offset = 0
+                    while offset < bytes.count && !isCancelled(generation) {
+                        stateLock.lock()
+                        let interruptWrite = pausedFlag || hardwareRecoveryRequested || deviceSwitchRequested || (seekTargetSeconds != nil)
+                        stateLock.unlock()
+                        if interruptWrite { break }
+                        let slice = offset == 0 ? bytes : bytes.subdata(in: offset..<bytes.count)
+                        let written = halOutput.writePCM(slice)
+                        offset += written
+                        if offset < bytes.count {
+                            let wNow = CFAbsoluteTimeGetCurrent()
+                            if case .rebuildHardware = ioWatchdog.evaluate(
+                                now: wNow,
+                                ringReadableBytes: halOutput.ringBufferAvailableRead,
+                                callbackCount: halOutput.ioProcCallbackCount
+                            ) {
+                                stateLock.lock()
+                                hardwareRecoveryRequested = true
+                                stateLock.unlock()
+                                break
                             }
-                        } else {
-                            if let pcm = try? await dsd.readNextPCMFloatFrames(), !pcm.isEmpty {
-                                dsdFrames = pcm.count / stream.format.channels
-                                dsdData = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
+                            usleep(5_000)
+                        }
+                    }
+                }
+
+                // Check if it's time to enter automatic local-window crossfade (zero HAL stop, zero click!)
+                if activeCrossfade == nil && liveCrossfadeCfg.enabled && !stream.useDoP {
+                    let decodedRemainingA = max(0, stream.format.durationSeconds - rawDecodedSeconds(stream: stream))
+                    if decodedRemainingA <= liveCrossfadeCfg.clampedDuration
+                        && decodedRemainingA >= CrossfadePlanner.minimumEffectiveFadeSeconds {
+                        stateLock.lock()
+                        let upcoming = nextGaplessTrack
+                        stateLock.unlock()
+                        if let upcoming,
+                           let preMeta = preopenSlot.peekReadyMetadata(matching: upcoming.id) {
+                            let incomingTargetRate = dspPipeline.targetSampleRate(
+                                sourceRate: preMeta.format.sampleRate,
+                                deviceSupportedRates: device.supportedSampleRates,
+                                autoSampleRate: profile.autoSampleRate,
+                                currentDeviceRate: deviceManager.currentNominalSampleRate(device.id),
+                                isDoP: preMeta.useDoP
+                            )
+                            let incomingSwVol: Float = useHardwareOrFixedVol ? 1.0 : liveVol
+                            let incomingRG = dspPipeline.computeReplayGainLinear(
+                                trackDB: upcoming.replayGainTrackDB,
+                                albumDB: upcoming.replayGainAlbumDB,
+                                peak: upcoming.replayGainPeak
+                            )
+                            let incomingBitExact = dspPipeline.isBitExactPassThrough(
+                                sourceFormat: preMeta.format.sampleFormat,
+                                sourceRate: preMeta.format.sampleRate,
+                                outputRate: incomingTargetRate,
+                                softwareVolume: incomingSwVol,
+                                replayGainLinear: incomingRG
+                            )
+                            let liveDSPCfgForPlan = dspPipeline.config
+                            let incomingNonBypassFmt: AudioSampleFormat = (!activeHAL.physicalIsFloat && activeHAL.physicalBitsPerChannel == 16)
+                                ? .s16
+                                : (liveDSPCfgForPlan.processingPrecision == .float64 ? .f64 : .f32)
+                            let incomingOutputFmt: AudioSampleFormat = incomingBitExact ? preMeta.format.sampleFormat : incomingNonBypassFmt
+                            let requiresHALSwitch = abs(Double(incomingTargetRate) - activeHAL.sampleRate) >= 1.0
+                                || incomingOutputFmt != currentHALFormat
+                                || preMeta.format.channels != stream.format.channels
+
+                            let decision = CrossfadePlanner.evaluate(
+                                config: liveCrossfadeCfg,
+                                outgoingTrack: activeTrack,
+                                incomingTrack: upcoming,
+                                outgoingDuration: stream.format.durationSeconds,
+                                incomingDuration: preMeta.format.durationSeconds,
+                                outgoingUsesDoP: stream.useDoP,
+                                incomingUsesDoP: preMeta.useDoP,
+                                outgoingChannels: stream.format.channels,
+                                incomingChannels: preMeta.format.channels,
+                                requiresHALReconfigureAfterFade: requiresHALSwitch
+                            )
+                            if let plannedFade = decision.activeDurationSeconds,
+                               decodedRemainingA <= plannedFade,
+                               let incomingStream = preopenSlot.takeIfMatching(upcoming.id) {
+                                let actualFadeSec = min(plannedFade, decodedRemainingA)
+                                let totalFadeFrames = max(1, Int((actualFadeSec * activeHAL.sampleRate).rounded()))
+                                let session = ActiveCrossfadeSession(
+                                    incomingStream: incomingStream,
+                                    fadeDurationSeconds: actualFadeSec,
+                                    totalFadeFrames: totalFadeFrames,
+                                    outputChannels: stream.format.channels,
+                                    outputFormat: currentHALFormat,
+                                    dspConfig: dspPipeline.config
+                                )
+                                activeCrossfade = session
+
+                                // Switch UI to incoming track right at crossfade start (Apple Music / Spotify feel!)
+                                let finishedTrackId = activeTrack.id
+                                stateLock.lock()
+                                currentTrack = incomingStream.track
+                                nextGaplessTrack = nil
+                                stateLock.unlock()
+                                onTrackFinished?(finishedTrackId, true, incomingStream.track.id)
+
+                                let cfSignalPath = buildSignalPath(
+                                    track: incomingStream.track,
+                                    format: incomingStream.format,
+                                    hal: halOutput.activeConfig ?? activeHAL,
+                                    device: device,
+                                    profile: profile,
+                                    bitExactPath: false,
+                                    useDoP: false,
+                                    isFullPreload: false,
+                                    softwareVol: useHardwareOrFixedVol ? 1.0 : liveVol,
+                                    activeCrossfadeDuration: actualFadeSec
+                                )
+                                signalPath = cfSignalPath
+                                lastUIEmit = CFAbsoluteTimeGetCurrent()
+                                emitStatus(
+                                    state: .playing,
+                                    currentTime: 0,
+                                    duration: incomingStream.format.durationSeconds,
+                                    format: incomingStream.format,
+                                    signalPath: cfSignalPath,
+                                    trackId: incomingStream.track.id,
+                                    notice: nil,
+                                    generation: generation
+                                )
                             }
                         }
-                        sem.signal()
                     }
-                    sem.wait()
-                    framesRead = dsdFrames
-                    chunkData = dsdData
-                    chunkFormat = stream.format.sampleFormat
-                } else if let dec = stream.ffmpegDecoder {
-                    let n = decodeBuf.withUnsafeMutableBytes { raw -> Int32 in
-                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                        return pd_decoder_read_frames(dec, ptr, Int32(chunkFrames))
-                    }
-                    if n <= 0 {
-                        framesRead = 0
-                        chunkData = Data()
-                        chunkFormat = stream.format.sampleFormat
-                    } else {
-                        framesRead = Int(n)
-                        chunkData = decodeBuf.prefix(framesRead * frameStride)
-                        chunkFormat = stream.format.sampleFormat
-                    }
-                } else {
-                    framesRead = 0
-                    chunkData = Data()
-                    chunkFormat = stream.format.sampleFormat
                 }
+
+                // ACTIVE CROSSFADE BRANCH: Local-window 64-bit Equal-Power mixing directly into `currentHALFormat`
+                if let cf = activeCrossfade {
+                    let liveSwVol: Float = useHardwareOrFixedVol ? 1.0 : liveVol
+                    let liveDSPConfig = dspPipeline.config
+                    if cf.secondaryDSP.config != liveDSPConfig {
+                        cf.secondaryDSP.updateConfig(liveDSPConfig)
+                    }
+
+                    // 1. Read & process outgoing Track A chunk (zero-padded if VBR Track A reaches EOF early)
+                    let maxFramesNeeded = min(chunkFrames, cf.mixer.remainingFrames)
+                    var outData = Data()
+                    var outFmt = stream.format.sampleFormat
+                    var outFrames = 0
+                    let outChannels = stream.format.channels
+                    var framesToMix = maxFramesNeeded
+
+                    if !cf.outgoingEOF {
+                        let readA = readNextChunk(from: stream, maxFrames: maxFramesNeeded, scratchBuf: &decodeBuf)
+                        if readA.frameCount <= 0 {
+                            cf.outgoingEOF = true
+                            cf.mixer.notifyOutgoingEarlyEOF(maxRampFrames: max(1, Int(activeHAL.sampleRate * 0.35)))
+                            framesToMix = min(chunkFrames, cf.mixer.remainingFrames)
+                        } else {
+                            let rgA = dspPipeline.computeReplayGainLinear(
+                                trackDB: activeTrack.replayGainTrackDB,
+                                albumDB: activeTrack.replayGainAlbumDB,
+                                peak: activeTrack.replayGainPeak
+                            )
+                            let procA = dspPipeline.process(
+                                inputData: readA.data,
+                                inputFormat: readA.format,
+                                frameCount: readA.frameCount,
+                                channels: stream.format.channels,
+                                sourceRate: sourceRate,
+                                outputRate: Int(activeHAL.sampleRate),
+                                softwareVolume: liveSwVol,
+                                replayGainLinear: rgA,
+                                preferredOutputFormat: .f64
+                            )
+                            outData = procA.data
+                            outFmt = procA.format
+                            outFrames = procA.frameCount
+                            framesToMix = min(cf.mixer.remainingFrames, max(1, procA.frameCount))
+                        }
+                    }
+
+                    // 2. Feed incoming Track B FIFO until >= framesToMix frames at `activeHAL.sampleRate`
+                    let rgB = cf.secondaryDSP.computeReplayGainLinear(
+                        trackDB: cf.incomingStream.track.replayGainTrackDB,
+                        albumDB: cf.incomingStream.track.replayGainAlbumDB,
+                        peak: cf.incomingStream.track.replayGainPeak
+                    )
+                    var feederSafetyIterations = 0
+                    while cf.incomingFIFO.availableFrames < framesToMix && !cf.incomingEOF && feederSafetyIterations < 16 {
+                        feederSafetyIterations += 1
+                        let readB = readNextChunk(
+                            from: cf.incomingStream,
+                            maxFrames: chunkFrames,
+                            scratchBuf: &cf.incomingDecodeBuf
+                        )
+                        if readB.frameCount <= 0 {
+                            cf.incomingEOF = true
+                            if !cf.flushedSecondaryResampler {
+                                cf.flushedSecondaryResampler = true
+                                let tailB = cf.secondaryDSP.flushResampler(
+                                    channels: cf.incomingStream.format.channels,
+                                    softwareVolume: liveSwVol,
+                                    preferredOutputFormat: .f64
+                                )
+                                if tailB.frameCount > 0 {
+                                    cf.incomingFIFO.append(
+                                        data: tailB.data,
+                                        format: tailB.format,
+                                        frameCount: tailB.frameCount,
+                                        inputChannels: cf.incomingStream.format.channels
+                                    )
+                                }
+                            }
+                            break
+                        }
+                        let procB = cf.secondaryDSP.process(
+                            inputData: readB.data,
+                            inputFormat: readB.format,
+                            frameCount: readB.frameCount,
+                            channels: cf.incomingStream.format.channels,
+                            sourceRate: cf.incomingStream.format.sampleRate,
+                            outputRate: Int(activeHAL.sampleRate),
+                            softwareVolume: liveSwVol,
+                            replayGainLinear: rgB,
+                            preferredOutputFormat: .f64
+                        )
+                        if procB.frameCount > 0 {
+                            cf.incomingFIFO.append(
+                                data: procB.data,
+                                format: procB.format,
+                                frameCount: procB.frameCount,
+                                inputChannels: cf.incomingStream.format.channels
+                            )
+                        }
+                    }
+
+                    let poppedB = cf.incomingFIFO.popFrames(framesToMix, into: &cf.incomingPopBuf)
+                    let mixedBytes = cf.mixer.mixFrames(
+                        outgoingData: outData,
+                        outgoingFormat: outFmt,
+                        outgoingFrameCount: outFrames,
+                        outgoingChannels: outChannels,
+                        incomingDoubles: cf.incomingPopBuf,
+                        incomingFrameCount: poppedB,
+                        frameCount: framesToMix,
+                        softwareVolume: 1.0,
+                        channelBalance: 0.0
+                    )
+
+                    if meterEngine.isEnabled && !mixedBytes.isEmpty {
+                        meterEngine.ingestReadOnly(
+                            data: mixedBytes,
+                            format: cf.mixer.outputFormat,
+                            frameCount: framesToMix,
+                            channels: cf.outputChannels
+                        )
+                    }
+
+                    writeToRingBuffer(mixedBytes)
+
+                    // Emit smooth 10Hz progress for incoming Track B (0:00 -> fadeDuration)
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastUIEmit >= 0.1 {
+                        lastUIEmit = now
+                        let fifoLagSec = Double(cf.incomingFIFO.availableFrames) / max(1.0, activeHAL.sampleRate)
+                        let elapsedB = max(
+                            0,
+                            currentElapsedSeconds(
+                                stream: cf.incomingStream,
+                                activeRate: activeHAL.sampleRate,
+                                halBytesPerSample: currentHALFormat.bytesPerSample,
+                                halChannels: cf.outputChannels
+                            ) - fifoLagSec
+                        )
+                        emitStatus(
+                            state: .playing,
+                            currentTime: elapsedB,
+                            duration: cf.incomingStream.format.durationSeconds,
+                            format: cf.incomingStream.format,
+                            signalPath: signalPath,
+                            trackId: cf.incomingStream.track.id,
+                            notice: nil,
+                            generation: generation
+                        )
+                    }
+
+                    // Complete crossfade cleanly & promote Track B into primary Bit-Perfect / DSP playback!
+                    if cf.mixer.isComplete || (cf.outgoingEOF && cf.incomingEOF) {
+                        while !cf.incomingFIFO.isEmpty && !isCancelled(generation) {
+                            let rem = min(chunkFrames, cf.incomingFIFO.availableFrames)
+                            let got = cf.incomingFIFO.popFrames(rem, into: &cf.incomingPopBuf)
+                            if got <= 0 { break }
+                            let pureBytes = cf.mixer.packPureIncoming(
+                                incomingDoubles: cf.incomingPopBuf,
+                                frameCount: got,
+                                softwareVolume: 1.0,
+                                channelBalance: 0.0
+                            )
+                            if meterEngine.isEnabled && !pureBytes.isEmpty {
+                                meterEngine.ingestReadOnly(
+                                    data: pureBytes,
+                                    format: cf.mixer.outputFormat,
+                                    frameCount: got,
+                                    channels: cf.outputChannels
+                                )
+                            }
+                            writeToRingBuffer(pureBytes)
+                        }
+                        adoptedActiveStream = cf.incomingStream
+                        activeTrack = cf.incomingStream.track
+                        activeCrossfade = nil
+                        completedViaCrossfade = true
+                        break
+                    }
+                    continue
+                }
+
+                // Read next decoded PCM / DoP chunk (normal Bit-Perfect / DSP single-stream path)
+                let readResult = readNextChunk(from: stream, maxFrames: chunkFrames, scratchBuf: &decodeBuf)
+                let framesRead = readResult.frameCount
+                let chunkData = readResult.data
+                let chunkFormat = readResult.format
 
                 if framesRead <= 0 {
                     eof = true
@@ -1156,30 +1641,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 // Write processed bytes into lock-free CoreAudio ring buffer
-                var offset = 0
-                while offset < processed.data.count && !isCancelled(generation) {
-                    stateLock.lock()
-                    let interruptWrite = pausedFlag || hardwareRecoveryRequested || deviceSwitchRequested || (seekTargetSeconds != nil)
-                    stateLock.unlock()
-                    if interruptWrite { break }
-                    let slice = offset == 0 ? processed.data : processed.data.subdata(in: offset..<processed.data.count)
-                    let written = halOutput.writePCM(slice)
-                    offset += written
-                    if offset < processed.data.count {
-                        let wNow = CFAbsoluteTimeGetCurrent()
-                        if case .rebuildHardware = ioWatchdog.evaluate(
-                            now: wNow,
-                            ringReadableBytes: halOutput.ringBufferAvailableRead,
-                            callbackCount: halOutput.ioProcCallbackCount
-                        ) {
-                            stateLock.lock()
-                            hardwareRecoveryRequested = true
-                            stateLock.unlock()
-                            break
-                        }
-                        usleep(5_000)
-                    }
-                }
+                writeToRingBuffer(processed.data)
 
                 // Compute elapsed time & emit throttled UI progress (~10Hz)
                 let elapsed = currentElapsedSeconds(
@@ -1202,44 +1664,65 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                 }
 
-                // T - 15s Hybrid Queue Pre-Warm: pull first 1.5 MB of upcoming remote track into L2 Disk Cache
-                // (Eliminates 1-3s NAS/cloud cold-start stutter while keeping RAM strictly <= 6 MB!)
+                // Hybrid Queue Pre-Warm & Async Non-Blocking Lookahead (dynamically scaled for up to 12s crossfade!)
                 let remainingSec = stream.format.durationSeconds - elapsed
-                let shouldPrefetchRemote = !remotePrefetchAttempted
-                    && stream.format.durationSeconds > 5
-                    && (remainingSec <= 15.0 || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.75)
-                if shouldPrefetchRemote {
-                    remotePrefetchAttempted = true
-                    stateLock.lock()
-                    let upcoming = nextGaplessTrack
-                    stateLock.unlock()
-                    if let upcoming, upcoming.localFilePath == nil, let factory = upcoming.remoteByteSourceFactory {
-                        Task.detached(priority: .utility) {
-                            if let src = try? await factory() {
-                                _ = await RemoteStreamCache.shared.prefetchPrefix(source: src, bytes: 1_572_864)
+                let configuredFadeLead = liveCrossfadeCfg.enabled ? liveCrossfadeCfg.clampedDuration : 0.0
+                let prefetchLeadSec = max(15.0, configuredFadeLead + 8.0)
+                let preopenLeadSec = max(10.0, configuredFadeLead + 4.0)
+
+                stateLock.lock()
+                let upcomingForLookahead = nextGaplessTrack
+                stateLock.unlock()
+
+                if let upcoming = upcomingForLookahead {
+                    let shouldPrefetchRemote = (remotePrefetchedTrackID != upcoming.id)
+                        && stream.format.durationSeconds > 3.0
+                        && (remainingSec <= prefetchLeadSec || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.65)
+                    if shouldPrefetchRemote {
+                        remotePrefetchedTrackID = upcoming.id
+                        if upcoming.localFilePath == nil, let factory = upcoming.remoteByteSourceFactory {
+                            Task.detached(priority: .utility) {
+                                if let src = try? await factory() {
+                                    _ = await RemoteStreamCache.shared.prefetchPrefix(source: src, bytes: 1_572_864)
+                                }
                             }
                         }
                     }
-                }
 
-                // Gapless lookahead: pre-open next queued track 10s before end (bounded <1MB overhead)
-                if !gaplessPreopenAttempted && stream.format.durationSeconds > 12 && remainingSec < 10.0 {
-                    gaplessPreopenAttempted = true
-                    stateLock.lock()
-                    let upcoming = nextGaplessTrack
-                    stateLock.unlock()
-                    if let upcoming {
-                        preopenedNext = try? openStreamSync(track: upcoming, device: device, profile: profile)
+                    let shouldPreopen = stream.format.durationSeconds > 3.0
+                        && (remainingSec <= preopenLeadSec || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.50)
+                    if shouldPreopen {
+                        let devSnap = device
+                        let profSnap = profile
+                        preopenSlot.beginIfNeeded(track: upcoming) { [weak self] in
+                            guard let self else { return nil }
+                            return try? self.openStreamSync(track: upcoming, device: devSnap, profile: profSnap)
+                        }
                     }
+                } else {
+                    preopenSlot.invalidateIfTargetDiffers(from: nil)
                 }
+            }
+
+            // Ensure any in-progress crossfade incoming stream is closed on cancellation
+            if let danglingCF = activeCrossfade {
+                danglingCF.incomingStream.close()
+                activeCrossfade = nil
             }
 
             let finishedTrackId = activeTrack.id
             stream.close()
 
             if isCancelled(generation) {
-                preopenedNext?.close()
+                adoptedActiveStream?.close()
+                adoptedActiveStream = nil
+                preopenSlot.cancelAndClose()
                 return
+            }
+
+            if completedViaCrossfade {
+                // `onTrackFinished` was already fired at crossfade start and `adoptedActiveStream` holds Track B.
+                continue
             }
 
             // Check if a gapless next track is queued
@@ -1461,20 +1944,83 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
     }
 
-    private func currentElapsedSeconds(stream: OpenedStream, activeRate: Double, halBytesPerSample: Int) -> Double {
-        let bufferedSeconds = Double(halOutput.ringBufferAvailableRead)
-            / Double(max(1, Int(activeRate) * stream.format.channels * max(1, halBytesPerSample)))
-        let rawSeconds: Double
+    private func readNextChunk(
+        from stream: OpenedStream,
+        maxFrames: Int,
+        scratchBuf: inout Data
+    ) -> (data: Data, format: AudioSampleFormat, frameCount: Int) {
+        let frameStride = max(1, stream.format.channels * stream.format.sampleFormat.bytesPerSample)
+        let neededBytes = max(1, maxFrames) * frameStride
+        if scratchBuf.count < neededBytes {
+            scratchBuf = Data(count: neededBytes)
+        }
+
+        if let preloaded = stream.preloadedPCM {
+            let remain = preloaded.count - stream.preloadCursorBytes
+            if remain <= 0 {
+                return (Data(), stream.format.sampleFormat, 0)
+            }
+            let bytesToTake = min(remain, neededBytes)
+            let aligned = (bytesToTake / frameStride) * frameStride
+            let chunk = preloaded.subdata(in: stream.preloadCursorBytes..<(stream.preloadCursorBytes + aligned))
+            stream.preloadCursorBytes += aligned
+            return (chunk, stream.format.sampleFormat, aligned / frameStride)
+        } else if let dsd = stream.dsdDecoder {
+            let sem = DispatchSemaphore(value: 0)
+            var dsdData = Data()
+            var dsdFrames = 0
+            Task.detached(priority: .userInitiated) {
+                if stream.useDoP {
+                    if let dop = try? await dsd.readNextDoPFrames(), !dop.isEmpty {
+                        dsdFrames = dop.count / stream.format.channels
+                        dsdData = dop.withUnsafeBufferPointer { Data(buffer: $0) }
+                    }
+                } else {
+                    if let pcm = try? await dsd.readNextPCMFloatFrames(), !pcm.isEmpty {
+                        dsdFrames = pcm.count / stream.format.channels
+                        dsdData = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
+                    }
+                }
+                sem.signal()
+            }
+            sem.wait()
+            return (dsdData, stream.format.sampleFormat, dsdFrames)
+        } else if let dec = stream.ffmpegDecoder {
+            let n = scratchBuf.withUnsafeMutableBytes { raw -> Int32 in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return pd_decoder_read_frames(dec, ptr, Int32(maxFrames))
+            }
+            if n <= 0 {
+                return (Data(), stream.format.sampleFormat, 0)
+            }
+            let frames = Int(n)
+            return (scratchBuf.prefix(frames * frameStride), stream.format.sampleFormat, frames)
+        }
+        return (Data(), stream.format.sampleFormat, 0)
+    }
+
+    private func rawDecodedSeconds(stream: OpenedStream) -> Double {
         if stream.preloadedPCM != nil {
             let stride = max(1, stream.format.channels * stream.format.sampleFormat.bytesPerSample)
-            rawSeconds = Double(stream.preloadCursorBytes / stride) / Double(max(1, stream.format.sampleRate))
+            return Double(stream.preloadCursorBytes / stride) / Double(max(1, stream.format.sampleRate))
         } else if let dsd = stream.dsdDecoder {
-            rawSeconds = dsd.currentSeconds
+            return dsd.currentSeconds
         } else if let dec = stream.ffmpegDecoder {
-            rawSeconds = Double(pd_decoder_current_frame(dec)) / Double(max(1, stream.format.sampleRate))
-        } else {
-            rawSeconds = 0
+            return Double(pd_decoder_current_frame(dec)) / Double(max(1, stream.format.sampleRate))
         }
+        return 0
+    }
+
+    private func currentElapsedSeconds(
+        stream: OpenedStream,
+        activeRate: Double,
+        halBytesPerSample: Int,
+        halChannels: Int? = nil
+    ) -> Double {
+        let ch = max(1, halChannels ?? stream.format.channels)
+        let bufferedSeconds = Double(halOutput.ringBufferAvailableRead)
+            / Double(max(1, Int(activeRate) * ch * max(1, halBytesPerSample)))
+        let rawSeconds = rawDecodedSeconds(stream: stream)
         return max(0, min(stream.format.durationSeconds, rawSeconds - bufferedSeconds))
     }
 
@@ -1487,13 +2033,17 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         bitExactPath: Bool,
         useDoP: Bool,
         isFullPreload: Bool,
-        softwareVol: Float
+        softwareVol: Float,
+        activeCrossfadeDuration: Double? = nil
     ) -> SignalPathSnapshot {
         let rateMatched = abs(Double(format.sampleRate) - hal.sampleRate) < 1.0
-        let isTrueBitPerfect = bitExactPath && rateMatched && !device.transport.isWireless && (hal.isHogActive || !profile.exclusiveHogMode)
+        let isCrossfading = (activeCrossfadeDuration != nil)
+        let isTrueBitPerfect = !isCrossfading && bitExactPath && rateMatched && !device.transport.isWireless && (hal.isHogActive || !profile.exclusiveHogMode)
 
         let purity: SignalPathPurity
-        if isTrueBitPerfect && (hal.isHogActive || hal.isIntegerActive || useDoP) {
+        if isCrossfading {
+            purity = .resampled
+        } else if isTrueBitPerfect && (hal.isHogActive || hal.isIntegerActive || useDoP) {
             purity = .bitPerfect
         } else if rateMatched && bitExactPath && !device.transport.isWireless {
             purity = .highQuality
@@ -1516,7 +2066,15 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             )
         ]
 
-        if useDoP {
+        if let fadeSec = activeCrossfadeDuration {
+            let suffix = dspPipeline.config.isPureDirectBypass ? "（结束后恢复直通）" : "（含当前 DSP）"
+            steps.append(SignalPathStep(
+                id: "crossfade",
+                title: "曲间交叉淡化",
+                detail: String(format: "64-bit 等功率混音 · %.1fs%@", fadeSec, suffix),
+                purity: .resampled
+            ))
+        } else if useDoP {
             steps.append(SignalPathStep(
                 id: "dop",
                 title: "DoP 原生 DSD 装帧",

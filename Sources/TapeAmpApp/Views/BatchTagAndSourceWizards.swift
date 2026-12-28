@@ -999,6 +999,64 @@ public struct AudioSettingsAndSignalPathSheet: View {
                         .padding(6)
                     }
 
+                    // 2.5 Automatic Track Crossfade (Apple Music-style single switch; expands slider only when ON)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Text("曲间淡入淡出")
+                                .font(.system(size: 12, weight: .medium))
+
+                            Spacer()
+
+                            if store.crossfadeConfig.enabled {
+                                Text(String(format: "%.1f 秒", store.crossfadeConfig.clampedDuration))
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.accentColor)
+                            }
+
+                            Toggle("", isOn: Binding(
+                                get: { store.crossfadeConfig.enabled },
+                                set: { enabled in
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        store.crossfadeConfig.enabled = enabled
+                                    }
+                                    store.applyCrossfadeConfig()
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+
+                        if store.crossfadeConfig.enabled {
+                            HStack(spacing: 10) {
+                                Text("1s")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+
+                                Slider(
+                                    value: Binding(
+                                        get: { store.crossfadeConfig.clampedDuration },
+                                        set: {
+                                            store.crossfadeConfig.durationSeconds = $0
+                                            store.applyCrossfadeConfig()
+                                        }
+                                    ),
+                                    in: CrossfadeConfiguration.minDurationSeconds...CrossfadeConfiguration.maxDurationSeconds,
+                                    step: 0.5
+                                )
+
+                                Text("12s")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            .transition(.opacity)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.06))
+                    .cornerRadius(10)
+
                     // 3. Collapsed-by-Default Advanced Audio & Hardware Settings (Restrained, Zero Hype Copy)
                     DisclosureGroup("高级音频设置", isExpanded: $showAdvancedAudiophile) {
                         VStack(alignment: .leading, spacing: 12) {
@@ -1079,6 +1137,14 @@ public struct AudioSettingsAndSignalPathSheet: View {
                             }
 
                             Divider()
+
+                            Toggle("曲间淡入淡出跳过同专辑连续曲目", isOn: Binding(
+                                get: { store.crossfadeConfig.skipConsecutiveAlbumTracks },
+                                set: {
+                                    store.crossfadeConfig.skipConsecutiveAlbumTracks = $0
+                                    store.applyCrossfadeConfig()
+                                }
+                            ))
 
                             Toggle("整轨内存预加载", isOn: $store.fullMemoryPreload)
                                 .onChange(of: store.fullMemoryPreload) { _, _ in store.applyMemoryPreloadSetting() }

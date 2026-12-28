@@ -285,12 +285,73 @@ public enum DitherMode: String, Codable, Sendable, CaseIterable {
     case off = "关闭"
 }
 
+/// Configuration for natural end-of-track automatic Crossfade transitions.
+/// Manual skips, pause/resume, and seek always remain instant and unaffected.
+public struct CrossfadeConfiguration: Codable, Sendable, Equatable {
+    public static let minDurationSeconds: Double = 1.0
+    public static let maxDurationSeconds: Double = 12.0
+    public static let defaultDurationSeconds: Double = 4.0
+
+    public var enabled: Bool
+    public var durationSeconds: Double {
+        didSet {
+            let clamped = Self.clampDuration(durationSeconds)
+            if durationSeconds != clamped {
+                durationSeconds = clamped
+            }
+        }
+    }
+    public var skipConsecutiveAlbumTracks: Bool
+    public var protectCueSheetSeamless: Bool
+
+    public var clampedDuration: Double {
+        Self.clampDuration(durationSeconds)
+    }
+
+    public static func clampDuration(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultDurationSeconds }
+        return max(minDurationSeconds, min(maxDurationSeconds, value))
+    }
+
+    public init(
+        enabled: Bool = false,
+        durationSeconds: Double = CrossfadeConfiguration.defaultDurationSeconds,
+        skipConsecutiveAlbumTracks: Bool = false,
+        protectCueSheetSeamless: Bool = true
+    ) {
+        self.enabled = enabled
+        self.durationSeconds = Self.clampDuration(durationSeconds)
+        self.skipConsecutiveAlbumTracks = skipConsecutiveAlbumTracks
+        self.protectCueSheetSeamless = protectCueSheetSeamless
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case durationSeconds
+        case skipConsecutiveAlbumTracks
+        case protectCueSheetSeamless
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        let rawDuration = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? Self.defaultDurationSeconds
+        self.durationSeconds = Self.clampDuration(rawDuration)
+        self.skipConsecutiveAlbumTracks = try c.decodeIfPresent(Bool.self, forKey: .skipConsecutiveAlbumTracks) ?? false
+        self.protectCueSheetSeamless = try c.decodeIfPresent(Bool.self, forKey: .protectCueSheetSeamless) ?? true
+    }
+}
+
 /// Describes a playable track (either local file or remote AudioByteSource) with optional CUE bounds.
 public struct PlayableTrackDescriptor: Sendable {
     public let id: String
     public let title: String
     public let artist: String
     public let album: String
+    public let albumGroupingKey: String
+    public let discNumber: Int
+    public let trackNumber: Int
+    public let backingSourceKey: String
     public let sourceOriginLabel: String // e.g. "本地无损", "NAS · SMB", "阿里云 OSS", "阿里云盘"
     public let localFilePath: String?
     public let remoteByteSourceFactory: (@Sendable () async throws -> AudioByteSource)?
@@ -306,6 +367,10 @@ public struct PlayableTrackDescriptor: Sendable {
         title: String,
         artist: String,
         album: String,
+        albumGroupingKey: String = "",
+        discNumber: Int = 1,
+        trackNumber: Int = 0,
+        backingSourceKey: String = "",
         sourceOriginLabel: String = "本地无损",
         localFilePath: String? = nil,
         remoteByteSourceFactory: (@Sendable () async throws -> AudioByteSource)? = nil,
@@ -320,6 +385,10 @@ public struct PlayableTrackDescriptor: Sendable {
         self.title = title
         self.artist = artist
         self.album = album
+        self.albumGroupingKey = albumGroupingKey
+        self.discNumber = discNumber
+        self.trackNumber = trackNumber
+        self.backingSourceKey = backingSourceKey
         self.sourceOriginLabel = sourceOriginLabel
         self.localFilePath = localFilePath
         self.remoteByteSourceFactory = remoteByteSourceFactory
