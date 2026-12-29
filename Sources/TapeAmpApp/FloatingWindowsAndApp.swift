@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import TapeAmpAudio
 import TapeAmpLibrary
+import TapeAmpUpdater
 
 // ============================================================================
 // 0. Independent Resizable MusicTag PC Metadata Editor Window Controller (⌘I)
@@ -67,6 +68,90 @@ public final class TagEditorWindowController: NSObject, NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
         // Release full SwiftUI hierarchy & preview artwork immediately to preserve ~20 MB background RSS.
+        closing.contentViewController = nil
+        window = nil
+    }
+}
+
+// ============================================================================
+// 0.5 Independent Software Update Window Controller (Skin-Independent)
+// ============================================================================
+
+@MainActor
+public final class UpdateWindowController: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+    private let coordinator: UpdateCoordinator
+    private let onBeforeTerminateForUpdate: () -> Void
+
+    public init(
+        coordinator: UpdateCoordinator,
+        onBeforeTerminateForUpdate: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.onBeforeTerminateForUpdate = onBeforeTerminateForUpdate
+        super.init()
+    }
+
+    public func open(triggerCheck: Bool) {
+        if triggerCheck {
+            coordinator.checkForUpdates(userInitiated: true)
+        }
+
+        if let existing = window {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 120, y: 120, width: 1280, height: 800)
+        let size = NSSize(width: 520, height: 420)
+        let frame = NSRect(
+            x: visible.midX - size.width / 2,
+            y: visible.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+
+        let created = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        created.title = "TapeAmp · 软件更新"
+        created.isReleasedWhenClosed = false
+        created.delegate = self
+
+        let rootView = SoftwareUpdateView(
+            coordinator: coordinator,
+            onInstallAndRelaunch: { [weak self] in
+                guard let self else { return }
+                self.coordinator.installPreparedUpdate(
+                    beforeTerminate: self.onBeforeTerminateForUpdate,
+                    terminateApp: { NSApp.terminate(nil) }
+                )
+            },
+            onClose: { [weak self] in
+                self?.close()
+            }
+        )
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.view.frame = NSRect(origin: .zero, size: size)
+        created.contentViewController = hosting
+        created.setFrame(frame, display: true)
+        created.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window = created
+    }
+
+    public func close() {
+        window?.close()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        // Release SwiftUI tree immediately on close to keep background RSS minimal.
         closing.contentViewController = nil
         window = nil
     }
@@ -473,19 +558,22 @@ public final class MenuBarStatusController: NSObject {
     private let onToggleLibrary: () -> Void
     private let onToggleMini: () -> Void
     private let onOpenAudioSettings: () -> Void
+    private let onOpenUpdates: () -> Void
 
     public init(
         store: TapeAmpStore,
         onFocusPlayer: @escaping () -> Void,
         onToggleLibrary: @escaping () -> Void,
         onToggleMini: @escaping () -> Void,
-        onOpenAudioSettings: @escaping () -> Void
+        onOpenAudioSettings: @escaping () -> Void,
+        onOpenUpdates: @escaping () -> Void
     ) {
         self.store = store
         self.onFocusPlayer = onFocusPlayer
         self.onToggleLibrary = onToggleLibrary
         self.onToggleMini = onToggleMini
         self.onOpenAudioSettings = onOpenAudioSettings
+        self.onOpenUpdates = onOpenUpdates
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.popover = NSPopover()
         super.init()
@@ -517,6 +605,10 @@ public final class MenuBarStatusController: NSObject {
                 onOpenAudioSettings: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.onOpenAudioSettings()
+                },
+                onOpenUpdates: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.onOpenUpdates()
                 }
             )
         )
@@ -540,6 +632,10 @@ public final class MenuBarStatusController: NSObject {
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            let targetHeight: CGFloat = store.updateCoordinator.availableRelease != nil ? 260 : 224
+            let targetSize = NSSize(width: 318, height: targetHeight)
+            popover.contentSize = targetSize
+            popover.contentViewController?.view.frame = NSRect(origin: .zero, size: targetSize)
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -552,6 +648,7 @@ private struct MenuBarPopoverView: View {
     let onToggleLibrary: () -> Void
     let onToggleMini: () -> Void
     let onOpenAudioSettings: () -> Void
+    let onOpenUpdates: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -605,6 +702,11 @@ private struct MenuBarPopoverView: View {
                 Spacer()
             }
 
+            MenuBarUpdatePill(
+                coordinator: store.updateCoordinator,
+                onOpenUpdates: onOpenUpdates
+            )
+
             HStack {
                 Button("均衡器与设置…") { onOpenAudioSettings() }
                     .buttonStyle(.plain)
@@ -619,6 +721,33 @@ private struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
+    }
+}
+
+private struct MenuBarUpdatePill: View {
+    @ObservedObject var coordinator: UpdateCoordinator
+    let onOpenUpdates: () -> Void
+
+    var body: some View {
+        if let rel = coordinator.availableRelease {
+            Button(action: onOpenUpdates) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5))
+                    Text("新版本 v\(rel.version.normalizedString) 可用")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundColor(.accentColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12))
+                .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 
@@ -676,6 +805,9 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var menuBarController: MenuBarStatusController!
     private var winampDockController: WinampDesktopDockController!
     private var tagEditorController: TagEditorWindowController!
+    private var updateWindowController: UpdateWindowController!
+    private weak var appMenuRef: NSMenu?
+    private weak var checkUpdatesMenuItem: NSMenuItem?
     private weak var appearanceMenuRef: NSMenu?
     private weak var appearanceDockIconSeparator: NSMenuItem?
     private weak var appearanceDockIconItem: NSMenuItem?
@@ -706,15 +838,32 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             onFocusPlayer: { [weak self] in self?.openOrFocusMainWindow() },
             onToggleLibrary: { [weak self] in self?.toggleLibraryWindow() },
             onToggleMini: { [weak self] in self?.toggleMiniMode() },
-            onOpenAudioSettings: { [weak self] in self?.openAudioSettings() }
+            onOpenAudioSettings: { [weak self] in self?.openAudioSettings() },
+            onOpenUpdates: { [weak self] in self?.openUpdateWindow(triggerCheck: false) }
         )
         winampDockController = WinampDesktopDockController(store: store) { [weak self] in
             self?.handleWinampClusterClosed()
         }
         tagEditorController = TagEditorWindowController(store: store)
+        updateWindowController = UpdateWindowController(
+            coordinator: store.updateCoordinator,
+            onBeforeTerminateForUpdate: { [weak self] in
+                self?.store.flushPersistedPlayQueueNow()
+                self?.store.audioEngine.stop()
+            }
+        )
 
         store.onOpenTagEditor = { [weak self] tracks in
             self?.tagEditorController.open(tracks: tracks)
+        }
+        store.onOpenUpdateWindow = { [weak self] triggerCheck in
+            self?.openUpdateWindow(triggerCheck: triggerCheck)
+        }
+        store.updateCoordinator.onBackgroundUpdateDiscovered = { [weak self] _ in
+            guard let self else { return }
+            if NSApp.isActive && !self.store.isWindowOccluded {
+                self.updateWindowController.open(triggerCheck: false)
+            }
         }
 
         store.onToggleDesktopLyrics = { [weak self] visible in
@@ -806,6 +955,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             openOrFocusMainWindow()
         }
         NSApp.activate(ignoringOtherApps: true)
+        store.updateCoordinator.startAutomaticChecks(initialDelaySeconds: 6.0)
     }
 
     // MARK: - Unified Single Main Window (`⌘1`)
@@ -1202,6 +1352,10 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func openUpdateWindow(triggerCheck: Bool) {
+        updateWindowController.open(triggerCheck: triggerCheck)
+    }
+
     // MARK: - Compact 2-State Borderless Hardware Geometry (Solo vs. Deck + Companion)
 
     private func computeBorderlessHardwareSize(for skin: SkinKind, screen: NSScreen? = nil) -> NSSize {
@@ -1595,6 +1749,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     @objc private func handleAppDidBecomeActive() {
         store.setAppActive(true)
         store.syncVolumeFromSystem()
+        store.updateCoordinator.checkIfOverdueOnActivation()
     }
 
     @objc private func handleAppDidResignActive() {
@@ -1652,6 +1807,11 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     @objc private func menuOpenAudioSettings() {
         openAudioSettings()
+    }
+
+    @objc private func menuCheckForUpdates() {
+        let shouldTriggerCheck = (store.updateCoordinator.availableRelease == nil)
+        openUpdateWindow(triggerCheck: shouldTriggerCheck)
     }
 
     @objc private func menuImportLocalFolder() {
@@ -1725,6 +1885,14 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === appMenuRef {
+            if let rel = store?.updateCoordinator.availableRelease {
+                checkUpdatesMenuItem?.title = "更新可用（v\(rel.version.normalizedString)）…"
+            } else {
+                checkUpdatesMenuItem?.title = "检查更新…"
+            }
+            return
+        }
         guard menu === appearanceMenuRef else { return }
         // Easter Egg: reveal Dock App Icon submenu ONLY when holding Option (⌥) while opening the 外观 menu.
         let optionHeld = NSEvent.modifierFlags.contains(.option)
@@ -1753,7 +1921,13 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
+        appMenu.delegate = self
+        appMenuRef = appMenu
         appMenu.addItem(withTitle: "关于 TapeAmp", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let checkUpdatesItem = NSMenuItem(title: "检查更新…", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        checkUpdatesItem.target = self
+        checkUpdatesMenuItem = checkUpdatesItem
+        appMenu.addItem(checkUpdatesItem)
         appMenu.addItem(.separator())
         let audioSettingsItem = NSMenuItem(title: "声音与均衡器设置…", action: #selector(menuOpenAudioSettings), keyEquivalent: ",")
         audioSettingsItem.target = self

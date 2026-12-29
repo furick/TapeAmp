@@ -1199,6 +1199,13 @@ public struct AudioSettingsAndSignalPathSheet: View {
                 }
                 .padding(2)
             }
+
+            SoftwareUpdateSettingsCard(
+                coordinator: store.updateCoordinator,
+                onOpenUpdateWindow: { triggerCheck in
+                    store.onOpenUpdateWindow?(triggerCheck)
+                }
+            )
         }
     }
 

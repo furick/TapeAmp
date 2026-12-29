@@ -6,6 +6,7 @@ import TapeAmpAudio
 import TapeAmpSources
 import TapeAmpLibrary
 import TapeAmpPlugins
+import TapeAmpUpdater
 
 /// Calm 3-Group Infuse × Roon Sidebar Architecture:
 /// Group 1 (音乐库): allTracks, albums, artists, favorites, playHistory
@@ -136,6 +137,7 @@ public final class TapeAmpStore: ObservableObject {
     public let batchTagEngine: BatchTagEngine
     public let audioEngine: TapeAmpAudioEngine
     public let eqRepository: EQPresetRepository
+    public let updateCoordinator: UpdateCoordinator
     public let remoteController: InlineRemoteController
     public let clock = PlaybackClockStore()
     public let selection = TrackSelectionStore()
@@ -551,6 +553,7 @@ public final class TapeAmpStore: ObservableObject {
     public var onToggleDesktopLyrics: ((Bool) -> Void)?
     public var onToggleDesktopLyricsLock: ((Bool) -> Void)?
     public var onOpenTagEditor: (([TrackRecord]) -> Void)?
+    public var onOpenUpdateWindow: ((Bool) -> Void)?
     public var onUpdateMenuBarLyric: ((String?) -> Void)?
     public var onToggleMiniPlayer: (() -> Void)?
     public var onOpenLibraryWindow: (() -> Void)?
@@ -714,6 +717,7 @@ public final class TapeAmpStore: ObservableObject {
         self.batchTagEngine = BatchTagEngine(database: database, artworkCache: effectiveArtworkCache)
         self.audioEngine = TapeAmpAudioEngine()
         self.eqRepository = EQPresetRepository(dataDirectory: resolvedDataDir)
+        self.updateCoordinator = UpdateCoordinator()
 
         var actionBridge: ((RemoteMediaAction) -> Void)?
         self.remoteController = InlineRemoteController(

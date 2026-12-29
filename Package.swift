@@ -16,7 +16,8 @@ let package = Package(
         .library(name: "TapeAmpAudio", targets: ["TapeAmpAudio"]),
         .library(name: "TapeAmpSources", targets: ["TapeAmpSources"]),
         .library(name: "TapeAmpLibrary", targets: ["TapeAmpLibrary"]),
-        .library(name: "TapeAmpPlugins", targets: ["TapeAmpPlugins"])
+        .library(name: "TapeAmpPlugins", targets: ["TapeAmpPlugins"]),
+        .library(name: "TapeAmpUpdater", targets: ["TapeAmpUpdater"])
     ],
     targets: [
         .target(
@@ -75,13 +76,18 @@ let package = Package(
                 .linkedFramework("Security")
             ]
         ),
+        .target(
+            name: "TapeAmpUpdater",
+            path: "Sources/TapeAmpUpdater"
+        ),
         .executableTarget(
             name: "TapeAmpApp",
             dependencies: [
                 "TapeAmpAudio",
                 "TapeAmpSources",
                 "TapeAmpLibrary",
-                "TapeAmpPlugins"
+                "TapeAmpPlugins",
+                "TapeAmpUpdater"
             ],
             path: "Sources/TapeAmpApp",
             linkerSettings: [
@@ -98,7 +104,8 @@ let package = Package(
                 "TapeAmpAudio",
                 "TapeAmpSources",
                 "TapeAmpLibrary",
-                "TapeAmpPlugins"
+                "TapeAmpPlugins",
+                "TapeAmpUpdater"
             ],
             path: "Sources/TapeAmpTestsRunner"
         ),

@@ -10,6 +10,7 @@ import TapeAmpAudio
 import TapeAmpSources
 import TapeAmpLibrary
 import TapeAmpPlugins
+import TapeAmpUpdater
 
 func makeSyntheticWAV(at path: String, sampleRate: Int = 44100, channels: Int = 2, durationSeconds: Double = 2.0) throws {
     let frames = Int(Double(sampleRate) * durationSeconds)
@@ -720,6 +721,7 @@ Task {
     }
 
     await runV2Tests()
+    await runUpdaterTests()
 
     print("\n================================================================================")
     print(" Result: \(passed) passed, \(failed) failed | Final Physical Memory: \(String(format: "%.1f MB", currentPhysicalMemoryMB()))")
@@ -5412,5 +5414,7 @@ func verifySeekOnByteSource(_ byteSrc: AudioByteSource, filenameHint: String) th
     }
 }
 
-sem.wait()
+while sem.wait(timeout: .now()) != .success {
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+}
 exit(failed == 0 ? 0 : 1)

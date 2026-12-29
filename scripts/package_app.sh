@@ -9,9 +9,25 @@ MACOS_DIR="$CONTENTS/MacOS"
 FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 RESOURCES_DIR="$CONTENTS/Resources"
 APP_VERSION="${TAPEAMP_VERSION:-0.9.0}"
+APP_VERSION="${APP_VERSION#v}"
+APP_VERSION="${APP_VERSION#V}"
 BUILD_NUMBER="${TAPEAMP_BUILD_NUMBER:-$(git -C "$PROJECT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
+GITHUB_REPO="${TAPEAMP_GITHUB_REPO:-furick/TapeAmp}"
+CREATE_ARCHIVE="${TAPEAMP_CREATE_ARCHIVE:-1}"
 
-echo "==> [1/6] Building TapeAmp (Release arm64)..."
+for arg in "$@"; do
+    case "$arg" in
+        --no-archive) CREATE_ARCHIVE=0 ;;
+        --archive) CREATE_ARCHIVE=1 ;;
+    esac
+done
+
+TOTAL_STEPS=7
+if [[ "$CREATE_ARCHIVE" != "1" ]]; then
+    TOTAL_STEPS=6
+fi
+
+echo "==> [1/${TOTAL_STEPS}] Building TapeAmp (Release arm64)..."
 swift build --disable-sandbox -c release --package-path "$PROJECT_DIR"
 
 BIN_PATH="$PROJECT_DIR/.build/release/TapeAmp"
@@ -19,16 +35,16 @@ if [[ ! -f "$BIN_PATH" ]]; then
     BIN_PATH="$PROJECT_DIR/.build/arm64-apple-macosx/release/TapeAmp"
 fi
 
-echo "==> [2/6] Assembling TapeAmp.app bundle..."
+echo "==> [2/${TOTAL_STEPS}] Assembling TapeAmp.app bundle..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR/Plugins"
 cp "$BIN_PATH" "$MACOS_DIR/TapeAmp"
 chmod +x "$MACOS_DIR/TapeAmp"
 
-echo "==> [3/6] Generating Direction C TapeAmp.icns + 3 switchable Dock icons..."
+echo "==> [3/${TOTAL_STEPS}] Generating Direction C TapeAmp.icns + 3 switchable Dock icons..."
 swift "$PROJECT_DIR/scripts/generate_icon.swift" "$RESOURCES_DIR" "$PROJECT_DIR/Assets/Icons"
 
-echo "==> [4/6] Copying official plugins, skin plates & Info.plist..."
+echo "==> [4/${TOTAL_STEPS}] Copying official plugins, skin plates & Info.plist..."
 cp -R "$PROJECT_DIR/Plugins/"* "$RESOURCES_DIR/Plugins/"
 if [[ -d "$PROJECT_DIR/Assets/Skins" ]]; then
     mkdir -p "$RESOURCES_DIR/Skins"
@@ -64,6 +80,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${BUILD_NUMBER}</string>
+    <key>TapeAmpGitHubRepo</key>
+    <string>${GITHUB_REPO}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key>
@@ -102,7 +120,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> [5/6] Bundling & relocating Homebrew audio dylibs (self-contained)..."
+echo "==> [5/${TOTAL_STEPS}] Bundling & relocating Homebrew audio dylibs (self-contained)..."
 python3 - "$MACOS_DIR/TapeAmp" "$FRAMEWORKS_DIR" <<'PY'
 import os, sys, shutil, subprocess, glob
 
@@ -150,11 +168,27 @@ subprocess.call(["install_name_tool", "-add_rpath", "@executable_path/../Framewo
 print(f"Relocated {len(copied)} Homebrew dylibs into Frameworks/ (including transitive @rpath deps)")
 PY
 
-echo "==> [6/6] Ad-hoc code signing TapeAmp.app..."
+echo "==> [6/${TOTAL_STEPS}] Ad-hoc code signing & verifying TapeAmp.app..."
 codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+
+ARCHIVE_NAME="TapeAmp-${APP_VERSION}-arm64.zip"
+ARCHIVE_PATH="$DIST_DIR/$ARCHIVE_NAME"
+CHECKSUM_PATH="$DIST_DIR/SHA256SUMS.txt"
+
+if [[ "$CREATE_ARCHIVE" == "1" ]]; then
+    echo "==> [7/${TOTAL_STEPS}] Creating distributable archive & SHA256SUMS.txt..."
+    rm -f "$ARCHIVE_PATH" "$CHECKSUM_PATH"
+    ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ARCHIVE_PATH"
+    (cd "$DIST_DIR" && shasum -a 256 "$ARCHIVE_NAME" > SHA256SUMS.txt)
+fi
 
 echo ""
 echo "✅ TapeAmp.app built successfully at:"
 echo "   $APP_BUNDLE"
 echo "   Version: $APP_VERSION ($BUILD_NUMBER)"
 echo "   Size: $(du -sh "$APP_BUNDLE" | awk '{print $1}')"
+if [[ "$CREATE_ARCHIVE" == "1" ]]; then
+    echo "   Archive: $ARCHIVE_PATH ($(du -sh "$ARCHIVE_PATH" | awk '{print $1}'))"
+    echo "   SHA256:  $(cat "$CHECKSUM_PATH")"
+fi
