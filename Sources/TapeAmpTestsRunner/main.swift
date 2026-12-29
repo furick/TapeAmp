@@ -4977,9 +4977,17 @@ func testLibraryVirtualizationSidebarPerfAndDisclosureGuard() throws {
     try assertTrue(libWinSrc.contains("centerContentView\n                                .transaction { $0.animation = nil }"),
                    "LibraryWindowView must disable implicit transition animation on sidebar destination switches")
 
-    // Bug 3: Full-row clickable Advanced Audio disclosure (zero native macOS tiny-chevron DisclosureGroup)
+    // Bug 3 + EQ Sheet 2-Section Refactor: Full-row clickable Advanced Audio disclosure & clean 2-section hierarchy (`均衡器` | `输出与音频`)
     try assertTrue(!settingsSrc.contains("DisclosureGroup("),
                    "BatchTagAndSourceWizards must replace tiny-chevron macOS DisclosureGroup with full-row clickable header")
+    try assertTrue(
+        settingsSrc.contains("private enum AudioSettingsSection")
+            && settingsSrc.contains("case equalizer = \"均衡器\"")
+            && settingsSrc.contains("case outputAndAudio = \"输出与音频\"")
+            && settingsSrc.contains("private func equalizerSectionView(")
+            && settingsSrc.contains("private var outputAndAudioSectionView: some View"),
+        "AudioSettingsAndSignalPathSheet must separate top-level Equalizer (3 sub-tabs) and Output & Audio sections cleanly"
+    )
     if let advRange = settingsSrc.range(of: "Text(\"高级音频设置\")") {
         let surrounding = String(settingsSrc[advRange.lowerBound..<settingsSrc.index(advRange.upperBound, offsetBy: min(700, settingsSrc.distance(from: advRange.upperBound, to: settingsSrc.endIndex)))])
         try assertTrue(surrounding.contains(".frame(maxWidth: .infinity, alignment: .leading)") && surrounding.contains(".contentShape(Rectangle())"),

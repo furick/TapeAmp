@@ -712,6 +712,11 @@ private struct LANPillFlowLayout: Layout {
     }
 }
 
+private enum AudioSettingsSection: String, CaseIterable {
+    case equalizer = "均衡器"
+    case outputAndAudio = "输出与音频"
+}
+
 private enum EQStudioTab: String, CaseIterable {
     case style = "声音风格"
     case headphone = "耳机适配"
@@ -723,6 +728,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
     @ObservedObject private var eqRepo: EQPresetRepository
     @Environment(\.dismiss) private var dismiss
 
+    @State private var activeSection: AudioSettingsSection = .equalizer
     @State private var activeTab: EQStudioTab = .style
     @State private var selectedStyleCategory: PEQPresetCategory = .reference
     @State private var showSavePresetPopover: Bool = false
@@ -745,7 +751,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
     @State private var newSourceURL: String = ""
     @State private var refreshingSourceID: String? = nil
 
-    @State private var showAdvancedAudiophile: Bool = false
+    @State private var showAdvancedAudiophile: Bool = true
 
     public init(store: TapeAmpStore) {
         self.store = store
@@ -771,145 +777,191 @@ public struct AudioSettingsAndSignalPathSheet: View {
         let anyEQOn = store.isEQEnabled
 
         VStack(spacing: 0) {
-            // Top Clean Header
-            HStack {
-                HStack(spacing: 8) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(anyEQOn ? Color.accentColor : .secondary)
-                    Text("均衡器 (EQ) 与声音设置")
-                        .font(.system(size: 16, weight: .bold))
+            // Top Clean Header with Centered 2-Section Primary Navigation (`均衡器` | `输出与音频`)
+            ZStack {
+                HStack {
+                    HStack(spacing: 8) {
+                        Image(systemName: activeSection == .equalizer ? "slider.horizontal.3" : "hifispeaker.2")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(activeSection == .equalizer && anyEQOn ? Color.accentColor : .secondary)
+                        Text("声音与均衡器")
+                            .font(.system(size: 15, weight: .bold))
+                    }
+                    Spacer()
+                    if let track = store.currentTrack {
+                        Text(track.specBadge)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.12))
+                            .cornerRadius(6)
+                    }
+                    Button("完成") { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                 }
-                Spacer()
-                if let track = store.currentTrack {
-                    Text(track.specBadge)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.12))
-                        .cornerRadius(6)
+
+                Picker("", selection: $activeSection) {
+                    ForEach(AudioSettingsSection.allCases, id: \.self) { section in
+                        Text(section.rawValue).tag(section)
+                    }
                 }
-                Button("完成") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 196)
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
 
             Divider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    // 1. Unified 3-Tab EQ Studio Card
-                    VStack(alignment: .leading, spacing: 12) {
-                        // Top Live Dual-Layer Curve + Active Status Bar
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Picker("", selection: $activeTab) {
-                                    ForEach(EQStudioTab.allCases, id: \.self) { tab in
-                                        Text(tab.rawValue).tag(tab)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .frame(width: 264)
+                    switch activeSection {
+                    case .equalizer:
+                        equalizerSectionView(anyEQOn: anyEQOn)
+                    case .outputAndAudio:
+                        outputAndAudioSectionView
+                    }
+                }
+                .padding(18)
+            }
+        }
+        .frame(width: 690, height: 610)
+    }
 
-                                Spacer()
+    // MARK: - Top-Level Section 1: Equalizer Studio (3 Sub-Tabs)
 
-                                Button(action: { showQRSharePopover.toggle() }) {
-                                    Label("分享二维码", systemImage: "qrcode")
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(!anyEQOn)
-                                .help("浮出 EQ 二维码卡片（右键可复制图片或导出 PNG）")
-                                .popover(isPresented: $showQRSharePopover, arrowEdge: .bottom) {
-                                    EQQRCodeSharePopover(store: store) {
-                                        showQRSharePopover = false
-                                    }
-                                }
-
-                                Button(action: { store.exportCurrentEQAsAutoEQFile() }) {
-                                    Label("导出 .txt", systemImage: "square.and.arrow.up")
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(!anyEQOn)
-                                .help("导出为通用 AutoEQ / Equalizer APO (.txt) 文件")
+    private func equalizerSectionView(anyEQOn: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Top Live Dual-Layer Curve + Sub-Tab Strip + Share/Export Actions
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    // Distinct pill sub-tabs clearly nested under top-level `均衡器`
+                    HStack(spacing: 3) {
+                        ForEach(EQStudioTab.allCases, id: \.self) { tab in
+                            let isSel = (activeTab == tab)
+                            Button(action: { activeTab = tab }) {
+                                Text(tab.rawValue)
+                                    .font(.system(size: 11.5, weight: isSel ? .semibold : .medium))
+                                    .foregroundColor(isSel ? .white : .secondary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                            .fill(isSel ? Color.accentColor : Color.clear)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
                             }
-
-                            // Dual-Layer Real-Time Frequency Response Graph
-                            PEQResponseCurveCanvas(
-                                stylePreset: store.dspConfig.peqPreset,
-                                styleEnabled: store.isStyleEQEnabled,
-                                headphoneProfile: store.dspConfig.headphoneProfile,
-                                headphoneEnabled: store.isHeadphoneEQActive,
-                                headphoneStrength: store.dspConfig.headphoneStrength
-                            )
-                            .frame(height: 88)
-                            .background(Color.black.opacity(0.24))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
-                            )
-                            .cornerRadius(8)
-
-                            // Compact Active Layer Badges
-                            HStack(spacing: 8) {
-                                if store.isHeadphoneEQActive, let hp = store.dspConfig.headphoneProfile {
-                                    HStack(spacing: 4) {
-                                        Circle().fill(Color.orange).frame(width: 6, height: 6)
-                                        Text("耳机校准：\(hp.displayName) (\(Int((store.dspConfig.headphoneStrength * 100).rounded()))%)")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.orange.opacity(0.14))
-                                    .cornerRadius(6)
-                                }
-                                if store.isStyleEQEnabled {
-                                    HStack(spacing: 4) {
-                                        Circle().fill(Color.cyan).frame(width: 6, height: 6)
-                                        Text("声音风格：\(store.matchedEQPreset?.name ?? store.dspConfig.peqPreset.name)")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.cyan.opacity(0.14))
-                                    .cornerRadius(6)
-                                }
-                                if !anyEQOn {
-                                    Text("当前均衡器已关闭（原样直出）")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                            }
-                        }
-
-                        Divider().opacity(0.45)
-
-                        // Active Tab Body
-                        switch activeTab {
-                        case .style:
-                            styleEQTabBody
-                        case .headphone:
-                            headphoneAutoEQTabBody
-                        case .community:
-                            importAndCommunityTabBody
+                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(14)
-                    .background(Color.secondary.opacity(0.07))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.18), lineWidth: 1))
-                    .cornerRadius(12)
+                    .padding(3)
+                    .background(Color.secondary.opacity(0.11))
+                    .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
 
-                    // 2. Clean Output Device, Auto-Switch & Stereo Channel Balance
-                    GroupBox("输出设备与声道平衡") {
+                    Spacer()
+
+                    Button(action: { showQRSharePopover.toggle() }) {
+                        Label("分享二维码", systemImage: "qrcode")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!anyEQOn)
+                    .help("浮出 EQ 二维码卡片（右键可复制图片或导出 PNG）")
+                    .popover(isPresented: $showQRSharePopover, arrowEdge: .bottom) {
+                        EQQRCodeSharePopover(store: store) {
+                            showQRSharePopover = false
+                        }
+                    }
+
+                    Button(action: { store.exportCurrentEQAsAutoEQFile() }) {
+                        Label("导出 .txt", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!anyEQOn)
+                    .help("导出为通用 AutoEQ / Equalizer APO (.txt) 文件")
+                }
+
+                // Dual-Layer Real-Time Frequency Response Graph
+                PEQResponseCurveCanvas(
+                    stylePreset: store.dspConfig.peqPreset,
+                    styleEnabled: store.isStyleEQEnabled,
+                    headphoneProfile: store.dspConfig.headphoneProfile,
+                    headphoneEnabled: store.isHeadphoneEQActive,
+                    headphoneStrength: store.dspConfig.headphoneStrength
+                )
+                .frame(height: 88)
+                .background(Color.black.opacity(0.24))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+                )
+                .cornerRadius(8)
+
+                // Compact Active Layer Badges
+                HStack(spacing: 8) {
+                    if store.isHeadphoneEQActive, let hp = store.dspConfig.headphoneProfile {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.orange).frame(width: 6, height: 6)
+                            Text("耳机校准：\(hp.displayName) (\(Int((store.dspConfig.headphoneStrength * 100).rounded()))%)")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14))
+                        .cornerRadius(6)
+                    }
+                    if store.isStyleEQEnabled {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                            Text("声音风格：\(store.matchedEQPreset?.name ?? store.dspConfig.peqPreset.name)")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.cyan.opacity(0.14))
+                        .cornerRadius(6)
+                    }
+                    if !anyEQOn {
+                        Text("当前均衡器已关闭（原样直出）")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+
+            Divider().opacity(0.45)
+
+            // Active EQ Sub-Tab Body
+            switch activeTab {
+            case .style:
+                styleEQTabBody
+            case .headphone:
+                headphoneAutoEQTabBody
+            case .community:
+                importAndCommunityTabBody
+            }
+        }
+        .padding(14)
+        .background(Color.secondary.opacity(0.07))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+        .cornerRadius(12)
+    }
+
+    // MARK: - Top-Level Section 2: Output Device, Channel Balance & Audio Engine
+
+    private var outputAndAudioSectionView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 1. Clean Output Device, Auto-Switch & Stereo Channel Balance
+            GroupBox("输出设备与声道平衡") {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 Picker("播放设备", selection: Binding(
@@ -1139,22 +1191,15 @@ public struct AudioSettingsAndSignalPathSheet: View {
                                 }
                             }
                         }
-                                .font(.system(size: 11.5))
-                                .padding(.top, 10)
-                                .padding(.horizontal, 4)
-                                .padding(.bottom, 4)
-                            }
-                        }
-                        .padding(2)
+                        .font(.system(size: 11.5))
+                        .padding(.top, 10)
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 4)
                     }
-                    .padding(12)
-                    .background(Color.secondary.opacity(0.06))
-                    .cornerRadius(10)
                 }
-                .padding(18)
+                .padding(2)
             }
         }
-        .frame(width: 690, height: 610)
     }
 
     // MARK: - Tab 1: Style Presets (22 Built-In + Custom) & 10-Band Manual Sliders
