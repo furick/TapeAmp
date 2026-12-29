@@ -3101,7 +3101,15 @@ func testSkinSwitchPlaybackContinuityGuard() async throws {
     }
 
     let engine = TapeAmpAudioEngine()
-    defer { engine.stop() }
+    engine.enableVirtualCaptureForTesting(
+        CoreAudioHALOutput.VirtualCaptureConfig(
+            fixedSampleRate: 0,
+            channels: 2,
+            blockFrames: 512,
+            realTimePacing: true
+        )
+    ) { _ in }
+    defer { engine.disableVirtualCaptureForTesting() }
     let probe = PlaybackContinuityProbe()
 
     engine.onTrackFinished = { _, _, _ in
