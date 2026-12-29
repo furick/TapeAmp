@@ -12,6 +12,161 @@ public enum CrossfadeSkipReason: String, Sendable, Equatable {
     case trackTooShort
 }
 
+/// Objective per-transition diagnostic snapshot emitted off the real-time audio thread
+/// whenever a natural track boundary completes, aborts, or falls back to gapless while crossfade is enabled.
+public struct CrossfadeTransitionDiagnostics: Codable, Sendable, Equatable {
+    public let timestampISO8601: String
+    public let outgoingTrackID: String
+    public let outgoingTitle: String
+    public let incomingTrackID: String
+    public let incomingTitle: String
+    public let outgoingSampleRate: Int
+    public let incomingSampleRate: Int
+    public let activeHALSampleRate: Double
+    public let activeHALFormat: String
+    /// `"crossfade"` | `"gapless"` | `"aborted"`
+    public let outcome: String
+    public let crossfadeSkipReason: String?
+    public let plannedFadeSec: Double
+    public let scheduledFadeSec: Double
+    public let actualFadeSec: Double
+    public let decodedRemainingA: Double
+    /// Wall-clock seconds spent asynchronously opening Track B inside `PreopenSlot` (`nil` if never preopened).
+    public let preopenReadyTime: Double?
+    /// Wall-clock seconds that Track B was ready ahead of crossfade entry (`nil` if not preopened before entry).
+    public let preopenLeadTimeSec: Double?
+    public let totalFadeFrames: Int
+    public let actualFramesMixed: Int
+    public let outgoingEarlyEOF: Bool
+    public let incomingFIFODepletionCount: Int
+    public let ringBufferUnderrunCount: UInt64
+    public let outgoingPeak: Double
+    public let outgoingRMS: Double
+    public let incomingPeak: Double
+    public let incomingRMS: Double
+    public let mixedPeak: Double
+    public let mixedRMS: Double
+
+    public init(
+        timestampISO8601: String = ISO8601DateFormatter().string(from: Date()),
+        outgoingTrackID: String,
+        outgoingTitle: String,
+        incomingTrackID: String,
+        incomingTitle: String,
+        outgoingSampleRate: Int,
+        incomingSampleRate: Int,
+        activeHALSampleRate: Double,
+        activeHALFormat: String,
+        outcome: String,
+        crossfadeSkipReason: String?,
+        plannedFadeSec: Double,
+        scheduledFadeSec: Double,
+        actualFadeSec: Double,
+        decodedRemainingA: Double,
+        preopenReadyTime: Double?,
+        preopenLeadTimeSec: Double?,
+        totalFadeFrames: Int,
+        actualFramesMixed: Int,
+        outgoingEarlyEOF: Bool,
+        incomingFIFODepletionCount: Int,
+        ringBufferUnderrunCount: UInt64,
+        outgoingPeak: Double,
+        outgoingRMS: Double,
+        incomingPeak: Double,
+        incomingRMS: Double,
+        mixedPeak: Double,
+        mixedRMS: Double
+    ) {
+        self.timestampISO8601 = timestampISO8601
+        self.outgoingTrackID = outgoingTrackID
+        self.outgoingTitle = outgoingTitle
+        self.incomingTrackID = incomingTrackID
+        self.incomingTitle = incomingTitle
+        self.outgoingSampleRate = outgoingSampleRate
+        self.incomingSampleRate = incomingSampleRate
+        self.activeHALSampleRate = activeHALSampleRate
+        self.activeHALFormat = activeHALFormat
+        self.outcome = outcome
+        self.crossfadeSkipReason = crossfadeSkipReason
+        self.plannedFadeSec = plannedFadeSec
+        self.scheduledFadeSec = scheduledFadeSec
+        self.actualFadeSec = actualFadeSec
+        self.decodedRemainingA = decodedRemainingA
+        self.preopenReadyTime = preopenReadyTime
+        self.preopenLeadTimeSec = preopenLeadTimeSec
+        self.totalFadeFrames = totalFadeFrames
+        self.actualFramesMixed = actualFramesMixed
+        self.outgoingEarlyEOF = outgoingEarlyEOF
+        self.incomingFIFODepletionCount = incomingFIFODepletionCount
+        self.ringBufferUnderrunCount = ringBufferUnderrunCount
+        self.outgoingPeak = outgoingPeak
+        self.outgoingRMS = outgoingRMS
+        self.incomingPeak = incomingPeak
+        self.incomingRMS = incomingRMS
+        self.mixedPeak = mixedPeak
+        self.mixedRMS = mixedRMS
+    }
+}
+
+/// Asynchronous background JSONL logger for `CrossfadeTransitionDiagnostics`.
+/// Runs strictly on a low-priority serial `.utility` queue — NEVER invoked from CoreAudio RT threads.
+public final class CrossfadeDiagnosticsLogger: @unchecked Sendable {
+    public static let shared = CrossfadeDiagnosticsLogger()
+
+    private let ioQueue = DispatchQueue(label: "com.tapeamp.crossfade.diagnostics.io", qos: .utility)
+    private let maxLogBytes: UInt64 = 512 * 1024
+
+    public static var defaultLogFileURL: URL? {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Logs/TapeAmp/crossfade_transitions.jsonl")
+    }
+
+    public func appendAsync(_ record: CrossfadeTransitionDiagnostics, to customURL: URL? = nil) {
+        let targetURL = customURL ?? Self.defaultLogFileURL
+        guard let url = targetURL else { return }
+        ioQueue.async { [maxLogBytes] in
+            do {
+                let dir = url.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                var line = try encoder.encode(record)
+                line.append(0x0A) // '\n'
+
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                   let size = attrs[.size] as? UInt64,
+                   size >= maxLogBytes {
+                    let rotated = url.deletingPathExtension().appendingPathExtension("prev.jsonl")
+                    try? FileManager.default.removeItem(at: rotated)
+                    try? FileManager.default.moveItem(at: url, to: rotated)
+                }
+
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: line)
+                } else {
+                    try line.write(to: url, options: .atomic)
+                }
+            } catch {
+                // Diagnostic persistence must never disturb audio playback.
+            }
+        }
+    }
+}
+
+/// Running peak & RMS statistics accumulated across mixed transition frames (zero extra allocations).
+public struct CrossfadeMixLevelStats: Sendable, Equatable {
+    public let outgoingPeak: Double
+    public let outgoingRMS: Double
+    public let incomingPeak: Double
+    public let incomingRMS: Double
+    public let mixedPeak: Double
+    public let mixedRMS: Double
+}
+
 /// Deterministic decision produced by `CrossfadePlanner` for a natural outgoing -> incoming transition.
 public enum CrossfadeDecision: Sendable, Equatable {
     case crossfade(durationSeconds: Double)
@@ -422,6 +577,27 @@ public final class CrossfadeMixer {
     private var earlyEOFFastFinishTotalFrames: Int = 0
     private var earlyEOFFastFinishElapsedFrames: Int = 0
 
+    // Objective level telemetry across all mixed frames (pre-gain outgoing/incoming vs post-mix output)
+    private var outgoingPeakAccum: Double = 0.0
+    private var outgoingSumSqAccum: Double = 0.0
+    private var incomingPeakAccum: Double = 0.0
+    private var incomingSumSqAccum: Double = 0.0
+    private var mixedPeakAccum: Double = 0.0
+    private var mixedSumSqAccum: Double = 0.0
+    private var statsSampleCount: Int = 0
+
+    public var levelStats: CrossfadeMixLevelStats {
+        let denom = Double(max(1, statsSampleCount))
+        return CrossfadeMixLevelStats(
+            outgoingPeak: outgoingPeakAccum,
+            outgoingRMS: statsSampleCount > 0 ? sqrt(outgoingSumSqAccum / denom) : 0.0,
+            incomingPeak: incomingPeakAccum,
+            incomingRMS: statsSampleCount > 0 ? sqrt(incomingSumSqAccum / denom) : 0.0,
+            mixedPeak: mixedPeakAccum,
+            mixedRMS: statsSampleCount > 0 ? sqrt(mixedSumSqAccum / denom) : 0.0
+        )
+    }
+
     /// Smoothly finishes ramping the incoming track from its exact current gain up to 1.0 over at most
     /// `maxRampFrames` when the outgoing track reaches real EOF earlier than its header duration estimate.
     public func notifyOutgoingEarlyEOF(maxRampFrames: Int) {
@@ -539,9 +715,17 @@ public final class CrossfadeMixer {
                 let base = f * channels
                 for c in 0..<channels {
                     let b = (f < validInFrames && (base + c) < incomingDoubles.count) ? incomingDoubles[base + c] : 0.0
-                    scratchMixed[base + c] = CrossfadeCurve.softLimit(b * gIn) * channelScale(c)
+                    let outVal = CrossfadeCurve.softLimit(b * gIn) * channelScale(c)
+                    scratchMixed[base + c] = outVal
+                    let absB = abs(b)
+                    if absB > incomingPeakAccum { incomingPeakAccum = absB }
+                    incomingSumSqAccum += b * b
+                    let absM = abs(outVal)
+                    if absM > mixedPeakAccum { mixedPeakAccum = absM }
+                    mixedSumSqAccum += outVal * outVal
                 }
             }
+            statsSampleCount += count * channels
             earlyEOFFastFinishElapsedFrames += count
             framesMixed = min(totalFadeFrames, framesMixed + count)
             return packDoubles(scratchMixed, frameCount: count)
@@ -557,8 +741,18 @@ public final class CrossfadeMixer {
                 let b = (f < validInFrames && (base + c) < incomingDoubles.count) ? incomingDoubles[base + c] : 0.0
                 let mixed = CrossfadeCurve.softLimit(a * gOut + b * gIn) * channelScale(c)
                 scratchMixed[base + c] = mixed
+                let absA = abs(a)
+                if absA > outgoingPeakAccum { outgoingPeakAccum = absA }
+                outgoingSumSqAccum += a * a
+                let absB = abs(b)
+                if absB > incomingPeakAccum { incomingPeakAccum = absB }
+                incomingSumSqAccum += b * b
+                let absM = abs(mixed)
+                if absM > mixedPeakAccum { mixedPeakAccum = absM }
+                mixedSumSqAccum += mixed * mixed
             }
         }
+        statsSampleCount += count * channels
 
         framesMixed += count
         return packDoubles(scratchMixed, frameCount: count)

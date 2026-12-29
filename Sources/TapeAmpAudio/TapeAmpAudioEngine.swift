@@ -151,6 +151,23 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
     public var onTrackFinished: (@Sendable (String, Bool, String?) -> Void)? // (finishedTrackId, gaplessContinued, nextTrackId)
     public var onUnreachableRemoteTrack: (@Sendable (String, String) -> Void)? // (trackId, reason)
     public var onError: (@Sendable (String) -> Void)?
+    /// Fired strictly off the real-time audio thread whenever a natural track transition completes/aborts/skips crossfade.
+    public var onTransitionDiagnostics: (@Sendable (CrossfadeTransitionDiagnostics) -> Void)?
+    /// When `true` (default) and Crossfade is enabled, persists each natural transition diagnostic record asynchronously
+    /// as JSONL under `~/Library/Logs/TapeAmp/crossfade_transitions.jsonl` (never on CoreAudio RT threads).
+    public var persistTransitionDiagnosticsToLog: Bool = true
+
+    private var _recentTransitionDiagnostics: [CrossfadeTransitionDiagnostics] = []
+    public var recentTransitionDiagnostics: [CrossfadeTransitionDiagnostics] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _recentTransitionDiagnostics
+    }
+
+    // Test-only silent virtual HAL device override (nil in production)
+    private var virtualCaptureDevice: AudioOutputDevice?
+    private var virtualCaptureProfile: DeviceAudioProfile?
+    private var virtualFixedSampleRate: Double = 0
 
     public init(
         deviceManager: CoreAudioDeviceManager = .shared,
@@ -347,15 +364,97 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         return nextGaplessTrack?.id
     }
 
-    public func resolveOutputDevice() -> AudioOutputDevice? {
-        let devices = deviceManager.listOutputDevices()
+    /// Enables silent virtual HAL capture for automated end-to-end audio verification (zero physical audio output).
+    public func enableVirtualCaptureForTesting(
+        _ config: CoreAudioHALOutput.VirtualCaptureConfig,
+        supportedSampleRates: [Double] = [44100, 48000, 88200, 96000],
+        autoSampleRate: Bool = true,
+        onHALFloatBlock: @escaping @Sendable ([Float]) -> Void
+    ) {
+        let virtualUID = "com.tapeamp.virtual.capture.hal"
+        let virtualDevice = AudioOutputDevice(
+            id: 0x7FFF_FFFE,
+            uid: virtualUID,
+            name: "TapeAmp Virtual Capture HAL",
+            transport: .builtIn,
+            supportedSampleRates: supportedSampleRates,
+            supportsIntegerMode: false,
+            supportsHardwareVolume: true,
+            isDefault: true
+        )
+        let virtualProfile = DeviceAudioProfile(
+            deviceUID: virtualUID,
+            exclusiveHogMode: false,
+            integerMode: false,
+            autoSampleRate: autoSampleRate,
+            enableDoP: false,
+            fixedVolumeBypass: true
+        )
         stateLock.lock()
+        virtualCaptureDevice = virtualDevice
+        virtualCaptureProfile = virtualProfile
+        virtualFixedSampleRate = config.fixedSampleRate
+        stateLock.unlock()
+        halOutput.enableVirtualCaptureSink(config, onAudioBlock: onHALFloatBlock)
+    }
+
+    public func disableVirtualCaptureForTesting() {
+        stop()
+        halOutput.disableVirtualCaptureSink()
+        stateLock.lock()
+        virtualCaptureDevice = nil
+        virtualCaptureProfile = nil
+        virtualFixedSampleRate = 0
+        stateLock.unlock()
+    }
+
+    public func resolveOutputDevice() -> AudioOutputDevice? {
+        stateLock.lock()
+        let vDev = virtualCaptureDevice
         let desiredUID = _selectedDeviceUID
         stateLock.unlock()
+        if let vDev { return vDev }
+        let devices = deviceManager.listOutputDevices()
         if let uid = desiredUID, let match = devices.first(where: { $0.uid == uid }) {
             return match
         }
         return devices.first(where: { $0.isDefault }) ?? devices.first
+    }
+
+    private func resolveProfile(for device: AudioOutputDevice) -> DeviceAudioProfile {
+        stateLock.lock()
+        let vProf = virtualCaptureProfile
+        stateLock.unlock()
+        if let vProf, vProf.deviceUID == device.uid {
+            return vProf
+        }
+        return deviceManager.profile(for: device)
+    }
+
+    private func currentNominalSampleRate(for device: AudioOutputDevice) -> Double {
+        stateLock.lock()
+        let isVirtual = (virtualCaptureDevice?.id == device.id)
+        let fixedRate = virtualFixedSampleRate
+        stateLock.unlock()
+        if isVirtual {
+            return fixedRate > 0 ? fixedRate : (device.supportedSampleRates.first ?? 48000.0)
+        }
+        return deviceManager.currentNominalSampleRate(device.id)
+    }
+
+    private func recordTransitionDiagnostics(_ diag: CrossfadeTransitionDiagnostics, persistIfEnabled: Bool) {
+        stateLock.lock()
+        _recentTransitionDiagnostics.append(diag)
+        if _recentTransitionDiagnostics.count > 20 {
+            _recentTransitionDiagnostics.removeFirst(_recentTransitionDiagnostics.count - 20)
+        }
+        let shouldPersist = persistIfEnabled && persistTransitionDiagnosticsToLog
+        stateLock.unlock()
+
+        onTransitionDiagnostics?(diag)
+        if shouldPersist {
+            CrossfadeDiagnosticsLogger.shared.appendAsync(diag)
+        }
     }
 
     // MARK: - Playback Transport
@@ -514,6 +613,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         private var inFlight: Bool = false
         private var openedStream: OpenedStream?
         private var cancelled: Bool = false
+        private var beginTimestamp: Double = 0
+        private var readyTimestamp: Double?
 
         func beginIfNeeded(
             track: PlayableTrackDescriptor,
@@ -532,6 +633,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             openedStream = nil
             targetTrackID = track.id
             inFlight = true
+            beginTimestamp = CFAbsoluteTimeGetCurrent()
+            readyTimestamp = nil
             lock.unlock()
             stale?.close()
 
@@ -551,6 +654,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 let old = self.openedStream
                 self.openedStream = result
                 self.inFlight = false
+                self.readyTimestamp = (result != nil) ? CFAbsoluteTimeGetCurrent() : nil
                 self.lock.unlock()
                 old?.close()
             }
@@ -566,6 +670,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             openedStream = nil
             targetTrackID = nil
             inFlight = false
+            beginTimestamp = 0
+            readyTimestamp = nil
             lock.unlock()
             stale?.close()
         }
@@ -577,17 +683,33 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             return (s.format, s.useDoP)
         }
 
+        func currentTiming(matching trackID: String) -> (wasStarted: Bool, openDurationSec: Double?, readyTimestamp: Double?) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard targetTrackID == trackID else { return (false, nil, nil) }
+            let openDur = readyTimestamp.map { max(0.0, $0 - beginTimestamp) }
+            return (true, openDur, readyTimestamp)
+        }
+
         func takeIfMatching(_ trackID: String) -> OpenedStream? {
+            takeWithTimingIfMatching(trackID)?.stream
+        }
+
+        func takeWithTimingIfMatching(_ trackID: String) -> (stream: OpenedStream, openDurationSec: Double?, readyTimestamp: Double?)? {
             lock.lock()
             guard let s = openedStream, s.track.id == trackID else {
                 lock.unlock()
                 return nil
             }
+            let openDur = readyTimestamp.map { max(0.0, $0 - beginTimestamp) }
+            let rTs = readyTimestamp
             openedStream = nil
             targetTrackID = nil
             inFlight = false
+            beginTimestamp = 0
+            readyTimestamp = nil
             lock.unlock()
-            return s
+            return (s, openDur, rTs)
         }
 
         func cancelAndClose() {
@@ -597,6 +719,8 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             openedStream = nil
             targetTrackID = nil
             inFlight = false
+            beginTimestamp = 0
+            readyTimestamp = nil
             lock.unlock()
             stale?.close()
         }
@@ -604,8 +728,15 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
     /// Ephemeral local-window state alive strictly during an active automatic crossfade overlap.
     private final class ActiveCrossfadeSession {
+        let outgoingTrack: PlayableTrackDescriptor
+        let outgoingSampleRate: Int
         let incomingStream: OpenedStream
-        let fadeDurationSeconds: Double
+        let plannedFadeSeconds: Double
+        let scheduledFadeSeconds: Double
+        let decodedRemainingAAtStart: Double
+        let preopenReadyTime: Double?
+        let preopenLeadTimeSec: Double?
+        let ringUnderrunAtStart: UInt64
         let mixer: CrossfadeMixer
         let incomingFIFO: DoublePCMFIFO
         let secondaryDSP: DSPPipeline
@@ -614,18 +745,33 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         var outgoingEOF: Bool = false
         var incomingEOF: Bool = false
         var flushedSecondaryResampler: Bool = false
+        var incomingFIFODepletionCount: Int = 0
         let outputChannels: Int
 
         init(
+            outgoingTrack: PlayableTrackDescriptor,
+            outgoingSampleRate: Int,
             incomingStream: OpenedStream,
-            fadeDurationSeconds: Double,
+            plannedFadeSeconds: Double,
+            scheduledFadeSeconds: Double,
+            decodedRemainingAAtStart: Double,
+            preopenReadyTime: Double?,
+            preopenLeadTimeSec: Double?,
+            ringUnderrunAtStart: UInt64,
             totalFadeFrames: Int,
             outputChannels: Int,
             outputFormat: AudioSampleFormat,
             dspConfig: DSPConfiguration
         ) {
+            self.outgoingTrack = outgoingTrack
+            self.outgoingSampleRate = outgoingSampleRate
             self.incomingStream = incomingStream
-            self.fadeDurationSeconds = fadeDurationSeconds
+            self.plannedFadeSeconds = plannedFadeSeconds
+            self.scheduledFadeSeconds = scheduledFadeSeconds
+            self.decodedRemainingAAtStart = decodedRemainingAAtStart
+            self.preopenReadyTime = preopenReadyTime
+            self.preopenLeadTimeSec = preopenLeadTimeSec
+            self.ringUnderrunAtStart = ringUnderrunAtStart
             self.outputChannels = max(1, outputChannels)
             self.mixer = CrossfadeMixer(
                 totalFadeFrames: totalFadeFrames,
@@ -654,7 +800,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             }
             return
         }
-        let initialProfile = deviceManager.profile(for: initialDevice)
+        let initialProfile = resolveProfile(for: initialDevice)
         var preopenedInitial: OpenedStream?
         do {
             preopenedInitial = try openStreamSync(track: initialTrack, device: initialDevice, profile: initialProfile)
@@ -714,8 +860,13 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 onError?("未找到可用的 macOS 音频输出设备")
                 return
             }
-            var profile = deviceManager.profile(for: device)
-            deviceManager.startMonitoring(activeDeviceID: device.id)
+            var profile = resolveProfile(for: device)
+            stateLock.lock()
+            let isVirtualDev = (virtualCaptureDevice?.id == device.id)
+            stateLock.unlock()
+            if !isVirtualDev {
+                deviceManager.startMonitoring(activeDeviceID: device.id)
+            }
 
             // Open stream (or adopt pre-opened initial / gapless / crossfade-promoted stream!)
             let stream: OpenedStream
@@ -765,7 +916,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
             // Determine target sample rate & software vs hardware volume
             let sourceRate = stream.format.sampleRate
-            let currentDevRate = deviceManager.currentNominalSampleRate(device.id)
+            let currentDevRate = currentNominalSampleRate(for: device)
             let targetRate = dspPipeline.targetSampleRate(
                 sourceRate: sourceRate,
                 deviceSupportedRates: device.supportedSampleRates,
@@ -923,6 +1074,12 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             var activeCrossfade: ActiveCrossfadeSession? = nil
             var remotePrefetchedTrackID: String? = nil
             var currentHALFormat = activeHAL.inputFormat
+            var skipDiagTrackID: String? = nil
+            var skipDiagReason: String? = nil
+            var skipDiagRemainingA: Double = 0
+            var skipDiagIncomingRate: Int = 0
+            var skipDiagUnderrunAtMark: UInt64 = halOutput.ioProcUnderrunCount
+            let trackUnderrunBaseline: UInt64 = halOutput.ioProcUnderrunCount
 
             func rebuildOrSwitchOutputHardware(
                 targetDevice newDevice: AudioOutputDevice,
@@ -1126,6 +1283,37 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 // If a manual seek, device switch, or hardware recovery happens mid-crossfade,
                 // immediately abort the fading-out track and promote the incoming track cleanly.
                 if let cf = activeCrossfade, (pendingSeek != nil || wantRecovery || wantDeviceSwitch) {
+                    let abortStats = cf.mixer.levelStats
+                    let abortDiag = CrossfadeTransitionDiagnostics(
+                        outgoingTrackID: cf.outgoingTrack.id,
+                        outgoingTitle: cf.outgoingTrack.title,
+                        incomingTrackID: cf.incomingStream.track.id,
+                        incomingTitle: cf.incomingStream.track.title,
+                        outgoingSampleRate: cf.outgoingSampleRate,
+                        incomingSampleRate: cf.incomingStream.format.sampleRate,
+                        activeHALSampleRate: activeHAL.sampleRate,
+                        activeHALFormat: "\(currentHALFormat)",
+                        outcome: "aborted",
+                        crossfadeSkipReason: "interruptedBySeekOrDeviceChange",
+                        plannedFadeSec: cf.plannedFadeSeconds,
+                        scheduledFadeSec: cf.scheduledFadeSeconds,
+                        actualFadeSec: Double(cf.mixer.framesMixed) / max(1.0, activeHAL.sampleRate),
+                        decodedRemainingA: cf.decodedRemainingAAtStart,
+                        preopenReadyTime: cf.preopenReadyTime,
+                        preopenLeadTimeSec: cf.preopenLeadTimeSec,
+                        totalFadeFrames: cf.mixer.totalFadeFrames,
+                        actualFramesMixed: cf.mixer.framesMixed,
+                        outgoingEarlyEOF: cf.outgoingEOF,
+                        incomingFIFODepletionCount: cf.incomingFIFODepletionCount,
+                        ringBufferUnderrunCount: halOutput.ioProcUnderrunCount &- cf.ringUnderrunAtStart,
+                        outgoingPeak: abortStats.outgoingPeak,
+                        outgoingRMS: abortStats.outgoingRMS,
+                        incomingPeak: abortStats.incomingPeak,
+                        incomingRMS: abortStats.incomingRMS,
+                        mixedPeak: abortStats.mixedPeak,
+                        mixedRMS: abortStats.mixedRMS
+                    )
+                    recordTransitionDiagnostics(abortDiag, persistIfEnabled: liveCrossfadeCfg.enabled)
                     cf.incomingFIFO.clear()
                     adoptedActiveStream = cf.incomingStream
                     activeTrack = cf.incomingStream.track
@@ -1278,7 +1466,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                                 sourceRate: preMeta.format.sampleRate,
                                 deviceSupportedRates: device.supportedSampleRates,
                                 autoSampleRate: profile.autoSampleRate,
-                                currentDeviceRate: deviceManager.currentNominalSampleRate(device.id),
+                                currentDeviceRate: currentNominalSampleRate(for: device),
                                 isDoP: preMeta.useDoP
                             )
                             let incomingSwVol: Float = useHardwareOrFixedVol ? 1.0 : liveVol
@@ -1315,14 +1503,33 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                                 incomingChannels: preMeta.format.channels,
                                 requiresHALReconfigureAfterFade: requiresHALSwitch
                             )
+                            if case .gapless(let skipReason) = decision {
+                                if skipDiagTrackID != upcoming.id {
+                                    skipDiagTrackID = upcoming.id
+                                    skipDiagReason = skipReason.rawValue
+                                    skipDiagRemainingA = decodedRemainingA
+                                    skipDiagIncomingRate = preMeta.format.sampleRate
+                                    skipDiagUnderrunAtMark = halOutput.ioProcUnderrunCount
+                                }
+                            }
                             if let plannedFade = decision.activeDurationSeconds,
                                decodedRemainingA <= plannedFade,
-                               let incomingStream = preopenSlot.takeIfMatching(upcoming.id) {
+                               let taken = preopenSlot.takeWithTimingIfMatching(upcoming.id) {
+                                let incomingStream = taken.stream
+                                let entryTime = CFAbsoluteTimeGetCurrent()
+                                let leadTime = taken.readyTimestamp.map { max(0.0, entryTime - $0) }
                                 let actualFadeSec = min(plannedFade, decodedRemainingA)
                                 let totalFadeFrames = max(1, Int((actualFadeSec * activeHAL.sampleRate).rounded()))
                                 let session = ActiveCrossfadeSession(
+                                    outgoingTrack: activeTrack,
+                                    outgoingSampleRate: stream.format.sampleRate,
                                     incomingStream: incomingStream,
-                                    fadeDurationSeconds: actualFadeSec,
+                                    plannedFadeSeconds: plannedFade,
+                                    scheduledFadeSeconds: actualFadeSec,
+                                    decodedRemainingAAtStart: decodedRemainingA,
+                                    preopenReadyTime: taken.openDurationSec,
+                                    preopenLeadTimeSec: leadTime,
+                                    ringUnderrunAtStart: halOutput.ioProcUnderrunCount,
                                     totalFadeFrames: totalFadeFrames,
                                     outputChannels: stream.format.channels,
                                     outputFormat: currentHALFormat,
@@ -1469,6 +1676,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     }
 
                     let poppedB = cf.incomingFIFO.popFrames(framesToMix, into: &cf.incomingPopBuf)
+                    if poppedB < framesToMix {
+                        cf.incomingFIFODepletionCount += 1
+                    }
                     let mixedBytes = cf.mixer.mixFrames(
                         outgoingData: outData,
                         outgoingFormat: outFmt,
@@ -1520,6 +1730,37 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
                     // Complete crossfade cleanly & promote Track B into primary Bit-Perfect / DSP playback!
                     if cf.mixer.isComplete || (cf.outgoingEOF && cf.incomingEOF) {
+                        let doneStats = cf.mixer.levelStats
+                        let doneDiag = CrossfadeTransitionDiagnostics(
+                            outgoingTrackID: cf.outgoingTrack.id,
+                            outgoingTitle: cf.outgoingTrack.title,
+                            incomingTrackID: cf.incomingStream.track.id,
+                            incomingTitle: cf.incomingStream.track.title,
+                            outgoingSampleRate: cf.outgoingSampleRate,
+                            incomingSampleRate: cf.incomingStream.format.sampleRate,
+                            activeHALSampleRate: activeHAL.sampleRate,
+                            activeHALFormat: "\(currentHALFormat)",
+                            outcome: "crossfade",
+                            crossfadeSkipReason: nil,
+                            plannedFadeSec: cf.plannedFadeSeconds,
+                            scheduledFadeSec: cf.scheduledFadeSeconds,
+                            actualFadeSec: Double(cf.mixer.framesMixed) / max(1.0, activeHAL.sampleRate),
+                            decodedRemainingA: cf.decodedRemainingAAtStart,
+                            preopenReadyTime: cf.preopenReadyTime,
+                            preopenLeadTimeSec: cf.preopenLeadTimeSec,
+                            totalFadeFrames: cf.mixer.totalFadeFrames,
+                            actualFramesMixed: cf.mixer.framesMixed,
+                            outgoingEarlyEOF: cf.outgoingEOF,
+                            incomingFIFODepletionCount: cf.incomingFIFODepletionCount,
+                            ringBufferUnderrunCount: halOutput.ioProcUnderrunCount &- cf.ringUnderrunAtStart,
+                            outgoingPeak: doneStats.outgoingPeak,
+                            outgoingRMS: doneStats.outgoingRMS,
+                            incomingPeak: doneStats.incomingPeak,
+                            incomingRMS: doneStats.incomingRMS,
+                            mixedPeak: doneStats.mixedPeak,
+                            mixedRMS: doneStats.mixedRMS
+                        )
+                        recordTransitionDiagnostics(doneDiag, persistIfEnabled: liveCrossfadeCfg.enabled)
                         while !cf.incomingFIFO.isEmpty && !isCancelled(generation) {
                             let rem = min(chunkFrames, cf.incomingFIFO.availableFrames)
                             let got = cf.incomingFIFO.popFrames(rem, into: &cf.incomingPopBuf)
@@ -1752,6 +1993,57 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             stateLock.unlock()
 
             if let nextTrack {
+                stateLock.lock()
+                let cfCfgAtEOF = _crossfadeConfig
+                stateLock.unlock()
+                if cfCfgAtEOF.enabled {
+                    let timing = preopenSlot.currentTiming(matching: nextTrack.id)
+                    let reason: String
+                    if stream.useDoP {
+                        reason = CrossfadeSkipReason.dsdDoPProtected.rawValue
+                    } else if skipDiagTrackID == nextTrack.id, let recorded = skipDiagReason {
+                        reason = recorded
+                    } else if preopenSlot.peekReadyMetadata(matching: nextTrack.id) == nil {
+                        reason = "preopenNotReady"
+                    } else if stream.format.durationSeconds < CrossfadePlanner.minimumTrackDurationSeconds {
+                        reason = CrossfadeSkipReason.trackTooShort.rawValue
+                    } else {
+                        reason = "gaplessFallback"
+                    }
+                    let underrunBase = (skipDiagTrackID == nextTrack.id) ? skipDiagUnderrunAtMark : trackUnderrunBaseline
+                    let gaplessDiag = CrossfadeTransitionDiagnostics(
+                        outgoingTrackID: activeTrack.id,
+                        outgoingTitle: activeTrack.title,
+                        incomingTrackID: nextTrack.id,
+                        incomingTitle: nextTrack.title,
+                        outgoingSampleRate: stream.format.sampleRate,
+                        incomingSampleRate: skipDiagTrackID == nextTrack.id ? skipDiagIncomingRate : 0,
+                        activeHALSampleRate: activeHAL.sampleRate,
+                        activeHALFormat: "\(currentHALFormat)",
+                        outcome: "gapless",
+                        crossfadeSkipReason: reason,
+                        plannedFadeSec: cfCfgAtEOF.clampedDuration,
+                        scheduledFadeSec: 0.0,
+                        actualFadeSec: 0.0,
+                        decodedRemainingA: skipDiagTrackID == nextTrack.id
+                            ? skipDiagRemainingA
+                            : max(0.0, stream.format.durationSeconds - rawDecodedSeconds(stream: stream)),
+                        preopenReadyTime: timing.openDurationSec,
+                        preopenLeadTimeSec: timing.readyTimestamp.map { max(0.0, CFAbsoluteTimeGetCurrent() - $0) },
+                        totalFadeFrames: 0,
+                        actualFramesMixed: 0,
+                        outgoingEarlyEOF: false,
+                        incomingFIFODepletionCount: 0,
+                        ringBufferUnderrunCount: halOutput.ioProcUnderrunCount &- underrunBase,
+                        outgoingPeak: 0.0,
+                        outgoingRMS: 0.0,
+                        incomingPeak: 0.0,
+                        incomingRMS: 0.0,
+                        mixedPeak: 0.0,
+                        mixedRMS: 0.0
+                    )
+                    recordTransitionDiagnostics(gaplessDiag, persistIfEnabled: true)
+                }
                 onTrackFinished?(finishedTrackId, true, nextTrack.id)
                 activeTrack = nextTrack
                 continue

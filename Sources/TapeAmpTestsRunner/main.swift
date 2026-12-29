@@ -1088,6 +1088,18 @@ func runV2Tests() async {
         try testP0HearingSafetyHALRingResetAlignmentAndDownsampleGuard()
     }
 
+    await runTest("Crossfade E2E Real Engine -> HAL Capture (440Hz L / 880Hz R, 20s+20s, 48kHz, 4s Fade, Envelope, Continuity & Diagnostics)") {
+        try await testCrossfadeE2ERealEngineHALCaptureAndDiagnostics()
+    }
+
+    if let diagTrackA = ProcessInfo.processInfo.environment["TAPEAMP_DIAG_TRACK_A"],
+       let diagTrackB = ProcessInfo.processInfo.environment["TAPEAMP_DIAG_TRACK_B"],
+       !diagTrackA.isEmpty, !diagTrackB.isEmpty {
+        await runTest("Real-Track Transition Diagnostics Capture (Env-Driven Silent HAL)") {
+            try await runRealTrackTransitionDiagnosticProbe(trackAPath: diagTrackA, trackBPath: diagTrackB)
+        }
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -5008,6 +5020,414 @@ func testP0HearingSafetyHALRingResetAlignmentAndDownsampleGuard() throws {
     try assertTrue(engineSrc.contains("if isContinuingInGeneration && !wantPausedNow && halOutput.isHardwareRunning"), "TapeAmpAudioEngine must drain outgoing tail cleanly before gapless/crossfade HAL format switch")
     try assertTrue(engineSrc.contains("if skipWriteAfterLiveRateSwitch"), "TapeAmpAudioEngine must discard stale pre-switch chunk after mid-track HAL sample-rate switch")
     try assertTrue(engineSrc.contains("let alignStride = max(1, stream.format.channels * currentHALFormat.bytesPerSample)"), "writeToRingBuffer must align byte writes to whole frames")
+}
+
+func makeFloat32StereoSineWAV(
+    at path: String,
+    sampleRate: Int,
+    durationSeconds: Double,
+    leftFreqHz: Double,
+    leftAmplitude: Double,
+    rightFreqHz: Double,
+    rightAmplitude: Double
+) throws {
+    let channels = 2
+    let frames = Int((Double(sampleRate) * durationSeconds).rounded())
+    let dataBytes = frames * channels * 4
+    var data = Data(capacity: 44 + dataBytes)
+    func appendLE32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+    func appendLE16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+    data.append(contentsOf: "RIFF".utf8); appendLE32(UInt32(36 + dataBytes))
+    data.append(contentsOf: "WAVEfmt ".utf8)
+    appendLE32(16)                         // fmt chunk size
+    appendLE16(3)                          // wFormatTag = 3 (IEEE_FLOAT)
+    appendLE16(UInt16(channels))
+    appendLE32(UInt32(sampleRate))
+    appendLE32(UInt32(sampleRate * channels * 4))
+    appendLE16(UInt16(channels * 4))
+    appendLE16(32)                         // 32-bit float
+    data.append(contentsOf: "data".utf8); appendLE32(UInt32(dataBytes))
+
+    var pcm = [Float](repeating: 0.0, count: frames * channels)
+    let twoPiOverSR = 2.0 * Double.pi / Double(sampleRate)
+    for i in 0..<frames {
+        let t = Double(i) * twoPiOverSR
+        pcm[i * 2] = leftAmplitude > 0 ? Float(sin(leftFreqHz * t) * leftAmplitude) : 0.0
+        pcm[i * 2 + 1] = rightAmplitude > 0 ? Float(sin(rightFreqHz * t) * rightAmplitude) : 0.0
+    }
+    pcm.withUnsafeBufferPointer { buf in
+        data.append(UnsafeBufferPointer(start: UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self), count: dataBytes))
+    }
+    try data.write(to: URL(fileURLWithPath: path))
+}
+
+func testCrossfadeE2ERealEngineHALCaptureAndDiagnostics() async throws {
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_cf_e2e_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let sampleRate = 48_000
+    let trackSec = 20.0
+    let fadeSec = 4.0
+    let amp = 0.5
+    let freqA = 440.0
+    let freqB = 880.0
+
+    let pathA = tmpDir.appendingPathComponent("trackA_440L_48k_20s.wav").path
+    let pathB = tmpDir.appendingPathComponent("trackB_880R_48k_20s.wav").path
+    try makeFloat32StereoSineWAV(
+        at: pathA, sampleRate: sampleRate, durationSeconds: trackSec,
+        leftFreqHz: freqA, leftAmplitude: amp, rightFreqHz: 0, rightAmplitude: 0
+    )
+    try makeFloat32StereoSineWAV(
+        at: pathB, sampleRate: sampleRate, durationSeconds: trackSec,
+        leftFreqHz: 0, leftAmplitude: 0, rightFreqHz: freqB, rightAmplitude: amp
+    )
+
+    let dspCfg = DSPConfiguration(
+        isPureDirectBypass: true,
+        peqEnabled: false,
+        headphoneEQEnabled: false,
+        replayGainMode: .off,
+        upsampleMode: .autoOnly,
+        processingPrecision: .float64
+    )
+    let cfCfg = CrossfadeConfiguration(
+        enabled: true,
+        durationSeconds: fadeSec,
+        skipConsecutiveAlbumTracks: false,
+        protectCueSheetSeamless: true
+    )
+
+    let engine = TapeAmpAudioEngine(dspConfig: dspCfg)
+    engine.persistTransitionDiagnosticsToLog = false
+    engine.updateCrossfadeConfig(cfCfg)
+
+    let captureLock = NSLock()
+    var capturedSamples: [Float] = []
+    capturedSamples.reserveCapacity(Int((2 * trackSec - fadeSec) * Double(sampleRate)) * 2 + 16384)
+    var capturedDiags: [CrossfadeTransitionDiagnostics] = []
+    let finishedSem = DispatchSemaphore(value: 0)
+    var finishedTrackEvents: [(String, Bool, String?)] = []
+
+    engine.enableVirtualCaptureForTesting(
+        CoreAudioHALOutput.VirtualCaptureConfig(
+            fixedSampleRate: 0,
+            channels: 2,
+            blockFrames: 512,
+            callbackIntervalMicroseconds: 1000,
+            physicalIsFloat: true,
+            physicalBitsPerChannel: 32
+        ),
+        supportedSampleRates: [44100, 48000, 88200, 96000],
+        autoSampleRate: true
+    ) { block in
+        captureLock.lock()
+        capturedSamples.append(contentsOf: block)
+        captureLock.unlock()
+    }
+    defer { engine.disableVirtualCaptureForTesting() }
+
+    engine.onTransitionDiagnostics = { diag in
+        captureLock.lock()
+        capturedDiags.append(diag)
+        captureLock.unlock()
+    }
+    engine.onTrackFinished = { finishedID, continued, nextID in
+        captureLock.lock()
+        finishedTrackEvents.append((finishedID, continued, nextID))
+        captureLock.unlock()
+        if !continued {
+            finishedSem.signal()
+        }
+    }
+
+    let descA = PlayableTrackDescriptor(
+        id: "e2e-track-a",
+        title: "Sine 440Hz Left",
+        artist: "TestBench",
+        album: "Album A",
+        trackNumber: 1,
+        localFilePath: pathA
+    )
+    let descB = PlayableTrackDescriptor(
+        id: "e2e-track-b",
+        title: "Sine 880Hz Right",
+        artist: "TestBench",
+        album: "Album B",
+        trackNumber: 1,
+        localFilePath: pathB
+    )
+
+    engine.setNextGaplessTrack(descB)
+    engine.play(track: descA)
+
+    let waitResult = finishedSem.wait(timeout: .now() + 20.0)
+    try assertEqual(waitResult, .success, "E2E 20s+20s virtual HAL playback must finish cleanly within 20s")
+    engine.disableVirtualCaptureForTesting()
+
+    let samples = captureLock.withLock { capturedSamples }
+    let diags = captureLock.withLock { capturedDiags }
+    let events = captureLock.withLock { finishedTrackEvents }
+
+    try assertEqual(diags.count, 1, "Exactly 1 transition diagnostic record expected")
+    let diag = diags[0]
+    try assertEqual(diag.outcome, "crossfade", "Transition must execute crossfade")
+    try assertTrue(diag.crossfadeSkipReason == nil, "crossfadeSkipReason must be nil")
+    try assertEqual(diag.outgoingEarlyEOF, false, "outgoingEarlyEOF must be false")
+    try assertEqual(diag.incomingFIFODepletionCount, 0, "incomingFIFODepletionCount must be 0")
+    try assertEqual(diag.ringBufferUnderrunCount, 0, "ringBufferUnderrunCount must be 0 during transition")
+    try assertTrue(diag.preopenReadyTime != nil, "preopenReadyTime must be captured")
+    try assertEqual(events.count, 2, "Expected 2 onTrackFinished events (crossfade handoff + Track B EOF)")
+
+    let totalFrames = samples.count / 2
+    let expectedTotalFrames = Int((trackSec + trackSec - fadeSec) * Double(sampleRate)) // 1,728,000
+    let fadeStartFrame = Int((trackSec - fadeSec) * Double(sampleRate))                // 768,000
+    let fadeFrames = diag.actualFramesMixed
+    let fadeEndFrame = fadeStartFrame + fadeFrames
+
+    try assertEqual(diag.totalFadeFrames, Int(fadeSec * Double(sampleRate)), "totalFadeFrames must equal 192,000")
+    try assertEqual(diag.actualFramesMixed, Int(fadeSec * Double(sampleRate)), "actualFramesMixed must equal 192,000")
+    try assertEqual(totalFrames, expectedTotalFrames, "Captured HAL frames must equal exact 1,728,000 (36.0s @ 48kHz)")
+
+    // Full sample-by-sample residual & phase-continuity verification across ALL 1,728,000 frames!
+    let twoPiOverSR = 2.0 * Double.pi / Double(sampleRate)
+    var maxErrPhase1 = 0.0
+    var maxErrEntryWindow = 0.0
+    var maxErrPhase2 = 0.0
+    var maxErrExitWindow = 0.0
+    var maxErrPhase3 = 0.0
+    var maxPowerErr = 0.0
+
+    for f in 0..<totalFrames {
+        let capL = Double(samples[f * 2])
+        let capR = Double(samples[f * 2 + 1])
+        let idealL: Double
+        let idealR: Double
+        if f < fadeStartFrame {
+            idealL = sin(freqA * Double(f) * twoPiOverSR) * amp
+            idealR = 0.0
+        } else if f < fadeEndFrame {
+            let off = f - fadeStartFrame
+            let p = Double(off) / Double(fadeFrames)
+            let (gA, gB) = CrossfadeCurve.equalPowerGains(progress: p)
+            idealL = sin(freqA * Double(f) * twoPiOverSR) * amp * gA
+            idealR = sin(freqB * Double(off) * twoPiOverSR) * amp * gB
+        } else {
+            let off = f - fadeStartFrame
+            idealL = 0.0
+            idealR = sin(freqB * Double(off) * twoPiOverSR) * amp
+        }
+        let err = max(abs(capL - idealL), abs(capR - idealR))
+        if f < fadeStartFrame {
+            if err > maxErrPhase1 { maxErrPhase1 = err }
+        } else if f < fadeEndFrame {
+            if err > maxErrPhase2 { maxErrPhase2 = err }
+        } else {
+            if err > maxErrPhase3 { maxErrPhase3 = err }
+        }
+        if abs(f - fadeStartFrame) <= 2048 && err > maxErrEntryWindow { maxErrEntryWindow = err }
+        if abs(f - fadeEndFrame) <= 2048 && err > maxErrExitWindow { maxErrExitWindow = err }
+    }
+
+    // Measure coherent & local-window RMS envelopes at the 9 reference checkpoints (0.0s .. 4.0s)
+    func localWindowAmplitude(channel: Int, centerFrame: Int, halfWin: Int = 240) -> Double {
+        let lo = max(0, centerFrame - halfWin)
+        let hi = min(totalFrames, centerFrame + halfWin)
+        guard hi > lo else { return 0 }
+        var sumSq = 0.0
+        for f in lo..<hi {
+            let v = Double(samples[f * 2 + channel])
+            sumSq += v * v
+        }
+        return sqrt(sumSq / Double(hi - lo)) * sqrt(2.0)
+    }
+
+    func coherentGainAt(offset: Int, isIncoming: Bool) -> Double {
+        // Pick nearest sample within ±20 frames where |sin(phi)| >= 0.5 for high-SNR single-sample gain readout
+        let freq = isIncoming ? freqB : freqA
+        let ch = isIncoming ? 1 : 0
+        for delta in 0...30 {
+            let idxOffset = min(fadeFrames - 1, max(0, offset + delta))
+            let globalF = fadeStartFrame + idxOffset
+            let phaseFrame = isIncoming ? idxOffset : globalF
+            let ref = sin(freq * Double(phaseFrame) * twoPiOverSR) * amp
+            if abs(ref) >= 0.25 {
+                return Double(samples[globalF * 2 + ch]) / ref
+            }
+        }
+        return 0.0
+    }
+
+    print("     📊 [E2E Real Engine -> HAL Capture] 440Hz(L)/880Hz(R) 20s+20s @ 48kHz, 4.0s Crossfade:")
+    print(String(format: "        TotalFrames=%d (expected %d) | MaxErr P1=%.2e Entry=%.2e P2=%.2e Exit=%.2e P3=%.2e",
+                 totalFrames, expectedTotalFrames, maxErrPhase1, maxErrEntryWindow, maxErrPhase2, maxErrExitWindow, maxErrPhase3))
+    print("        RelTime |   p   | Theo_AmpA  Meas_AmpA(coh)  Meas_AmpA(rms) | Theo_AmpB  Meas_AmpB(coh)  Meas_AmpB(rms) | gA^2+gB^2")
+    for step in 0...8 {
+        let p = Double(step) / 8.0
+        let relT = p * fadeSec
+        let off = min(fadeFrames - 1, Int((relT * Double(sampleRate)).rounded()))
+        let globalF = fadeStartFrame + (step == 8 ? fadeFrames : off)
+        let (theoGA, theoGB) = CrossfadeCurve.equalPowerGains(progress: p)
+        let measGA: Double
+        let measGB: Double
+        if step == 8 {
+            // Exact Phase 3 entry frame
+            measGA = abs(Double(samples[globalF * 2])) / amp
+            let refB = sin(freqB * Double(fadeFrames + 5) * twoPiOverSR) * amp
+            measGB = Double(samples[(fadeEndFrame + 5) * 2 + 1]) / refB
+        } else {
+            measGA = coherentGainAt(offset: off, isIncoming: false)
+            measGB = coherentGainAt(offset: off, isIncoming: true)
+        }
+        let rmsAmpA = localWindowAmplitude(channel: 0, centerFrame: min(totalFrames - 1, globalF))
+        let rmsAmpB = localWindowAmplitude(channel: 1, centerFrame: min(totalFrames - 1, globalF))
+        let pwr = measGA * measGA + measGB * measGB
+        maxPowerErr = max(maxPowerErr, abs(pwr - 1.0))
+        print(String(format: "        %5.1fs  | %.3f |  %.6f      %.6f        %.6f    |  %.6f      %.6f        %.6f    | %.6f",
+                     relT, p, theoGA * amp, measGA * amp, rmsAmpA, theoGB * amp, measGB * amp, rmsAmpB, pwr))
+    }
+
+    let jsonEnc = JSONEncoder()
+    jsonEnc.outputFormatting = [.sortedKeys]
+    let diagJSON = String(data: try jsonEnc.encode(diag), encoding: .utf8) ?? "{}"
+    print("        Diagnostics JSON: \(diagJSON)")
+
+    try assertTrue(maxErrPhase1 < 1e-5, "Phase 1 sample residual must be < 1e-5, got \(maxErrPhase1)")
+    try assertTrue(maxErrEntryWindow < 1e-5, "Crossfade entry boundary residual must be < 1e-5, got \(maxErrEntryWindow)")
+    try assertTrue(maxErrPhase2 < 1e-4, "Phase 2 crossfade sample residual must be < 1e-4, got \(maxErrPhase2)")
+    try assertTrue(maxErrExitWindow < 1e-5, "Crossfade exit/promotion boundary residual must be < 1e-5 (0 dropped/duplicated frames!), got \(maxErrExitWindow)")
+    try assertTrue(maxErrPhase3 < 1e-5, "Phase 3 sample residual must be < 1e-5, got \(maxErrPhase3)")
+    try assertTrue(maxPowerErr < 1e-3, "Equal-power sum gA^2+gB^2 error must be < 1e-3, got \(maxPowerErr)")
+    try assertTrue(abs(diag.outgoingPeak - 0.5) < 1e-4 && abs(diag.incomingPeak - 0.5) < 1e-4 && abs(diag.mixedPeak - 0.5) < 1e-4, "Peaks must all equal 0.5")
+    try assertTrue(abs(diag.outgoingRMS - 0.25) < 1e-3 && abs(diag.incomingRMS - 0.25) < 1e-3 && abs(diag.mixedRMS - 0.25) < 1e-3, "Equal-power stereo RMS must remain constant 0.25 across A, B, and Mixed")
+
+    // Verify async background JSONL logger persists cleanly off the RT thread
+    let logURL = tmpDir.appendingPathComponent("crossfade_transitions.jsonl")
+    CrossfadeDiagnosticsLogger.shared.appendAsync(diag, to: logURL)
+    for _ in 0..<50 {
+        if FileManager.default.fileExists(atPath: logURL.path) { break }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    let rawLine = try String(contentsOf: logURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    let decodedDiag = try JSONDecoder().decode(CrossfadeTransitionDiagnostics.self, from: Data(rawLine.utf8))
+    try assertEqual(decodedDiag, diag, "Logged JSONL transition diagnostic must round-trip identically")
+
+    // Verify zero logging / file I/O inside real-time CoreAudio `ioProcCallback`
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let halSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/CoreAudioHALOutput.swift"), encoding: .utf8)
+    guard let ioStart = halSrc.range(of: "private static let ioProcCallback: AudioDeviceIOProc") else {
+        throw TestFailure(message: "Could not locate ioProcCallback")
+    }
+    let ioBody = String(halSrc[ioStart.lowerBound...])
+    try assertTrue(!ioBody.contains("print(") && !ioBody.contains("NSLog(") && !ioBody.contains("FileHandle") && !ioBody.contains("CrossfadeDiagnosticsLogger"),
+                   "Real-time CoreAudio ioProcCallback must NEVER perform logging or file I/O")
+    try assertTrue(ioBody.contains("pd_ring_record_io_underrun("), "ioProcCallback must record underruns via lock-free atomic counter")
+}
+
+func runRealTrackTransitionDiagnosticProbe(trackAPath: String, trackBPath: String) async throws {
+    let env = ProcessInfo.processInfo.environment
+    let fixedHALRate = Double(env["TAPEAMP_DIAG_FIXED_HAL_RATE"] ?? "0") ?? 0
+    let autoSR = (env["TAPEAMP_DIAG_AUTO_SR"] ?? "1") != "0"
+    let fadeSec = Double(env["TAPEAMP_DIAG_FADE_SEC"] ?? "4.0") ?? 4.0
+
+    let metaA = NativeTagReaderWriter.readLocal(path: trackAPath, includeArtwork: false)
+    let metaB = NativeTagReaderWriter.readLocal(path: trackBPath, includeArtwork: false)
+    var infoA = PDStreamInfo()
+    var infoB = PDStreamInfo()
+    _ = pd_probe_file(trackAPath, &infoA)
+    _ = pd_probe_file(trackBPath, &infoB)
+
+    let durA = infoA.duration_seconds > 0 ? infoA.duration_seconds : metaA.duration
+    let startAtA = max(0.0, durA - 18.0)
+
+    let dspCfg = DSPConfiguration(
+        isPureDirectBypass: true,
+        peqEnabled: false,
+        headphoneEQEnabled: false,
+        replayGainMode: .off,
+        upsampleMode: .autoOnly,
+        processingPrecision: .float64
+    )
+    let cfCfg = CrossfadeConfiguration(
+        enabled: true,
+        durationSeconds: fadeSec,
+        skipConsecutiveAlbumTracks: false,
+        protectCueSheetSeamless: true
+    )
+
+    let engine = TapeAmpAudioEngine(dspConfig: dspCfg)
+    engine.persistTransitionDiagnosticsToLog = false
+    engine.updateCrossfadeConfig(cfCfg)
+
+    let lock = NSLock()
+    var diags: [CrossfadeTransitionDiagnostics] = []
+    var totalCapturedSamples = 0
+    let diagReadySem = DispatchSemaphore(value: 0)
+
+    let supportedRates: [Double] = fixedHALRate > 0 ? [fixedHALRate] : [44100, 48000, 88200, 96000]
+    engine.enableVirtualCaptureForTesting(
+        CoreAudioHALOutput.VirtualCaptureConfig(
+            fixedSampleRate: fixedHALRate,
+            channels: 2,
+            blockFrames: 512,
+            callbackIntervalMicroseconds: 1000,
+            physicalIsFloat: true,
+            physicalBitsPerChannel: 32
+        ),
+        supportedSampleRates: supportedRates,
+        autoSampleRate: autoSR
+    ) { block in
+        lock.lock()
+        totalCapturedSamples += block.count
+        lock.unlock()
+    }
+    defer { engine.disableVirtualCaptureForTesting() }
+
+    engine.onTransitionDiagnostics = { diag in
+        lock.lock()
+        diags.append(diag)
+        lock.unlock()
+        diagReadySem.signal()
+    }
+
+    let descA = PlayableTrackDescriptor(
+        id: "real-a",
+        title: metaA.title.isEmpty ? URL(fileURLWithPath: trackAPath).lastPathComponent : metaA.title,
+        artist: metaA.artist,
+        album: metaA.album,
+        trackNumber: metaA.trackNumber,
+        localFilePath: trackAPath
+    )
+    let descB = PlayableTrackDescriptor(
+        id: "real-b",
+        title: metaB.title.isEmpty ? URL(fileURLWithPath: trackBPath).lastPathComponent : metaB.title,
+        artist: metaB.artist,
+        album: metaB.album,
+        trackNumber: metaB.trackNumber,
+        localFilePath: trackBPath
+    )
+
+    engine.setNextGaplessTrack(descB)
+    engine.play(track: descA, startAtSeconds: startAtA)
+
+    let res = diagReadySem.wait(timeout: .now() + 25.0)
+    // Allow ~250ms for Track B post-transition playback to run cleanly before stopping
+    try await Task.sleep(nanoseconds: 250_000_000)
+    engine.disableVirtualCaptureForTesting()
+
+    try assertEqual(res, .success, "Expected transition diagnostic within 25s for real track pair")
+    let capturedDiags = lock.withLock { diags }
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    print(String(format: "     🎵 Real-Track Probe: A=\"%@\" (%dHz/%dbit, dur=%.2fs, start=%.2fs) -> B=\"%@\" (%dHz/%dbit, dur=%.2fs)",
+                 descA.title, infoA.sample_rate, infoA.bits_per_sample, durA, startAtA,
+                 descB.title, infoB.sample_rate, infoB.bits_per_sample, infoB.duration_seconds))
+    for d in capturedDiags {
+        if let json = String(data: try enc.encode(d), encoding: .utf8) {
+            print(json)
+        }
+    }
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).
