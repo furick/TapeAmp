@@ -181,17 +181,40 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         pd_ring_io_callback_count(rtContext.ringBuffer)
     }
 
+    /// Hard hearing-safety sanitizer for all floating-point PCM outputs entering CoreAudio HAL.
+    /// Neutralizes NaN / ±Inf to silence (0.0) and clamps finite samples strictly within [-1.0, 1.0].
+    @inline(__always)
+    public static func sanitizeOutputFloat(_ value: Float) -> Float {
+        value.isFinite ? max(-1.0, min(1.0, value)) : 0.0
+    }
+
+    @inline(__always)
+    public static func sanitizeOutputDouble(_ value: Double) -> Double {
+        value.isFinite ? max(-1.0, min(1.0, value)) : 0.0
+    }
+
+    /// Writes whole PCM frames into the lock-free ring buffer (strictly aligned to `inputChannels * inputFormat.bytesPerSample`)
+    /// so partial frames can never corrupt multi-byte float/integer alignment across buffer wrap or pause interrupts.
     @discardableResult
     public func writePCM(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
+        let frameStride = max(1, rtContext.inputChannels * rtContext.inputFormat.bytesPerSample)
         return data.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return pd_ring_write(rtContext.ringBuffer, ptr, data.count)
+            return pd_ring_write_aligned(rtContext.ringBuffer, ptr, data.count, frameStride)
         }
     }
 
+    /// Flushes queued ring-buffer audio without ever racing a live CoreAudio IOProc consumer.
+    /// Uses a lock-free monotonic drop cursor while IOProc is active, and a hard zero-reset when stopped.
     public func flushRingBuffer() {
-        pd_ring_reset(rtContext.ringBuffer)
+        controlLock.lock()
+        if isRunning {
+            pd_ring_flush_lockfree(rtContext.ringBuffer)
+        } else {
+            pd_ring_reset(rtContext.ringBuffer)
+        }
+        controlLock.unlock()
     }
 
     /// Atomically switches the ring buffer input PCM format (e.g. .s16 <-> .f32 when toggling Pure Direct / EQ mid-track)
@@ -287,6 +310,12 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         // 4. Read the actual active output ASBD that CoreAudio IOProc will hand us
         let asbd = readStreamVirtualOrPhysicalFormat(devID: devID, preferPhysical: integerModeActive)
         let actualRate = deviceManager.currentNominalSampleRate(devID)
+
+        // CRITICAL HEARING-SAFETY INVARIANT: Always purge the lock-free ring buffer while IOProc is stopped
+        // BEFORE updating `inputFormat` / `inputChannels`! Leaving even 4 bytes of a prior `.s16`/`.s32`
+        // track in the ring when switching to `.f64` (16 bytes/frame) misaligns every subsequent Double
+        // and blasts ±Infinity / ±1e300 full-scale digital noise straight into CoreAudio!
+        pd_ring_reset(rtContext.ringBuffer)
 
         rtContext.inputFormat = inputFormat
         rtContext.inputChannels = max(1, channels)
@@ -573,7 +602,9 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         let bytesNeeded = framesRequested * inFrameStride
         guard bytesNeeded <= ctx.scratchCapacityBytes else { return noErr }
 
-        let bytesRead = pd_ring_read(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded)
+        // Atomically acknowledge any pending lock-free flush AND read strictly whole frames (`k * inFrameStride`)
+        // so `read_pos` never drifts out of frame alignment and never underflows against `write_pos`.
+        let bytesRead = pd_ring_read_aligned(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded, inFrameStride)
         let framesRead = bytesRead / inFrameStride
         guard framesRead > 0 else { return noErr }
 
@@ -602,9 +633,14 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
             }
         }
 
-        // Fast path: Interleaved Float32 -> Interleaved Float32
+        // Fast path: Interleaved Float32 -> Interleaved Float32 (with unconditional hearing-safety NaN/Inf/[-1, 1] clamp!)
         if !ctx.physicalIsNonInterleaved && ctx.physicalIsFloat && ctx.inputFormat == .f32 && inChannels == outChannels {
-            memcpy(firstBuf.mData!, ctx.scratchPtr, framesRead * inFrameStride)
+            let src = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
+            let dst = firstBuf.mData!.assumingMemoryBound(to: Float.self)
+            let total = framesRead * inChannels
+            for i in 0..<total {
+                dst[i] = CoreAudioHALOutput.sanitizeOutputFloat(src[i])
+            }
             return noErr
         }
 
@@ -625,10 +661,10 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         sample = Float(p[idx]) * (1.0 / 2147483648.0)
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
-                        sample = p[idx]
+                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
                     case .f64:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
-                        sample = Float(p[idx])
+                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx]))
                     }
 
                     if ctx.physicalIsNonInterleaved {
@@ -650,11 +686,13 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         val32 = p[idx]
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
-                        let clamped = max(-1.0, min(0.9999999, p[idx]))
+                        let safe = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
+                        let clamped = max(-1.0, min(0.9999999, safe))
                         val32 = Int32(clamped * 2147483647.0)
                     case .f64:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
-                        let clamped = max(-1.0, min(0.9999999995, p[idx]))
+                        let safe = CoreAudioHALOutput.sanitizeOutputDouble(p[idx])
+                        let clamped = max(-1.0, min(0.9999999995, safe))
                         val32 = Int32((clamped * 2_147_483_647.0).rounded(.toNearestOrEven))
                     }
 

@@ -753,6 +753,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             }
 
             // Explicit user track switch: flush any residual PCM & DSP filter state from the previous track
+            let isContinuingInGeneration = !isFirstTrackInGeneration
             if isFirstTrackInGeneration {
                 isFirstTrackInGeneration = false
                 halOutput.flushRingBuffer()
@@ -817,10 +818,11 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     halOutput.pauseHardware()
                 }
             } else {
-                // When promoted out of a crossfade into a different native sample rate or bit-depth/channel count
-                // (e.g. 44.1kHz -> 96kHz on Auto-SR USB DAC), let the short ~0.25s mixed tail finish playing
-                // smoothly before switching CoreAudio HAL hardware configuration.
-                if wasAdoptedFromCrossfade && !wantPausedNow {
+                // When continuing from a previous track (gapless or crossfade) into a different native sample rate
+                // or bit-depth/format/channel count (e.g., 44.1kHz .s16 -> 192kHz->96kHz .f64), let the short ~0.25s
+                // tail of the outgoing track finish draining cleanly before `configureAndStart` resets the ring buffer
+                // and switches CoreAudio HAL format (eliminating both clipped endings and cross-format blast!).
+                if isContinuingInGeneration && !wantPausedNow && halOutput.isHardwareRunning {
                     stateLock.lock()
                     let pendingJump = (seekTargetSeconds != nil) || deviceSwitchRequested || hardwareRecoveryRequested
                     stateLock.unlock()
@@ -837,6 +839,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                         }
                     }
                 }
+                dspPipeline.reset()
                 do {
                     activeHAL = try halOutput.configureAndStart(
                         device: device,
@@ -1164,6 +1167,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
                 if let targetSec = pendingSeek {
                     performSeek(stream: stream, seconds: targetSec)
+                    halOutput.flushRingBuffer()
                     dspPipeline.reset()
                     ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
                     emitStatus(
@@ -1227,18 +1231,23 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     continue
                 }
 
-                // Helper to write mixed/processed bytes into lock-free ring buffer with stall watchdog.
+                // Helper to write whole aligned frames into lock-free ring buffer with stall watchdog.
                 func writeToRingBuffer(_ bytes: Data) {
+                    let alignStride = max(1, stream.format.channels * currentHALFormat.bytesPerSample)
+                    let alignedTotal = (bytes.count / alignStride) * alignStride
+                    guard alignedTotal > 0 else { return }
                     var offset = 0
-                    while offset < bytes.count && !isCancelled(generation) {
+                    while offset < alignedTotal && !isCancelled(generation) {
                         stateLock.lock()
                         let interruptWrite = pausedFlag || hardwareRecoveryRequested || deviceSwitchRequested || (seekTargetSeconds != nil)
                         stateLock.unlock()
                         if interruptWrite { break }
-                        let slice = offset == 0 ? bytes : bytes.subdata(in: offset..<bytes.count)
+                        let slice = (offset == 0 && alignedTotal == bytes.count)
+                            ? bytes
+                            : bytes.subdata(in: offset..<alignedTotal)
                         let written = halOutput.writePCM(slice)
                         offset += written
-                        if offset < bytes.count {
+                        if offset < alignedTotal {
                             let wNow = CFAbsoluteTimeGetCurrent()
                             if case .rebuildHardware = ioWatchdog.evaluate(
                                 now: wNow,
@@ -1586,6 +1595,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 // Refresh live HAL sample rate & signalPath whenever DSP config changes mid-track
+                var skipWriteAfterLiveRateSwitch = false
                 if liveDSPConfig != lastSignalPathDSPConfig {
                     lastSignalPathDSPConfig = liveDSPConfig
                     let desiredLiveRate = dspPipeline.targetSampleRate(
@@ -1604,6 +1614,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                     if abs(Double(desiredLiveRate) - activeHAL.sampleRate) >= 1.0 {
                         let targetFmt: AudioSampleFormat = liveBitExact ? stream.format.sampleFormat : preferredNonBypassFormat
+                        halOutput.flushRingBuffer()
                         dspPipeline.reset()
                         if let updatedHAL = try? halOutput.configureAndStart(
                             device: device,
@@ -1615,6 +1626,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                         ) {
                             activeHAL = updatedHAL
                             currentHALFormat = updatedHAL.inputFormat
+                            skipWriteAfterLiveRateSwitch = true
                         }
                     }
                     signalPath = buildSignalPath(
@@ -1628,6 +1640,11 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                         isFullPreload: stream.preloadedPCM != nil,
                         softwareVol: liveSwVol
                     )
+                }
+
+                // Never write a chunk rendered for the old sample rate/format into a freshly reconfigured HAL ring buffer!
+                if skipWriteAfterLiveRateSwitch {
+                    continue
                 }
 
                 // Read-only tap for VU / FFT meters (zero mutation of output buffer!)

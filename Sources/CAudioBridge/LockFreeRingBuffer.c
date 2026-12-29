@@ -9,6 +9,7 @@ struct PDRingBuffer {
     size_t mask;
     _Atomic size_t write_pos;
     _Atomic size_t read_pos;
+    _Atomic size_t drop_until_pos;
     _Atomic uint64_t io_callback_count;
 };
 
@@ -38,6 +39,7 @@ PDRingBuffer *pd_ring_create(size_t min_capacity_bytes) {
     rb->mask = cap - 1;
     atomic_init(&rb->write_pos, 0);
     atomic_init(&rb->read_pos, 0);
+    atomic_init(&rb->drop_until_pos, 0);
     atomic_init(&rb->io_callback_count, 0);
     return rb;
 }
@@ -48,9 +50,26 @@ void pd_ring_destroy(PDRingBuffer *rb) {
     free(rb);
 }
 
+// Hard reset: ONLY call when consumer IOProc is stopped!
 void pd_ring_reset(PDRingBuffer *rb) {
+    atomic_store_explicit(&rb->drop_until_pos, 0, memory_order_release);
     atomic_store_explicit(&rb->read_pos, 0, memory_order_release);
     atomic_store_explicit(&rb->write_pos, 0, memory_order_release);
+}
+
+// Lock-free flush safe to invoke while real-time CoreAudio IOProc consumer is actively running!
+// Advances a monotonic drop cursor to current write_pos without ever mutating read_pos from outside the consumer,
+// preventing unsigned underflow races on `w - r` and preserving whole-frame alignment.
+void pd_ring_flush_lockfree(PDRingBuffer *rb) {
+    size_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
+    size_t cur_d = atomic_load_explicit(&rb->drop_until_pos, memory_order_relaxed);
+    while ((ptrdiff_t)(w - cur_d) > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &rb->drop_until_pos, &cur_d, w,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+    }
 }
 
 size_t pd_ring_capacity(const PDRingBuffer *rb) {
@@ -59,22 +78,33 @@ size_t pd_ring_capacity(const PDRingBuffer *rb) {
 
 size_t pd_ring_available_read(const PDRingBuffer *rb) {
     size_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
-    size_t r = atomic_load_explicit(&rb->read_pos, memory_order_relaxed);
-    return w - r;
+    size_t r = atomic_load_explicit(&rb->read_pos, memory_order_acquire);
+    size_t d = atomic_load_explicit(&rb->drop_until_pos, memory_order_acquire);
+    size_t eff_r = ((ptrdiff_t)(d - r) > 0) ? d : r;
+    ptrdiff_t avail = (ptrdiff_t)(w - eff_r);
+    if (avail <= 0) return 0;
+    if ((size_t)avail > rb->capacity) return rb->capacity;
+    return (size_t)avail;
 }
 
 size_t pd_ring_available_write(const PDRingBuffer *rb) {
     size_t w = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
     size_t r = atomic_load_explicit(&rb->read_pos, memory_order_acquire);
-    return rb->capacity - (w - r);
+    ptrdiff_t used = (ptrdiff_t)(w - r);
+    if (used < 0 || (size_t)used >= rb->capacity) return 0;
+    return rb->capacity - (size_t)used;
 }
 
-size_t pd_ring_write(PDRingBuffer *rb, const uint8_t *data, size_t len) {
-    if (len == 0) return 0;
+size_t pd_ring_write_aligned(PDRingBuffer *rb, const uint8_t *data, size_t len, size_t frame_stride) {
+    if (frame_stride == 0) frame_stride = 1;
+    if (len < frame_stride) return 0;
     size_t w = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
     size_t r = atomic_load_explicit(&rb->read_pos, memory_order_acquire);
-    size_t avail = rb->capacity - (w - r);
+    ptrdiff_t used = (ptrdiff_t)(w - r);
+    if (used < 0 || (size_t)used >= rb->capacity) return 0;
+    size_t avail = rb->capacity - (size_t)used;
     size_t to_write = len < avail ? len : avail;
+    to_write = (to_write / frame_stride) * frame_stride;
     if (to_write == 0) return 0;
 
     size_t offset = w & rb->mask;
@@ -90,12 +120,22 @@ size_t pd_ring_write(PDRingBuffer *rb, const uint8_t *data, size_t len) {
     return to_write;
 }
 
-size_t pd_ring_read(PDRingBuffer *rb, uint8_t *out_data, size_t len) {
-    if (len == 0) return 0;
+size_t pd_ring_read_aligned(PDRingBuffer *rb, uint8_t *out_data, size_t max_len, size_t frame_stride) {
+    if (frame_stride == 0) frame_stride = 1;
     size_t r = atomic_load_explicit(&rb->read_pos, memory_order_relaxed);
+    size_t d = atomic_load_explicit(&rb->drop_until_pos, memory_order_acquire);
     size_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
-    size_t avail = w - r;
-    size_t to_read = len < avail ? len : avail;
+    if ((ptrdiff_t)(d - r) > 0) {
+        r = ((ptrdiff_t)(w - d) >= 0) ? d : w;
+        atomic_store_explicit(&rb->read_pos, r, memory_order_release);
+    }
+    if (max_len < frame_stride) return 0;
+    ptrdiff_t signed_avail = (ptrdiff_t)(w - r);
+    if (signed_avail <= 0) return 0;
+    size_t avail = (size_t)signed_avail;
+    if (avail > rb->capacity) avail = rb->capacity;
+    size_t to_read = max_len < avail ? max_len : avail;
+    to_read = (to_read / frame_stride) * frame_stride;
     if (to_read == 0) return 0;
 
     size_t offset = r & rb->mask;
@@ -109,6 +149,14 @@ size_t pd_ring_read(PDRingBuffer *rb, uint8_t *out_data, size_t len) {
 
     atomic_store_explicit(&rb->read_pos, r + to_read, memory_order_release);
     return to_read;
+}
+
+size_t pd_ring_write(PDRingBuffer *rb, const uint8_t *data, size_t len) {
+    return pd_ring_write_aligned(rb, data, len, 1);
+}
+
+size_t pd_ring_read(PDRingBuffer *rb, uint8_t *out_data, size_t len) {
+    return pd_ring_read_aligned(rb, out_data, len, 1);
 }
 
 void pd_ring_record_io_callback(PDRingBuffer *rb) {

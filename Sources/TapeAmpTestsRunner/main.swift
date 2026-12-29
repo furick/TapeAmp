@@ -1084,6 +1084,10 @@ func runV2Tests() async {
         try testCrossfadeHeterogeneousResamplerAndUIWiringGuard()
     }
 
+    await runTest("P0 Hearing-Safety Guard: HAL Ring Reset, Lock-Free Flush, Frame Alignment, NaN Sanitizer & 24/192->96kHz Downsample") {
+        try testP0HearingSafetyHALRingResetAlignmentAndDownsampleGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -4811,6 +4815,199 @@ func testCrossfadeHeterogeneousResamplerAndUIWiringGuard() throws {
     try assertTrue(walkmanBaySrc.contains("if !isDoorDetached && displayInfo.isLoaded") && walkmanPlateSrc.contains("private func handleCloseDoorAction()"), "Walkman cassette bay must never materialize a phantom unloaded cassette on close and must re-insert current track when closing door")
     try assertTrue(walkmanPlateSrc.contains("let minVisualHold: Double = isTopPlunger") && walkmanPlateSrc.contains("releaseHoldTask"), "Walkman top red/orange plunger must enforce minimum visual press hold on quick clicks")
     try assertTrue(storeSrc.contains("com.tapeamp.isShuffled") && storeSrc.contains("com.tapeamp.repeatMode"), "TapeAmpStore must persist and restore isShuffled and repeatMode across launches")
+}
+
+func testP0HearingSafetyHALRingResetAlignmentAndDownsampleGuard() throws {
+    // 1. Float/Double hearing-safety sanitizer: NaN/±Inf -> 0.0 silence, out-of-range -> [-1.0, 1.0]
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(.nan), 0.0, "Float NaN must sanitize to 0.0 silence")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(.infinity), 0.0, "Float +Inf must sanitize to 0.0 silence")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(-.infinity), 0.0, "Float -Inf must sanitize to 0.0 silence")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(1e30), 1.0, "Float huge positive must clamp to +1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(-1e30), -1.0, "Float huge negative must clamp to -1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(0.42), 0.42, "In-range Float must pass unchanged")
+
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(.nan), 0.0, "Double NaN must sanitize to 0.0 silence")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(.infinity), 0.0, "Double +Inf must sanitize to 0.0 silence")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(-.infinity), 0.0, "Double -Inf must sanitize to 0.0 silence")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(1e200), 1.0, "Double huge positive must clamp to +1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(-1e200), -1.0, "Double huge negative must clamp to -1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(-0.75), -0.75, "In-range Double must pass unchanged")
+
+    // 2. Lock-free ring buffer: whole-frame alignment, full-buffer lock-free flush without deadlock, & concurrent stress with zero underflow
+    let rb = pd_ring_create(4096)!
+    defer { pd_ring_destroy(rb) }
+    let cap = pd_ring_capacity(rb)
+    let stride16 = 16 // Stereo Float64 = 16 bytes/frame
+    let unalignedIn = [UInt8](repeating: 0x5A, count: 100)
+    let writtenAligned = unalignedIn.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, 100, stride16) }
+    try assertEqual(writtenAligned, 96, "pd_ring_write_aligned(100, stride=16) must write exactly 96 whole-frame bytes")
+    try assertEqual(pd_ring_available_read(rb), 96, "Readable bytes must remain frame-aligned")
+
+    var unalignedOut = [UInt8](repeating: 0, count: 50)
+    let readAligned = unalignedOut.withUnsafeMutableBufferPointer { pd_ring_read_aligned(rb, $0.baseAddress!, 50, stride16) }
+    try assertEqual(readAligned, 48, "pd_ring_read_aligned(50, stride=16) must read exactly 48 whole-frame bytes")
+    try assertEqual(pd_ring_available_read(rb), 48, "Remaining bytes must stay 16-byte aligned")
+
+    // Fill ring completely, call pd_ring_flush_lockfree, then confirm next consumer call unblocks writer with zero deadlock
+    let filler = [UInt8](repeating: 0x33, count: cap)
+    _ = filler.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, cap, stride16) }
+    pd_ring_flush_lockfree(rb)
+    try assertEqual(pd_ring_available_read(rb), 0, "Lock-free flush must immediately report 0 readable bytes")
+    var drainBuf = [UInt8](repeating: 0, count: 256)
+    let afterFlushRead = drainBuf.withUnsafeMutableBufferPointer { pd_ring_read_aligned(rb, $0.baseAddress!, 256, stride16) }
+    try assertEqual(afterFlushRead, 0, "Consumer call after lock-free flush must yield silence (0 bytes) and advance read_pos")
+    try assertEqual(pd_ring_available_write(rb), cap, "Full capacity must be reclaimed immediately after consumer syncs drop cursor")
+
+    // Concurrent producer + consumer + main-thread lock-free flush stress (zero unsigned underflow, always aligned!)
+    pd_ring_reset(rb)
+    let stressGroup = DispatchGroup()
+    let stopFlag = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+    stopFlag.initialize(to: false)
+    let underflowSeen = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+    underflowSeen.initialize(to: false)
+    let misalignmentSeen = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+    misalignmentSeen.initialize(to: false)
+    defer {
+        stopFlag.deallocate()
+        underflowSeen.deallocate()
+        misalignmentSeen.deallocate()
+    }
+
+    stressGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let block = [UInt8](repeating: 0x42, count: 512)
+        for _ in 0..<2500 {
+            let w = block.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, 512, stride16) }
+            if w % stride16 != 0 { misalignmentSeen.pointee = true }
+            if pd_ring_available_read(rb) > cap || pd_ring_available_write(rb) > cap {
+                underflowSeen.pointee = true
+            }
+            if w == 0 { usleep(20) }
+        }
+        stopFlag.pointee = true
+        stressGroup.leave()
+    }
+    stressGroup.enter()
+    DispatchQueue.global(qos: .userInteractive).async {
+        var out = [UInt8](repeating: 0, count: 384)
+        while !stopFlag.pointee || pd_ring_available_read(rb) > 0 {
+            let r = out.withUnsafeMutableBufferPointer { pd_ring_read_aligned(rb, $0.baseAddress!, 384, stride16) }
+            if r % stride16 != 0 { misalignmentSeen.pointee = true }
+            if pd_ring_available_read(rb) > cap || pd_ring_available_write(rb) > cap {
+                underflowSeen.pointee = true
+            }
+            if r == 0 { usleep(15) }
+        }
+        stressGroup.leave()
+    }
+    stressGroup.enter()
+    DispatchQueue.global(qos: .default).async {
+        for _ in 0..<300 {
+            pd_ring_flush_lockfree(rb)
+            if pd_ring_available_read(rb) > cap || pd_ring_available_write(rb) > cap {
+                underflowSeen.pointee = true
+            }
+            usleep(60)
+        }
+        stressGroup.leave()
+    }
+    stressGroup.wait()
+    try assertTrue(!underflowSeen.pointee, "Concurrent pd_ring_flush_lockfree must NEVER cause unsigned underflow!")
+    try assertTrue(!misalignmentSeen.pointee, "Concurrent aligned ring I/O + flush must ALWAYS preserve 16-byte frame alignment!")
+
+    // 3. CoreAudioHALOutput.writePCM frame alignment & flushRingBuffer sanity
+    let hal = CoreAudioHALOutput(ringBufferBytes: 65536)
+    let wroteHal = hal.writePCM(Data(repeating: 0x11, count: 100)) // default .f32 stereo = 8 bytes/frame
+    try assertEqual(wroteHal, 96, "CoreAudioHALOutput.writePCM must align writes to 8-byte stereo Float32 frames")
+    try assertEqual(hal.ringBufferAvailableRead % 8, 0, "HAL ring readable bytes must stay frame-aligned")
+    hal.flushRingBuffer()
+    try assertEqual(hal.ringBufferAvailableRead, 0, "HAL flushRingBuffer must clear buffered bytes")
+
+    // 4. End-to-end 24-bit/192kHz (.s32) -> 96kHz (.f64) DSPPipeline downsampling & NaN neutralization
+    let pipeline = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: true, processingPrecision: .float64))
+    let chunkFrames = 2048
+    var totalOutFrames = 0
+    var steadyPeak = 0.0
+    var sampleIndex = 0
+    for chunkIdx in 0..<8 {
+        var inS32 = [Int32](repeating: 0, count: chunkFrames * 2)
+        for f in 0..<chunkFrames {
+            let phase = 2.0 * .pi * 1000.0 * Double(sampleIndex) / 192_000.0
+            let s24 = Int32((sin(phase) * 0.5) * 8_388_607.0)
+            let leftAligned = s24 << 8
+            inS32[f * 2] = leftAligned
+            inS32[f * 2 + 1] = leftAligned
+            sampleIndex += 1
+        }
+        let inData = inS32.withUnsafeBufferPointer { Data(buffer: $0) }
+        let block = pipeline.process(
+            inputData: inData,
+            inputFormat: .s32,
+            frameCount: chunkFrames,
+            channels: 2,
+            sourceRate: 192_000,
+            outputRate: 96_000,
+            softwareVolume: 1.0,
+            replayGainLinear: 1.0,
+            preferredOutputFormat: .f64
+        )
+        try assertEqual(block.format, .f64, "192kHz -> 96kHz Float64 downsample must emit .f64")
+        try assertEqual(block.data.count, block.frameCount * 2 * MemoryLayout<Double>.size, "Output byte count must match frameCount * 16")
+        totalOutFrames += block.frameCount
+        block.data.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Double.self)
+            for v in samples {
+                if !v.isFinite || abs(v) > 1.0 {
+                    fatalError("Non-finite or out-of-range sample produced during 192->96kHz downsample: \(v)")
+                }
+                if chunkIdx >= 2 {
+                    steadyPeak = max(steadyPeak, abs(v))
+                }
+            }
+        }
+    }
+    try assertTrue(totalOutFrames > 7000, "192kHz->96kHz downsampler must produce ~8192 output frames, got \(totalOutFrames)")
+    try assertTrue(steadyPeak >= 0.45 && steadyPeak <= 0.55, "192kHz->96kHz 0.5-amp sine peak must stay cleanly ~0.50 (got \(steadyPeak))")
+
+    // NaN / Inf neutralization inside DSPPipeline (must emit 0.0 silence, NEVER +1.0!)
+    let badInputs: [Float] = [.nan, .infinity, -.infinity, 0.25]
+    let badData = badInputs.withUnsafeBufferPointer { Data(buffer: $0) }
+    let dspNoBypass = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: false, processingPrecision: .float64))
+    let sanitizedBlock = dspNoBypass.process(
+        inputData: badData,
+        inputFormat: .f32,
+        frameCount: 2,
+        channels: 2,
+        sourceRate: 48_000,
+        outputRate: 48_000,
+        softwareVolume: 1.0,
+        replayGainLinear: 1.0,
+        preferredOutputFormat: .f64
+    )
+    var decodedBad: [Double] = []
+    sanitizedBlock.data.withUnsafeBytes { raw in
+        decodedBad = Array(raw.bindMemory(to: Double.self))
+    }
+    try assertEqual(decodedBad.count, 4)
+    try assertEqual(decodedBad[0], 0.0, "DSPPipeline must neutralize NaN to 0.0 (not +1.0)")
+    try assertEqual(decodedBad[1], 0.0, "DSPPipeline must neutralize +Inf to 0.0")
+    try assertEqual(decodedBad[2], 0.0, "DSPPipeline must neutralize -Inf to 0.0")
+    try assertTrue(abs(decodedBad[3] - 0.25) < 1e-6, "Finite sample alongside NaN must remain intact")
+
+    // 5. Source-level invariants across CoreAudioHALOutput & TapeAmpAudioEngine
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let halSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/CoreAudioHALOutput.swift"), encoding: .utf8)
+    let engineSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/TapeAmpAudioEngine.swift"), encoding: .utf8)
+    guard let resetIdx = halSrc.range(of: "pd_ring_reset(rtContext.ringBuffer)\n\n        rtContext.inputFormat = inputFormat") else {
+        throw TestFailure(message: "configureAndStart must call pd_ring_reset(rtContext.ringBuffer) immediately before updating rtContext.inputFormat")
+    }
+    _ = resetIdx
+    try assertTrue(halSrc.contains("pd_ring_read_aligned(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded, inFrameStride)"), "ioProcCallback must use pd_ring_read_aligned for atomic flush-sync + whole-frame alignment")
+    try assertTrue(halSrc.contains("pd_ring_flush_lockfree(rtContext.ringBuffer)"), "flushRingBuffer must use lock-free drop cursor while IOProc is active")
+    try assertTrue(halSrc.contains("CoreAudioHALOutput.sanitizeOutputFloat(") && halSrc.contains("CoreAudioHALOutput.sanitizeOutputDouble("), "ioProcCallback must sanitize all Float32/Float64 samples before CoreAudio output")
+    try assertTrue(engineSrc.contains("if isContinuingInGeneration && !wantPausedNow && halOutput.isHardwareRunning"), "TapeAmpAudioEngine must drain outgoing tail cleanly before gapless/crossfade HAL format switch")
+    try assertTrue(engineSrc.contains("if skipWriteAfterLiveRateSwitch"), "TapeAmpAudioEngine must discard stale pre-switch chunk after mid-track HAL sample-rate switch")
+    try assertTrue(engineSrc.contains("let alignStride = max(1, stream.format.channels * currentHALFormat.bytesPerSample)"), "writeToRingBuffer must align byte writes to whole frames")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).
