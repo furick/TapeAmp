@@ -1084,6 +1084,10 @@ func runV2Tests() async {
         try testUXStabilityAndPureGaplessBranchGuard()
     }
 
+    await runTest("Library Scrollbar Virtualization (10k Tracks), Fast Sidebar Tab Caching & Full-Row Advanced Audio Disclosure Guard") {
+        try testLibraryVirtualizationSidebarPerfAndDisclosureGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -3972,10 +3976,14 @@ func testPhase2CassetteRackWalkmanPlatesAndFollowupBugsGuard() throws {
         try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
     }
 
-    // 1. Follow-up Bug B: A-Z section rows MUST use globally unique section.startIndex..<(section.startIndex + count) IDs (never colliding 0..<count!)
+    // 1. Follow-up Bug B: A-Z section rows MUST use globally unique section.startIndex-based IDs (never colliding 0..<count!)
     let browserSrc = try readSource("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift")
+    let sortIdxSrc = try readSource("Sources/TapeAmpLibrary/LibrarySortIndex.swift")
     try assertTrue(!browserSrc.contains("ForEach(section.items.indices, id: \\.self)"), "A-Z TrackListTableView must NOT use colliding local 0..<count section indices as ForEach IDs")
-    try assertTrue(browserSrc.contains("ForEach(section.startIndex..<(section.startIndex + section.items.count), id: \\.self)"), "A-Z TrackListTableView must use globally unique section.startIndex range IDs")
+    try assertTrue(
+        browserSrc.contains("ForEach(visibleSlice.entries)") && sortIdxSrc.contains("let globalIdx = sec.startIndex + localIdx"),
+        "A-Z TrackListTableView must render globally unique section.startIndex-based VirtualTrackWindowLayout entries"
+    )
 
     // 2. Follow-up Bug A: Companion Queue must auto-scroll to active playing track on queueIndex/track change & return from Library
     let lyricsSrc = try readSource("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift")
@@ -4863,6 +4871,121 @@ func testUXStabilityAndPureGaplessBranchGuard() throws {
     ] {
         try assertTrue(!src.contains("crossfadeConfig") && !src.contains("TrackTransitionMode") && !src.contains("CrossfadeConfiguration") && !src.contains("rt_fade_"),
                        "Pure gapless branch file \(name) must not contain Crossfade / Sequential Fade symbols")
+    }
+}
+
+func testLibraryVirtualizationSidebarPerfAndDisclosureGuard() throws {
+    // 1. VirtualTrackWindowLayout: 10,000-track flat list height conservation, bounded O(visible) row count & hysteresis
+    let flat = VirtualTrackWindowLayout(trackCount: 10_000, compact: false)
+    try assertEqual(flat.totalContentHeight, 10_000 * VirtualTrackWindowLayout.rowPitch, "Flat total height must equal 10,000 * rowPitch")
+
+    let viewportH: CGFloat = 800
+    for probeY in [CGFloat(0), CGFloat(125_000), CGFloat(259_999), flat.totalContentHeight - viewportH] {
+        let s = flat.slice(visibleMinY: probeY, visibleMaxY: probeY + viewportH, overscanRows: 12)
+        try assertTrue(s.entries.count <= 45, "Virtualized slice must stay strictly O(visible) <= 45 rows at y=\(probeY), got \(s.entries.count)")
+        let renderedH = CGFloat(s.entries.count) * VirtualTrackWindowLayout.rowPitch
+        let sumH = s.topSpacerHeight + renderedH + s.bottomSpacerHeight
+        try assertTrue(abs(sumH - flat.totalContentHeight) < 0.001, "Exact height conservation violated at y=\(probeY): \(sumH) != \(flat.totalContentHeight)")
+        let uniqueIDs = Set(s.entries.map(\.id))
+        try assertEqual(uniqueIDs.count, s.entries.count, "All virtualized entries must have unique IDs")
+    }
+    let bottomSlice = flat.slice(visibleMinY: flat.totalContentHeight - viewportH, visibleMaxY: flat.totalContentHeight, overscanRows: 12)
+    if case .track(let lastIdx, _) = bottomSlice.entries.last {
+        try assertEqual(lastIdx, 9_999, "Bottom thumb drag must reach final track index 9,999 exactly")
+    } else {
+        throw TestFailure(message: "Expected final track entry at bottom of 10,000-track list")
+    }
+
+    // Hysteresis guard band: small 3-row scroll inside overscan must NOT trigger SwiftUI refresh; big jump MUST trigger
+    let midY: CGFloat = 200_000
+    let midSlice = flat.slice(visibleMinY: midY, visibleMaxY: midY + viewportH, overscanRows: 12)
+    try assertTrue(!flat.needsRefresh(currentSlice: midSlice, visibleMinY: midY + 156, visibleMaxY: midY + viewportH + 156, marginRows: 4),
+                   "Small 3-row scroll inside overscan must not trigger SwiftUI window rebuild")
+    try assertTrue(flat.needsRefresh(currentSlice: midSlice, visibleMinY: midY + 520, visibleMaxY: midY + viewportH + 520, marginRows: 4),
+                   "10-row scroll approaching overscan edge must trigger window refresh")
+    try assertTrue(flat.needsRefresh(currentSlice: midSlice, visibleMinY: flat.totalContentHeight - viewportH, visibleMaxY: flat.totalContentHeight, marginRows: 4),
+                   "Rapid thumb jump to bottom must immediately trigger window refresh")
+
+    // Filter shrinkage clamp (e.g. searching 10,000 -> 12 rows while scroll offset was 300,000)
+    let shrunk = VirtualTrackWindowLayout(trackCount: 12, compact: false)
+    let shrunkSlice = shrunk.slice(visibleMinY: 300_000, visibleMaxY: 300_800, overscanRows: 12)
+    try assertEqual(shrunkSlice.entries.count, 12, "Shrunk list must clamp overshot offset cleanly and render all 12 rows immediately")
+
+    // 2. VirtualTrackWindowLayout: 27-section A–Z grouped list (10,000 tracks) exact conservation, unique IDs & O(27) letter jump
+    let letters = (0..<26).map { String(UnicodeScalar(65 + $0)!) } + ["#"]
+    var alphaSecs: [(letter: String, startIndex: Int, count: Int)] = []
+    var cursor = 0
+    for (i, letter) in letters.enumerated() {
+        let count = (i == 26) ? (10_000 - cursor) : 370
+        alphaSecs.append((letter, cursor, count))
+        cursor += count
+    }
+    let grouped = VirtualTrackWindowLayout(trackCount: 10_000, alphabetSections: alphaSecs, compact: false)
+    try assertEqual(grouped.sections.count, 27, "Expected 27 A-Z # spans")
+    guard let mY = grouped.yOffset(forLetter: "M") else {
+        throw TestFailure(message: "Expected valid Y offset for section M")
+    }
+    let mSlice = grouped.slice(visibleMinY: mY, visibleMaxY: mY + viewportH, overscanRows: 12)
+    try assertTrue(mSlice.entries.count <= 48, "A-Z virtualized slice must stay O(visible) <= 48 entries, got \(mSlice.entries.count)")
+    var mRenderedH: CGFloat = 0
+    var foundHeaderM = false
+    for e in mSlice.entries {
+        switch e {
+        case .header(let letter, _, let y):
+            mRenderedH += grouped.headerPitch
+            if letter == "M" {
+                try assertTrue(abs(y - mY) < 0.001, "Header M Y position must match yOffset(forLetter: M) exactly")
+                foundHeaderM = true
+            }
+        case .track:
+            mRenderedH += VirtualTrackWindowLayout.rowPitch
+        }
+    }
+    try assertTrue(foundHeaderM, "Jumping to yOffset(forLetter: M) must include section header M")
+    try assertTrue(abs((mSlice.topSpacerHeight + mRenderedH + mSlice.bottomSpacerHeight) - grouped.totalContentHeight) < 0.001,
+                   "A-Z virtualized height conservation must hold to sub-pixel precision")
+    try assertEqual(Set(mSlice.entries.map(\.id)).count, mSlice.entries.count, "All A-Z virtualized entries must have globally unique IDs")
+
+    // 3. Source-level invariants for all 3 UI/perf fixes
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let browserSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/Library/LibraryBrowserViews.swift"), encoding: .utf8)
+    let sessionSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/SkinEngine/Core/LibrarySessionController.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let libWinSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LibraryWindowView.swift"), encoding: .utf8)
+    let settingsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/BatchTagAndSourceWizards.swift"), encoding: .utf8)
+
+    // Bug 1: TrackListTableView uses VirtualTrackWindowLayout (no LazyVStack inside TrackListTableView) + coalesced viewport bridge
+    if let tblStart = browserSrc.range(of: "public struct TrackListTableView: View"),
+       let tblEnd = browserSrc.range(of: "private struct TrackRowContextMenuContent: View", range: tblStart.upperBound..<browserSrc.endIndex) {
+        let tblBlock = String(browserSrc[tblStart.lowerBound..<tblEnd.lowerBound])
+        try assertTrue(!tblBlock.contains("LazyVStack("), "TrackListTableView must replace LazyVStack with O(visible) VirtualTrackWindowLayout")
+        try assertTrue(tblBlock.contains("VirtualTrackWindowLayout(") && tblBlock.contains("visibleSlice.topSpacerHeight"),
+                       "TrackListTableView must render top/bottom virtual spacers + visibleSlice.entries")
+    } else {
+        throw TestFailure(message: "Could not locate TrackListTableView in LibraryBrowserViews.swift")
+    }
+    try assertTrue(browserSrc.contains("viewportDispatchPending") && browserSrc.contains("onViewportChange:"),
+                   "ScrollViewPersistenceBridge must coalesce viewport scroll reports")
+    try assertTrue(browserSrc.contains("let sharedShellImage = CassetteCaseAcrylicTextures.shellImage"),
+                   "AlbumWallView must hoist shared acrylic cassette textures out of per-card body")
+
+    // Bug 2: Fast sidebar switching — keep trackAlphabetIndex warm, cache localFolder/destination tracks, no librarySortRevision poison, no centerContentView transition lag
+    try assertTrue(sessionSrc.contains("cachedTrackAlphabetSig") && sessionSrc.contains("folderTracksCache") && sessionSrc.contains("lastSyncedKey"),
+                   "LibrarySessionController must cache trackAlphabetIndex, folderTracksCache, and O(1) lastSyncedKey")
+    try assertTrue(storeSrc.contains("destinationTracksCache") && storeSrc.contains("destinationTracksRevision"),
+                   "TapeAmpStore must cache destination tracks and advance destinationTracksRevision without poisoning album/artist sort revisions")
+    try assertTrue(libWinSrc.contains("centerContentView\n                                .transaction { $0.animation = nil }"),
+                   "LibraryWindowView must disable implicit transition animation on sidebar destination switches")
+
+    // Bug 3: Full-row clickable Advanced Audio disclosure (zero native macOS tiny-chevron DisclosureGroup)
+    try assertTrue(!settingsSrc.contains("DisclosureGroup("),
+                   "BatchTagAndSourceWizards must replace tiny-chevron macOS DisclosureGroup with full-row clickable header")
+    if let advRange = settingsSrc.range(of: "Text(\"高级音频设置\")") {
+        let surrounding = String(settingsSrc[advRange.lowerBound..<settingsSrc.index(advRange.upperBound, offsetBy: min(700, settingsSrc.distance(from: advRange.upperBound, to: settingsSrc.endIndex)))])
+        try assertTrue(surrounding.contains(".frame(maxWidth: .infinity, alignment: .leading)") && surrounding.contains(".contentShape(Rectangle())"),
+                       "Advanced Audio header must be full-width clickable via maxWidth .infinity + contentShape(Rectangle())")
+    } else {
+        throw TestFailure(message: "Could not locate 高级音频设置 header in BatchTagAndSourceWizards.swift")
     }
 }
 

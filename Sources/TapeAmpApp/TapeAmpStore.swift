@@ -238,10 +238,13 @@ public final class TapeAmpStore: ObservableObject {
     // Unified Library Published State
     @Published public var destination: SidebarDestination = .allTracks {
         didSet {
-            selectedTrackIDs.removeAll()
+            guard oldValue != destination else { return }
+            if !selectedTrackIDs.isEmpty {
+                selectedTrackIDs.removeAll()
+            }
             lastSelectedTrackID = nil
-            showFilterPopover = false
-            showSkinPopover = false
+            if showFilterPopover { showFilterPopover = false }
+            if showSkinPopover { showSkinPopover = false }
         }
     }
     @Published public var searchQuery: String = ""
@@ -256,6 +259,9 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var playHistory: [PlayHistoryEntry] = []
     @Published public var libraryDataRevision: UInt64 = 0
     @Published public var librarySortRevision: UInt64 = 0
+    @Published public private(set) var destinationTracksRevision: UInt64 = 0
+    private var destinationTracksCache: [String: [TrackRecord]] = [:]
+    private var destinationTracksCacheVersion: UInt64 = 0
     @Published public var sortPreferences: PerViewLibrarySortPreferences = PerViewLibrarySortPreferences()
     @Published public private(set) var appliedSortPreferences: PerViewLibrarySortPreferences = PerViewLibrarySortPreferences()
     @Published public private(set) var appliedSortOrder: LibrarySortOrder = .defaultOrder
@@ -1134,6 +1140,7 @@ public final class TapeAmpStore: ObservableObject {
         tracks = []
         allFilteredTracks = []
         lastLoadedTracksKey = ""
+        destinationTracksCache.removeAll()
         albums = []
         artists = []
         playHistory = []
@@ -1519,22 +1526,43 @@ public final class TapeAmpStore: ObservableObject {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = destination
         let trackSort = sortPreferences.tracks
-        // Clicking 专辑 / 艺术家 / 历史播放 does NOT need to query track rows in SQLite!
-        if q.isEmpty && (dest == .albums || dest == .artists || dest == .playHistory) {
-            return
+        // Clicking 专辑 / 艺术家 / 历史播放 / 本地目录 (managed by LibrarySessionController.fetchFolderTracksAsync)
+        // does NOT need a redundant track query in TapeAmpStore!
+        if q.isEmpty {
+            switch dest {
+            case .albums, .artists, .playHistory, .localFolder:
+                return
+            default:
+                break
+            }
         }
         // Clicking 全部歌曲 with empty search instantly uses pre-computed single-pass `allFilteredTracks` (0ms SQLite!)
         if q.isEmpty && dest == .allTracks && !allFilteredTracks.isEmpty {
             let cacheKey = "\(libraryDataVersion)|allTracks|\(trackSort.signature)"
             if force || lastLoadedTracksKey != cacheKey {
                 lastLoadedTracksKey = cacheKey
-                tracks = allFilteredTracks
+                if tracks.count != allFilteredTracks.count
+                    || tracks.first?.id != allFilteredTracks.first?.id
+                    || tracks.last?.id != allFilteredTracks.last?.id {
+                    tracks = allFilteredTracks
+                }
             }
             return
         }
 
+        if destinationTracksCacheVersion != libraryDataVersion {
+            destinationTracksCache.removeAll(keepingCapacity: false)
+            destinationTracksCacheVersion = libraryDataVersion
+        }
+
         let cacheKey = "\(libraryDataVersion)|\(dest)|\(q)|\(libraryFilter.genre ?? "")|\(libraryFilter.sourceScope)|\(libraryFilter.specFilter.rawValue)|\(trackSort.signature)|\(libraryFilter.hideOfflineRemote)"
         if !force && cacheKey == lastLoadedTracksKey && !tracks.isEmpty {
+            return
+        }
+        if !force, let cached = destinationTracksCache[cacheKey] {
+            lastLoadedTracksKey = cacheKey
+            tracks = cached
+            destinationTracksRevision &+= 1
             return
         }
 
@@ -1543,6 +1571,7 @@ public final class TapeAmpStore: ObservableObject {
         let db = self.database
         let filter = self.libraryFilter
         let smartList = self.smartPlaylists
+        let expectedVersion = self.libraryDataVersion
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let loaded: [TrackRecord]
@@ -1575,8 +1604,14 @@ public final class TapeAmpStore: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, self.trackReloadGeneration == gen else { return }
                 self.lastLoadedTracksKey = cacheKey
+                if self.libraryDataVersion == expectedVersion && q.isEmpty {
+                    if self.destinationTracksCache.count >= 6 {
+                        self.destinationTracksCache.removeAll(keepingCapacity: true)
+                    }
+                    self.destinationTracksCache[cacheKey] = loaded
+                }
                 self.tracks = loaded
-                self.librarySortRevision &+= 1
+                self.destinationTracksRevision &+= 1
             }
         }
     }

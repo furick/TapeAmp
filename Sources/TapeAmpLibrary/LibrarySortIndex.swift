@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 // ============================================================================
 // TapeAmpLibrary: Unified CN/EN Pinyin Collation, Acronym Search & Fast Sorter
@@ -846,5 +847,212 @@ public enum LibrarySorter {
             countsByLetter: counts,
             totalCount: offset
         )
+    }
+}
+
+/// Deterministic O(visible-rows) fixed-height virtualization model for large track tables.
+/// Eliminates macOS SwiftUI `LazyVStack` O(N) synchronous materialization beachballs when dragging
+/// the scrollbar thumb rapidly from top to bottom across 4,000–50,000+ tracks:
+/// - Total scrollable height is exact from Frame 0 (`topSpacer + rendered + bottomSpacer == totalContentHeight`)
+/// - Only the visible viewport + overscan window (~32–42 rows) is ever instantiated in SwiftUI
+/// - A–Z section jumps resolve in O(27) exact Y coordinates without `ScrollViewProxy` lazy scanning
+public struct VirtualTrackWindowLayout: Equatable, Sendable {
+    public static let rowHeight: CGFloat = 50
+    public static let rowSpacing: CGFloat = 2
+    public static let rowPitch: CGFloat = rowHeight + rowSpacing
+
+    public struct SectionSpan: Equatable, Sendable {
+        public let letter: String
+        public let count: Int
+        public let startIndex: Int
+        public let startY: CGFloat
+        public let rowsStartY: CGFloat
+        public let endY: CGFloat
+    }
+
+    public enum Entry: Equatable, Identifiable, Sendable {
+        case header(letter: String, count: Int, y: CGFloat)
+        case track(globalIndex: Int, y: CGFloat)
+
+        public var id: String {
+            switch self {
+            case .header(let letter, _, _): return "hdr-\(letter)"
+            case .track(let globalIndex, _): return "trk-\(globalIndex)"
+            }
+        }
+    }
+
+    public struct VisibleSlice: Equatable, Sendable {
+        public let topSpacerHeight: CGFloat
+        public let bottomSpacerHeight: CGFloat
+        public let entries: [Entry]
+        public let renderedMinY: CGFloat
+        public let renderedMaxY: CGFloat
+        public let contentHeight: CGFloat
+    }
+
+    public let trackCount: Int
+    public let headerHeight: CGFloat
+    public let headerPitch: CGFloat
+    public let sections: [SectionSpan]
+    public let totalContentHeight: CGFloat
+
+    public init(
+        trackCount: Int,
+        alphabetSections: [(letter: String, startIndex: Int, count: Int)] = [],
+        compact: Bool = false
+    ) {
+        self.trackCount = max(0, trackCount)
+        let hHeight: CGFloat = compact ? 30 : 34
+        self.headerHeight = hHeight
+        self.headerPitch = hHeight + Self.rowSpacing
+
+        if alphabetSections.isEmpty {
+            self.sections = []
+            self.totalContentHeight = CGFloat(self.trackCount) * Self.rowPitch
+        } else {
+            var spans: [SectionSpan] = []
+            spans.reserveCapacity(alphabetSections.count)
+            var cursorY: CGFloat = 0
+            for sec in alphabetSections where sec.count > 0 {
+                let startY = cursorY
+                let rowsStartY = startY + self.headerPitch
+                let endY = rowsStartY + CGFloat(sec.count) * Self.rowPitch
+                spans.append(SectionSpan(
+                    letter: sec.letter,
+                    count: sec.count,
+                    startIndex: sec.startIndex,
+                    startY: startY,
+                    rowsStartY: rowsStartY,
+                    endY: endY
+                ))
+                cursorY = endY
+            }
+            self.sections = spans
+            self.totalContentHeight = cursorY
+        }
+    }
+
+    public init<Item: Identifiable>(
+        trackCount: Int,
+        alphabetIndex: LibraryAlphabetIndex<Item>?,
+        compact: Bool = false
+    ) {
+        if let alpha = alphabetIndex, !alpha.sections.isEmpty {
+            self.init(
+                trackCount: trackCount,
+                alphabetSections: alpha.sections.map { ($0.letter, $0.startIndex, $0.items.count) },
+                compact: compact
+            )
+        } else {
+            self.init(trackCount: trackCount, alphabetSections: [], compact: compact)
+        }
+    }
+
+    public func yOffset(forLetter letter: String) -> CGFloat? {
+        sections.first(where: { $0.letter == letter })?.startY
+    }
+
+    public func slice(
+        visibleMinY: CGFloat,
+        visibleMaxY: CGFloat,
+        overscanRows: Int = 12
+    ) -> VisibleSlice {
+        guard trackCount > 0, totalContentHeight > 0 else {
+            return VisibleSlice(
+                topSpacerHeight: 0,
+                bottomSpacerHeight: 0,
+                entries: [],
+                renderedMinY: 0,
+                renderedMaxY: 0,
+                contentHeight: 0
+            )
+        }
+
+        let viewportSpan = max(Self.rowPitch, visibleMaxY - visibleMinY)
+        let effectiveMinY = max(0, min(visibleMinY, max(0, totalContentHeight - viewportSpan)))
+        let effectiveMaxY = min(totalContentHeight, effectiveMinY + viewportSpan)
+        let overscanPx = CGFloat(max(0, overscanRows)) * Self.rowPitch
+        let winMinY = max(0, effectiveMinY - overscanPx)
+        let winMaxY = min(totalContentHeight, effectiveMaxY + overscanPx)
+
+        if sections.isEmpty {
+            let firstIdx = max(0, min(trackCount, Int(floor(winMinY / Self.rowPitch))))
+            let lastExclusive = max(firstIdx, min(trackCount, Int(ceil(winMaxY / Self.rowPitch))))
+            var entries: [Entry] = []
+            entries.reserveCapacity(max(0, lastExclusive - firstIdx))
+            for idx in firstIdx..<lastExclusive {
+                entries.append(.track(globalIndex: idx, y: CGFloat(idx) * Self.rowPitch))
+            }
+            let topH = CGFloat(firstIdx) * Self.rowPitch
+            let endY = CGFloat(lastExclusive) * Self.rowPitch
+            let botH = max(0, totalContentHeight - endY)
+            return VisibleSlice(
+                topSpacerHeight: topH,
+                bottomSpacerHeight: botH,
+                entries: entries,
+                renderedMinY: topH,
+                renderedMaxY: endY,
+                contentHeight: totalContentHeight
+            )
+        }
+
+        var entries: [Entry] = []
+        entries.reserveCapacity(48)
+        var firstY: CGFloat? = nil
+        var lastEndY: CGFloat = 0
+
+        for sec in sections {
+            if sec.endY <= winMinY { continue }
+            if sec.startY >= winMaxY { break }
+
+            if sec.rowsStartY > winMinY && sec.startY < winMaxY {
+                if firstY == nil { firstY = sec.startY }
+                entries.append(.header(letter: sec.letter, count: sec.count, y: sec.startY))
+                lastEndY = sec.rowsStartY
+            }
+
+            if sec.endY > winMinY && sec.rowsStartY < winMaxY {
+                let localStart = max(0, Int(floor((winMinY - sec.rowsStartY) / Self.rowPitch)))
+                let localEnd = min(sec.count, Int(ceil((winMaxY - sec.rowsStartY) / Self.rowPitch)))
+                if localStart < localEnd {
+                    for localIdx in localStart..<localEnd {
+                        let globalIdx = sec.startIndex + localIdx
+                        guard globalIdx < trackCount else { break }
+                        let rowY = sec.rowsStartY + CGFloat(localIdx) * Self.rowPitch
+                        if firstY == nil { firstY = rowY }
+                        entries.append(.track(globalIndex: globalIdx, y: rowY))
+                        lastEndY = rowY + Self.rowPitch
+                    }
+                }
+            }
+        }
+
+        let topH = max(0, firstY ?? 0)
+        let botH = firstY == nil ? totalContentHeight : max(0, totalContentHeight - lastEndY)
+        return VisibleSlice(
+            topSpacerHeight: topH,
+            bottomSpacerHeight: botH,
+            entries: entries,
+            renderedMinY: topH,
+            renderedMaxY: firstY == nil ? 0 : lastEndY,
+            contentHeight: totalContentHeight
+        )
+    }
+
+    public func needsRefresh(
+        currentSlice: VisibleSlice,
+        visibleMinY: CGFloat,
+        visibleMaxY: CGFloat,
+        marginRows: Int = 4
+    ) -> Bool {
+        guard trackCount > 0 else { return !currentSlice.entries.isEmpty }
+        let clampedMin = max(0, min(visibleMinY, totalContentHeight))
+        let clampedMax = min(totalContentHeight, max(clampedMin, visibleMaxY))
+        let margin = CGFloat(max(1, marginRows)) * Self.rowPitch
+        let jumpedOutside = (clampedMin < currentSlice.renderedMinY) || (clampedMax > currentSlice.renderedMaxY)
+        let nearTopEdge = (clampedMin > 0.5) && (currentSlice.renderedMinY > 0.5) && (clampedMin < currentSlice.renderedMinY + margin)
+        let nearBottomEdge = (clampedMax < totalContentHeight - 0.5) && (currentSlice.renderedMaxY < totalContentHeight - 0.5) && (clampedMax > currentSlice.renderedMaxY - margin)
+        return jumpedOutside || nearTopEdge || nearBottomEdge
     }
 }

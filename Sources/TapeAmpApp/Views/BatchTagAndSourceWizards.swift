@@ -999,9 +999,33 @@ public struct AudioSettingsAndSignalPathSheet: View {
                         .padding(6)
                     }
 
-                    // 3. Collapsed-by-Default Advanced Audio & Hardware Settings (Restrained, Zero Hype Copy)
-                    DisclosureGroup("高级音频设置", isExpanded: $showAdvancedAudiophile) {
-                        VStack(alignment: .leading, spacing: 12) {
+                    // 3. Collapsed-by-Default Advanced Audio & Hardware Settings (Full-Row Clickable Header, Zero Hype Copy)
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Button(action: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    showAdvancedAudiophile.toggle()
+                                }
+                            }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: showAdvancedAudiophile ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundColor(.secondary)
+                                        .frame(width: 14, height: 14)
+                                    Text("高级音频设置")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if showAdvancedAudiophile {
+                                VStack(alignment: .leading, spacing: 12) {
                             if let dev = activeDevice {
                                 let profBinding = Binding<DeviceAudioProfile>(
                                     get: { store.audioEngine.deviceManager.profile(for: dev) },
@@ -1115,8 +1139,13 @@ public struct AudioSettingsAndSignalPathSheet: View {
                                 }
                             }
                         }
-                        .font(.system(size: 11.5))
-                        .padding(.top, 10)
+                                .font(.system(size: 11.5))
+                                .padding(.top, 10)
+                                .padding(.horizontal, 4)
+                                .padding(.bottom, 4)
+                            }
+                        }
+                        .padding(2)
                     }
                     .padding(12)
                     .background(Color.secondary.opacity(0.06))

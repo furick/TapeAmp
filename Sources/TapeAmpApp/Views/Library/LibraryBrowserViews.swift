@@ -85,7 +85,7 @@ public struct AsyncArtworkView: View {
             }
             // Brief cancellation-aware debounce on RAM-cache misses so rapid scrollbar drags across
             // 6,790+ tracks cancel transient rows before hitting disk/header extraction.
-            try? await Task.sleep(nanoseconds: 25_000_000)
+            try? await Task.sleep(nanoseconds: 45_000_000)
             guard !Task.isCancelled else { return }
             let loaded = await ArtworkCache.shared.loadImage(
                 key: artworkKey,
@@ -114,19 +114,28 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
     public let orderSignature: String
     public var onFallbackScrollToID: ((String) -> Void)? = nil
     public var onViewportWidthChange: ((CGFloat) -> Void)? = nil
+    public var onViewportChange: ((CGFloat, CGFloat) -> Void)? = nil
+    public var jumpTargetOffset: CGFloat? = nil
+    public var jumpRequestToken: UInt64 = 0
 
     public init(
         session: LibrarySessionController?,
         scrollKey: String?,
         orderSignature: String,
         onFallbackScrollToID: ((String) -> Void)? = nil,
-        onViewportWidthChange: ((CGFloat) -> Void)? = nil
+        onViewportWidthChange: ((CGFloat) -> Void)? = nil,
+        onViewportChange: ((CGFloat, CGFloat) -> Void)? = nil,
+        jumpTargetOffset: CGFloat? = nil,
+        jumpRequestToken: UInt64 = 0
     ) {
         self.session = session
         self.scrollKey = scrollKey
         self.orderSignature = orderSignature
         self.onFallbackScrollToID = onFallbackScrollToID
         self.onViewportWidthChange = onViewportWidthChange
+        self.onViewportChange = onViewportChange
+        self.jumpTargetOffset = jumpTargetOffset
+        self.jumpRequestToken = jumpRequestToken
     }
 
     public func makeNSView(context: Context) -> BridgeNSView {
@@ -136,7 +145,10 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
             scrollKey: scrollKey,
             orderSignature: orderSignature,
             onFallbackScrollToID: onFallbackScrollToID,
-            onViewportWidthChange: onViewportWidthChange
+            onViewportWidthChange: onViewportWidthChange,
+            onViewportChange: onViewportChange,
+            jumpTargetOffset: jumpTargetOffset,
+            jumpRequestToken: jumpRequestToken
         )
         return view
     }
@@ -147,7 +159,10 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
             scrollKey: scrollKey,
             orderSignature: orderSignature,
             onFallbackScrollToID: onFallbackScrollToID,
-            onViewportWidthChange: onViewportWidthChange
+            onViewportWidthChange: onViewportWidthChange,
+            onViewportChange: onViewportChange,
+            jumpTargetOffset: jumpTargetOffset,
+            jumpRequestToken: jumpRequestToken
         )
     }
 
@@ -157,6 +172,8 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
         private var orderSignature: String = ""
         private var onFallbackScrollToID: ((String) -> Void)?
         private var onViewportWidthChange: ((CGFloat) -> Void)?
+        private var onViewportChange: ((CGFloat, CGFloat) -> Void)?
+        private var lastJumpToken: UInt64 = 0
 
         private weak var observedScrollView: NSScrollView?
         private var boundsObserver: NSObjectProtocol?
@@ -168,6 +185,9 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
         private var restoredForKeySig: String = ""
         private var restoreGeneration: UInt64 = 0
         private var lastReportedViewportWidth: CGFloat = 0
+        private var lastReportedOffset: CGFloat = -1
+        private var lastReportedHeight: CGFloat = -1
+        private var viewportDispatchPending: Bool = false
 
         public override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -180,7 +200,10 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
             scrollKey: String?,
             orderSignature: String,
             onFallbackScrollToID: ((String) -> Void)?,
-            onViewportWidthChange: ((CGFloat) -> Void)?
+            onViewportWidthChange: ((CGFloat) -> Void)?,
+            onViewportChange: ((CGFloat, CGFloat) -> Void)?,
+            jumpTargetOffset: CGFloat?,
+            jumpRequestToken: UInt64
         ) {
             let keySig = "\(scrollKey ?? "")|\(orderSignature)"
             let changedKeySig = (restoredForKeySig != keySig)
@@ -189,10 +212,20 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
             self.orderSignature = orderSignature
             self.onFallbackScrollToID = onFallbackScrollToID
             self.onViewportWidthChange = onViewportWidthChange
+            self.onViewportChange = onViewportChange
 
             if window != nil {
                 isTearingDown = false
                 attachToEnclosingScrollViewIfNeeded(forceRestoreCheck: changedKeySig)
+                if jumpRequestToken != lastJumpToken {
+                    lastJumpToken = jumpRequestToken
+                    if let target = jumpTargetOffset, let sv = observedScrollView {
+                        restoreGeneration &+= 1
+                        isRestoring = false
+                        Self.scrollToOffsetFromTop(target, in: sv)
+                        scheduleViewportReport()
+                    }
+                }
             }
         }
 
@@ -249,6 +282,7 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
                 ) { [weak self] _ in
                     MainActor.assumeIsolated {
                         self?.reportViewportWidthIfNeeded()
+                        self?.scheduleViewportReport()
                     }
                 }
 
@@ -266,6 +300,7 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
                 }
 
                 reportViewportWidthIfNeeded()
+                scheduleViewportReport()
             }
 
             if changedScrollView || forceRestoreCheck {
@@ -305,8 +340,31 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
         }
 
         @MainActor
+        private func scheduleViewportReport() {
+            guard onViewportChange != nil, !viewportDispatchPending else { return }
+            viewportDispatchPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.viewportDispatchPending = false
+                guard !self.isTearingDown,
+                      let sv = self.observedScrollView,
+                      let callback = self.onViewportChange else { return }
+                let height = sv.contentView.bounds.height
+                guard height > 1 else { return }
+                let offset = Self.currentOffsetFromTop(in: sv)
+                guard abs(offset - self.lastReportedOffset) > 0.5 || abs(height - self.lastReportedHeight) > 0.5 else {
+                    return
+                }
+                self.lastReportedOffset = offset
+                self.lastReportedHeight = height
+                callback(offset, height)
+            }
+        }
+
+        @MainActor
         private func handleBoundsDidChange() {
             reportViewportWidthIfNeeded()
+            scheduleViewportReport()
             captureCurrentOffsetIfValid()
         }
 
@@ -360,12 +418,14 @@ public struct ScrollViewPersistenceBridge: NSViewRepresentable {
                     let current = Self.currentOffsetFromTop(in: sv)
                     if abs(current - targetOffset) > 2 {
                         Self.scrollToOffsetFromTop(targetOffset, in: sv)
+                        self.scheduleViewportReport()
                     }
                 } else if !didTriggerFallback, let fallbackID, let onFallback = self.onFallbackScrollToID {
                     didTriggerFallback = true
                     onFallback(fallbackID)
                 } else if targetOffset > 1 && maxScroll > 1 {
                     Self.scrollToOffsetFromTop(min(targetOffset, maxScroll), in: sv)
+                    self.scheduleViewportReport()
                 }
 
                 if isFinalPass {
@@ -471,6 +531,7 @@ public struct AlbumWallView: View {
     @State private var hudLetter: String? = nil
     @State private var hudDismissTask: Task<Void, Never>? = nil
 
+    @MainActor
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,
@@ -678,6 +739,8 @@ public struct AlbumWallView: View {
         case .cassetteDeck:
             switch store.cassetteRackViewMode {
             case .cases:
+                let sharedShellImage = CassetteCaseAcrylicTextures.shellImage
+                let sharedWearImage = CassetteCaseAcrylicTextures.wearImage
                 ScrollView {
                     let cols = [GridItem(.adaptive(minimum: compact ? 132 : 148, maximum: 178), spacing: 16)]
                     LazyVGrid(columns: cols, spacing: 20) {
@@ -687,6 +750,8 @@ public struct AlbumWallView: View {
                                 album: album,
                                 isLoaded: isLoaded,
                                 palette: palette,
+                                shellImage: sharedShellImage,
+                                wearImage: sharedWearImage,
                                 onPlay: { bus.playAlbum(album, triggerSwap: true) },
                                 onSelect: { openAlbumDetail(album) },
                                 onScrapeAlbum: { scrapeAlbum(album) }
@@ -1103,6 +1168,8 @@ private struct CassetteCaseAlbumCardView: View {
     let album: AlbumSummary
     let isLoaded: Bool
     let palette: SkinPalette
+    var shellImage: NSImage? = CassetteCaseAcrylicTextures.shellImage
+    var wearImage: NSImage? = CassetteCaseAcrylicTextures.wearImage
     let onPlay: () -> Void
     let onSelect: () -> Void
     let onScrapeAlbum: () -> Void
@@ -1358,7 +1425,7 @@ private struct CassetteCaseAlbumCardView: View {
             .clipShape(RoundedRectangle(cornerRadius: max(2, outerCorner - inset), style: .continuous))
 
             // 3. Shared Pre-Composited 3D Polystyrene Acrylic Shell (1 single GPU texture, zero `.blendMode`!)
-            if let shell = CassetteCaseAcrylicTextures.shellImage {
+            if let shell = shellImage {
                 Image(nsImage: shell)
                     .resizable()
                     .interpolation(.high)
@@ -1367,7 +1434,7 @@ private struct CassetteCaseAlbumCardView: View {
             }
 
             // 4. Shared Lived-In Polystyrene Scratches & Shelf Scuffs (zero-copy GPU ±1 matrix flip per album hash!)
-            if let wear = CassetteCaseAcrylicTextures.wearImage {
+            if let wear = wearImage {
                 Image(nsImage: wear)
                     .resizable()
                     .interpolation(.high)
@@ -1415,21 +1482,27 @@ private struct CassetteCaseAlbumCardView: View {
                 )
                 .allowsHitTesting(false)
         )
-        .shadow(
-            color: isLoaded ? palette.accent.opacity(palette.isLight ? 0.34 : 0.50) : .clear,
-            radius: isLoaded ? 7 : 0,
-            x: 0,
-            y: isLoaded ? 1.5 : 0
-        )
-        .shadow(
-            color: Color.black.opacity(
-                palette.isLight
-                    ? (isHovered ? 0.26 : 0.18)
-                    : (isHovered ? 0.58 : 0.42)
-            ),
-            radius: isHovered ? 10.5 : 6.5,
-            x: 1.5,
-            y: isHovered ? 6 : 4
+        // Shadow cast exclusively by opaque RoundedRectangle backing (avoids offscreen alpha-mask rasterization on 900+ cards!)
+        .background(
+            outerShape
+                .fill(Color(hex: "#141820"))
+                .shadow(
+                    color: Color.black.opacity(
+                        palette.isLight
+                            ? (isHovered ? 0.26 : 0.18)
+                            : (isHovered ? 0.58 : 0.42)
+                    ),
+                    radius: isHovered ? 10.5 : 6.5,
+                    x: 1.5,
+                    y: isHovered ? 6 : 4
+                )
+                .shadow(
+                    color: isLoaded ? palette.accent.opacity(palette.isLight ? 0.34 : 0.50) : .clear,
+                    radius: isLoaded ? 7 : 0,
+                    x: 0,
+                    y: isLoaded ? 1.5 : 0
+                )
+                .allowsHitTesting(false)
         )
     }
 }
@@ -1952,6 +2025,7 @@ public struct ArtistBrowserView: View {
     @State private var artistListScrollWidth: CGFloat = 0
     @State private var artistListOuterWidth: CGFloat = 0
 
+    @MainActor
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,
@@ -2922,10 +2996,14 @@ private struct ArtistIndexGridCardView: View {
                             lineWidth: isHovered ? 2.0 : 0.8
                         )
                 )
-                .shadow(
-                    color: .black.opacity(isHovered ? 0.34 : 0.22),
-                    radius: isHovered ? 11 : 6,
-                    y: isHovered ? 5 : 3
+                .background(
+                    Circle()
+                        .fill(palette.cardSurface)
+                        .shadow(
+                            color: .black.opacity(isHovered ? 0.34 : 0.22),
+                            radius: isHovered ? 11 : 6,
+                            y: isHovered ? 5 : 3
+                        )
                 )
 
                 if isHovered {
@@ -3347,6 +3425,7 @@ public struct PlaylistDetailView: View {
     public let palette: SkinPalette
     public var compact: Bool = false
 
+    @MainActor
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,
@@ -3577,7 +3656,14 @@ public struct TrackListTableView: View {
     @State private var hudDismissTask: Task<Void, Never>? = nil
     @State private var scrollContentWidth: CGFloat = 0
     @State private var outerWidth: CGFloat = 0
+    @State private var windowOriginY: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 900
+    @State private var jumpTargetOffset: CGFloat? = nil
+    @State private var jumpRequestToken: UInt64 = 0
 
+    private static let topContentPadding: CGFloat = 6
+
+    @MainActor
     public init(
         store: TapeAmpStore,
         tracks: [TrackRecord],
@@ -3612,20 +3698,31 @@ public struct TrackListTableView: View {
         self.session = session
         self.scrollKey = scrollKey
         self.scrollOrderSignature = scrollOrderSignature
+        let initialOffset: CGFloat = {
+            guard let session,
+                  let scrollKey,
+                  let saved = session.savedScrollAnchor(forKey: scrollKey, orderSignature: scrollOrderSignature),
+                  saved.offsetFromTop > 1 else {
+                return 0
+            }
+            return max(0, CGFloat(saved.offsetFromTop) - Self.topContentPadding)
+        }()
+        self._windowOriginY = State(initialValue: initialOffset)
     }
 
-    private func triggerJump(to requested: String, proxy: ScrollViewProxy, showHUD: Bool) -> Bool {
+    private func triggerJump(to requested: String, layout: VirtualTrackWindowLayout, showHUD: Bool) -> Bool {
         guard let index = alphabetIndex,
               let target = AlphabetScrollAnchor.resolveTargetLetter(
                   requested: requested,
                   availableLetters: index.availableLetters
-              ) else {
+              ),
+              let sectionY = layout.yOffset(forLetter: target) else {
             return false
         }
         activeJumpLetter = target
-        withAnimation(.easeOut(duration: 0.16)) {
-            proxy.scrollTo(AlphabetScrollAnchor.sectionID(target), anchor: .top)
-        }
+        windowOriginY = sectionY
+        jumpTargetOffset = Self.topContentPadding + sectionY
+        jumpRequestToken &+= 1
         if showHUD {
             hudLetter = target
             hudDismissTask?.cancel()
@@ -3642,6 +3739,17 @@ public struct TrackListTableView: View {
 
     public var body: some View {
         let activeAlpha = (alphabetIndex?.sections.isEmpty == false) ? alphabetIndex : nil
+        let virtualLayout = VirtualTrackWindowLayout(
+            trackCount: tracks.count,
+            alphabetIndex: activeAlpha,
+            compact: compact
+        )
+        let effectiveViewportH = max(400, viewportHeight)
+        let visibleSlice = virtualLayout.slice(
+            visibleMinY: windowOriginY,
+            visibleMaxY: windowOriginY + effectiveViewportH,
+            overscanRows: 12
+        )
         let effectiveWidth = scrollContentWidth > 1 ? scrollContentWidth : (outerWidth > 1 ? outerWidth : (compact ? 420 : 880))
         let colLayout = TrackTableColumnLayout(
             contentWidth: effectiveWidth,
@@ -3656,174 +3764,207 @@ public struct TrackListTableView: View {
             return colLayout.showsArtistColumn ? "歌曲" : "歌曲 / 专辑"
         }()
 
-        ScrollViewReader { scrollProxy in
-            ZStack {
-                VStack(spacing: 0) {
-                    if let activeAlpha {
-                        HorizontalAlphabetJumpBar(
-                            availableLetters: activeAlpha.availableLetters,
-                            countsByLetter: activeAlpha.countsByLetter,
-                            activeLetter: activeJumpLetter,
-                            fieldBadge: alphabetFieldBadge,
-                            palette: palette,
-                            compact: compact,
-                            descending: alphabetDescending
-                        ) { letter in
-                            _ = triggerJump(to: letter, proxy: scrollProxy, showHUD: false)
-                        }
+        ZStack {
+            VStack(spacing: 0) {
+                if let activeAlpha {
+                    HorizontalAlphabetJumpBar(
+                        availableLetters: activeAlpha.availableLetters,
+                        countsByLetter: activeAlpha.countsByLetter,
+                        activeLetter: activeJumpLetter,
+                        fieldBadge: alphabetFieldBadge,
+                        palette: palette,
+                        compact: compact,
+                        descending: alphabetDescending
+                    ) { letter in
+                        _ = triggerJump(to: letter, layout: virtualLayout, showHUD: false)
                     }
+                }
 
-                    // Pixel-locked Table Header: shares exact width, padding, spacing & column geometry with ScrollView rows!
-                    HStack(spacing: colLayout.spacing) {
-                        Text("#")
-                            .frame(width: colLayout.indexWidth, alignment: .trailing)
+                // Pixel-locked Table Header: shares exact width, padding, spacing & column geometry with ScrollView rows!
+                HStack(spacing: colLayout.spacing) {
+                    Text("#")
+                        .frame(width: colLayout.indexWidth, alignment: .trailing)
 
+                    sortableHeaderColumn(
+                        title: titleColumnLabel,
+                        field: .title,
+                        alignment: .leading
+                    )
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                    if colLayout.showsAlbumColumn {
                         sortableHeaderColumn(
-                            title: titleColumnLabel,
-                            field: .title,
+                            title: "专辑",
+                            field: .album,
                             alignment: .leading
                         )
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .frame(width: colLayout.albumWidth, alignment: .leading)
+                    }
 
-                        if colLayout.showsAlbumColumn {
-                            sortableHeaderColumn(
-                                title: "专辑",
-                                field: .album,
-                                alignment: .leading
-                            )
-                            .frame(width: colLayout.albumWidth, alignment: .leading)
-                        }
-
-                        if colLayout.showsArtistColumn {
-                            sortableHeaderColumn(
-                                title: "艺术家",
-                                field: .artist,
-                                alignment: .leading
-                            )
-                            .frame(width: colLayout.artistWidth, alignment: .leading)
-                        }
-
+                    if colLayout.showsArtistColumn {
                         sortableHeaderColumn(
-                            title: "规格",
-                            field: .audioSpec,
+                            title: "艺术家",
+                            field: .artist,
                             alignment: .leading
                         )
-                        .frame(width: colLayout.specWidth, alignment: .leading)
-
-                        sortableHeaderColumn(
-                            title: "时长",
-                            field: .duration,
-                            alignment: .trailing
-                        )
-                        .frame(width: colLayout.timeWidth, alignment: .trailing)
-
-                        Text("操作")
-                            .frame(width: colLayout.actionsWidth, alignment: .trailing)
+                        .frame(width: colLayout.artistWidth, alignment: .leading)
                     }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(palette.secondaryText)
+
+                    sortableHeaderColumn(
+                        title: "规格",
+                        field: .audioSpec,
+                        alignment: .leading
+                    )
+                    .frame(width: colLayout.specWidth, alignment: .leading)
+
+                    sortableHeaderColumn(
+                        title: "时长",
+                        field: .duration,
+                        alignment: .trailing
+                    )
+                    .frame(width: colLayout.timeWidth, alignment: .trailing)
+
+                    Text("操作")
+                        .frame(width: colLayout.actionsWidth, alignment: .trailing)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(palette.secondaryText)
+                .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
+                .padding(.vertical, 7)
+                .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear {
+                                let w = geo.size.width
+                                if w > 1 && abs(w - outerWidth) > 0.5 {
+                                    DispatchQueue.main.async { outerWidth = w }
+                                }
+                            }
+                            .onChange(of: geo.size.width) { _, w in
+                                if w > 1 && abs(w - outerWidth) > 0.5 {
+                                    DispatchQueue.main.async { outerWidth = w }
+                                }
+                            }
+                    }
+                )
+
+                Divider()
+                    .opacity(0.18)
                     .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
-                    .padding(.vertical, 7)
                     .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .onAppear {
-                                    let w = geo.size.width
-                                    if w > 1 && abs(w - outerWidth) > 0.5 {
-                                        DispatchQueue.main.async { outerWidth = w }
-                                    }
+
+                if tracks.isEmpty {
+                    VStack(spacing: 10) {
+                        Text("暂无匹配的曲目")
+                            .font(.system(size: 13))
+                            .foregroundColor(palette.secondaryText)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    LayoutIsolationBarrier {
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                if visibleSlice.topSpacerHeight > 0 {
+                                    Color.clear
+                                        .frame(height: visibleSlice.topSpacerHeight)
+                                        .allowsHitTesting(false)
                                 }
-                                .onChange(of: geo.size.width) { _, w in
-                                    if w > 1 && abs(w - outerWidth) > 0.5 {
-                                        DispatchQueue.main.async { outerWidth = w }
-                                    }
-                                }
-                        }
-                    )
 
-                    Divider()
-                        .opacity(0.18)
-                        .padding(.horizontal, colLayout.listOuterPadding + colLayout.rowInnerPadding)
-                        .frame(width: scrollContentWidth > 1 ? scrollContentWidth : nil, alignment: .leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                                ForEach(visibleSlice.entries) { entry in
+                                    switch entry {
+                                    case .header(let letter, let count, _):
+                                        AlphabetSectionHeaderView(
+                                            letter: letter,
+                                            count: count,
+                                            palette: palette,
+                                            compact: compact
+                                        )
+                                        .frame(height: virtualLayout.headerHeight)
+                                        .padding(.bottom, VirtualTrackWindowLayout.rowSpacing)
 
-                    if tracks.isEmpty {
-                        VStack(spacing: 10) {
-                            Text("暂无匹配的曲目")
-                                .font(.system(size: 13))
-                                .foregroundColor(palette.secondaryText)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        LayoutIsolationBarrier {
-                            ScrollView {
-                                LazyVStack(spacing: 2) {
-                                    if let activeAlpha {
-                                        ForEach(activeAlpha.sections) { section in
-                                            AlphabetSectionHeaderView(
-                                                letter: section.letter,
-                                                count: section.items.count,
-                                                palette: palette,
-                                                compact: compact
-                                            )
-                                            .id(AlphabetScrollAnchor.sectionID(section.letter))
-
-                                            ForEach(section.startIndex..<(section.startIndex + section.items.count), id: \.self) { globalIdx in
-                                                let track = section.items[globalIdx - section.startIndex]
-                                                trackRow(track, index: globalIdx + 1, layout: colLayout)
-                                            }
-                                        }
-                                    } else {
-                                        ForEach(tracks.indices, id: \.self) { idx in
-                                            let track = tracks[idx]
-                                            trackRow(track, index: idx + 1, layout: colLayout)
+                                    case .track(let globalIdx, _):
+                                        if globalIdx >= 0 && globalIdx < tracks.count {
+                                            trackRow(tracks[globalIdx], index: globalIdx + 1, layout: colLayout)
+                                                .padding(.bottom, VirtualTrackWindowLayout.rowSpacing)
                                         }
                                     }
                                 }
-                                .id(renderGeneration)
-                                .padding(.horizontal, colLayout.listOuterPadding)
-                                .padding(.vertical, 6)
-                                .padding(.bottom, 22)
-                                .background(alignment: .topLeading) {
-                                    ScrollViewPersistenceBridge(
-                                        session: session,
-                                        scrollKey: scrollKey,
-                                        orderSignature: scrollOrderSignature,
-                                        onViewportWidthChange: { width in
-                                            if abs(width - scrollContentWidth) > 0.5 {
-                                                scrollContentWidth = width
-                                            }
-                                        }
-                                    )
-                                    .frame(width: 1, height: 1)
+
+                                if visibleSlice.bottomSpacerHeight > 0 {
+                                    Color.clear
+                                        .frame(height: visibleSlice.bottomSpacerHeight)
+                                        .allowsHitTesting(false)
                                 }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .padding(.horizontal, colLayout.listOuterPadding)
+                            .padding(.top, Self.topContentPadding)
+                            .padding(.bottom, 26)
+                            .background(alignment: .topLeading) {
+                                ScrollViewPersistenceBridge(
+                                    session: session,
+                                    scrollKey: scrollKey,
+                                    orderSignature: scrollOrderSignature,
+                                    onViewportWidthChange: { width in
+                                        if abs(width - scrollContentWidth) > 0.5 {
+                                            scrollContentWidth = width
+                                        }
+                                    },
+                                    onViewportChange: { offset, height in
+                                        let contentMinY = max(0, offset - Self.topContentPadding)
+                                        let contentMaxY = contentMinY + height
+                                        let heightChanged = abs(height - viewportHeight) > 20
+                                        if heightChanged || virtualLayout.needsRefresh(
+                                            currentSlice: visibleSlice,
+                                            visibleMinY: contentMinY,
+                                            visibleMaxY: contentMaxY,
+                                            marginRows: 4
+                                        ) {
+                                            viewportHeight = height
+                                            windowOriginY = contentMinY
+                                        }
+                                    },
+                                    jumpTargetOffset: jumpTargetOffset,
+                                    jumpRequestToken: jumpRequestToken
+                                )
+                                .frame(width: 1, height: 1)
                             }
                         }
                     }
                 }
+            }
 
-                if let hud = hudLetter, let activeAlpha {
-                    AlphabetJumpHUDView(
-                        letter: hud,
-                        count: activeAlpha.countsByLetter[hud] ?? 0,
-                        palette: palette
-                    )
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                }
+            if let hud = hudLetter, let activeAlpha {
+                AlphabetJumpHUDView(
+                    letter: hud,
+                    count: activeAlpha.countsByLetter[hud] ?? 0,
+                    palette: palette
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
-            .background(
-                KeyboardAlphabetJumpMonitor(isEnabled: activeAlpha != nil) { letter in
-                    triggerJump(to: letter, proxy: scrollProxy, showHUD: true)
-                }
-            )
-            .onChange(of: renderGeneration) { _, _ in
-                activeJumpLetter = nil
+        }
+        .background(
+            KeyboardAlphabetJumpMonitor(isEnabled: activeAlpha != nil) { letter in
+                triggerJump(to: letter, layout: virtualLayout, showHUD: true)
             }
-            .onDisappear {
-                hudDismissTask?.cancel()
+        )
+        .onChange(of: renderGeneration) { _, _ in
+            activeJumpLetter = nil
+            let hasSavedAnchor: Bool = {
+                guard let session, let scrollKey else { return false }
+                return session.savedScrollAnchor(forKey: scrollKey, orderSignature: scrollOrderSignature) != nil
+            }()
+            if !hasSavedAnchor {
+                windowOriginY = 0
+                jumpTargetOffset = 0
+                jumpRequestToken &+= 1
             }
+        }
+        .onDisappear {
+            hudDismissTask?.cancel()
         }
     }
 
@@ -4256,6 +4397,7 @@ public struct PlayHistoryView: View {
     @State private var scrollContentWidth: CGFloat = 0
     @State private var outerWidth: CGFloat = 0
 
+    @MainActor
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,
@@ -4642,6 +4784,7 @@ public struct LocalFolderBrowserView: View {
     public let palette: SkinPalette
     public var compact: Bool = false
 
+    @MainActor
     public init(
         store: TapeAmpStore,
         session: LibrarySessionController,

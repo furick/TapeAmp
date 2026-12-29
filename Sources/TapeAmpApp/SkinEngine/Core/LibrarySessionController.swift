@@ -36,6 +36,7 @@ public struct LibrarySessionSyncKey: Equatable {
     public let searchQuery: String
     public let libraryDataRevision: UInt64
     public let librarySortRevision: UInt64
+    public let destinationTracksRevision: UInt64
     public let sortPreferences: PerViewLibrarySortPreferences
     public let tracksCount: Int
     public let firstTrackID: String?
@@ -60,6 +61,7 @@ public struct LibrarySessionSyncKey: Equatable {
         self.searchQuery = store.searchQuery
         self.libraryDataRevision = store.libraryDataRevision
         self.librarySortRevision = store.librarySortRevision
+        self.destinationTracksRevision = store.destinationTracksRevision
         self.sortPreferences = store.appliedSortPreferences
         self.tracksCount = store.tracks.count
         self.firstTrackID = store.tracks.first?.id
@@ -204,6 +206,11 @@ public final class LibrarySessionController: ObservableObject {
     private var loadedFolderRevision: UInt64 = 0
 
     // Lightweight dirty-check signatures to make `syncWithStore(_:)` O(1) on unrelated updates
+    private var lastSyncedKey: LibrarySessionSyncKey?
+    private var lastSyncedDrillSig: String = ""
+    private var cachedTrackAlphabetSig: String = ""
+    private var cachedTrackAlphabetIndex: LibraryAlphabetIndex<TrackRecord> = .empty
+    private var folderTracksCache: [String: [TrackRecord]] = [:]
     private var lastDestination: SidebarDestination?
     private var lastNormalizedQuery: String = ""
     private var lastAlbumsSig: String = ""
@@ -467,6 +474,11 @@ public final class LibrarySessionController: ObservableObject {
 
     public func syncWithStore(_ store: TapeAmpStore) {
         self.store = store
+        let syncKey = LibrarySessionSyncKey(store: store)
+        let drillSig = "\(selectedAlbum?.id ?? "")|\(selectedArtist?.id ?? "")|\(selectedArtistTab.rawValue)|\(selectedArtistAlbum?.id ?? "")|\(selectedSubfolderPath ?? "")|\(loadedAlbumRevision)|\(loadedArtistRevision)|\(loadedFolderRevision)|\(store.libraryContentRevision)"
+        if lastSyncedKey == syncKey && lastSyncedDrillSig == drillSig && !navHistory.entries.isEmpty {
+            return
+        }
         let dest = store.destination
         let rawQuery = store.searchQuery
         let normalizedQuery = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -522,7 +534,13 @@ public final class LibrarySessionController: ObservableObject {
             let folderKey = "\(targetPath)|\(dataRev)"
             if lastLoadedFolderPathKey != folderKey {
                 lastLoadedFolderPathKey = folderKey
-                fetchFolderTracksAsync(path: targetPath, from: store)
+                if let cached = folderTracksCache[folderKey] {
+                    folderFetchTask?.cancel()
+                    loadedFolderTracks = cached
+                    loadedFolderRevision &+= 1
+                } else {
+                    fetchFolderTracksAsync(path: targetPath, from: store, cacheKey: folderKey)
+                }
             }
         }
 
@@ -628,6 +646,7 @@ public final class LibrarySessionController: ObservableObject {
             normalizedQuery,
             "\(dataRev)",
             "\(sortRev)",
+            "\(store.destinationTracksRevision)",
             tracksSort.signature,
             albumsSort.signature,
             artistsSort.signature,
@@ -650,6 +669,8 @@ public final class LibrarySessionController: ObservableObject {
             lastVisibleSig = visibleSig
             recomputeVisibleTracks(for: store, normalizedQuery: normalizedQuery)
         }
+        lastSyncedKey = LibrarySessionSyncKey(store: store)
+        lastSyncedDrillSig = "\(selectedAlbum?.id ?? "")|\(selectedArtist?.id ?? "")|\(selectedArtistTab.rawValue)|\(selectedArtistAlbum?.id ?? "")|\(selectedSubfolderPath ?? "")|\(loadedAlbumRevision)|\(loadedArtistRevision)|\(loadedFolderRevision)|\(store.libraryContentRevision)"
     }
 
     private func recomputeVisibleTracks(for store: TapeAmpStore, normalizedQuery: String) {
@@ -678,23 +699,37 @@ public final class LibrarySessionController: ObservableObject {
             nextVisible = store.tracks
         }
 
-        visibleTracks = nextVisible
+        if visibleTracks.count != nextVisible.count
+            || visibleTracks.first?.id != nextVisible.first?.id
+            || visibleTracks.last?.id != nextVisible.last?.id
+            || !nextVisible.isEmpty {
+            visibleTracks = nextVisible
+        }
 
         if store.destination == .allTracks && tracksSort.supportsAlphabetIndex(for: .tracks) {
-            trackAlphabetIndex = LibrarySorter.buildAlphabetIndex(
-                from: nextVisible,
-                descending: tracksSort.direction == .descending
-            ) { t in
-                switch tracksSort.field {
-                case .artist: return t.artist
-                case .album: return t.album
-                case .fileName: return (t.filePath as NSString).lastPathComponent
-                default: return t.title
+            let alphaSig = "\(store.libraryDataRevision)|\(store.librarySortRevision)|\(tracksSort.signature)|\(normalizedQuery)|\(nextVisible.count)|\(nextVisible.first?.id ?? "")|\(nextVisible.last?.id ?? "")"
+            if alphaSig != cachedTrackAlphabetSig {
+                cachedTrackAlphabetSig = alphaSig
+                cachedTrackAlphabetIndex = LibrarySorter.buildAlphabetIndex(
+                    from: nextVisible,
+                    descending: tracksSort.direction == .descending
+                ) { t in
+                    switch tracksSort.field {
+                    case .artist: return t.artist
+                    case .album: return t.album
+                    case .fileName: return (t.filePath as NSString).lastPathComponent
+                    default: return t.title
+                    }
                 }
             }
-        } else if !trackAlphabetIndex.sections.isEmpty {
-            trackAlphabetIndex = .empty
+            if trackAlphabetIndex.totalCount != cachedTrackAlphabetIndex.totalCount
+                || trackAlphabetIndex.sections.count != cachedTrackAlphabetIndex.sections.count
+                || trackAlphabetIndex.sections.first?.letter != cachedTrackAlphabetIndex.sections.first?.letter {
+                trackAlphabetIndex = cachedTrackAlphabetIndex
+            }
         }
+        // Note: Intentionally keep `trackAlphabetIndex` warm in cache when leaving `.allTracks`
+        // so rapidly clicking between sidebar tabs NEVER pays an O(N) Pinyin rebuild on return!
 
         let artistTracksSortSig = store.appliedSortSpec(for: .artistTracks).signature
         let trackRenderSig = [
@@ -715,26 +750,60 @@ public final class LibrarySessionController: ObservableObject {
             trackListRenderGeneration &+= 1
         }
 
-        if !nextVisible.isEmpty {
-            totalVisibleDuration = nextVisible.reduce(0) { $0 + $1.duration }
+        let nextDuration: Double
+        if store.destination == .allTracks && normalizedQuery.isEmpty && !store.libraryFilter.hasActiveFilters {
+            nextDuration = store.stats.totalDurationSeconds
+        } else if !nextVisible.isEmpty {
+            nextDuration = nextVisible.reduce(0) { $0 + $1.duration }
         } else if store.destination == .albums && selectedAlbum == nil {
-            totalVisibleDuration = filteredAlbums.reduce(0) { $0 + $1.totalDuration }
+            nextDuration = filteredAlbums.reduce(0) { $0 + $1.totalDuration }
         } else {
-            totalVisibleDuration = store.stats.totalDurationSeconds
+            nextDuration = store.stats.totalDurationSeconds
+        }
+        if abs(totalVisibleDuration - nextDuration) > 0.01 {
+            totalVisibleDuration = nextDuration
         }
     }
 
     // MARK: - Navigation & Detached DB Fetchers
 
     public func selectDestination(_ destination: SidebarDestination) {
-        clearDrillDownInternal()
-        selectedSubfolderPath = nil
-        loadedFolderTracks = []
-        loadedFolderRevision &+= 1
-        lastLoadedFolderPathKey = ""
         guard let store else { return }
+        if store.destination == destination && !isDrilledDown && selectedSubfolderPath == nil {
+            return
+        }
+        clearDrillDownInternal()
+        if selectedSubfolderPath != nil {
+            selectedSubfolderPath = nil
+        }
+
+        if case .localFolder(let rootPath) = destination {
+            let folderKey = "\(rootPath)|\(store.libraryDataRevision)"
+            if let cached = folderTracksCache[folderKey] {
+                folderFetchTask?.cancel()
+                loadedFolderTracks = cached
+                loadedFolderRevision &+= 1
+                lastLoadedFolderPathKey = folderKey
+            } else {
+                if !loadedFolderTracks.isEmpty {
+                    loadedFolderTracks = []
+                    loadedFolderRevision &+= 1
+                }
+                lastLoadedFolderPathKey = ""
+            }
+        } else {
+            folderFetchTask?.cancel()
+            if !loadedFolderTracks.isEmpty {
+                loadedFolderTracks = []
+                loadedFolderRevision &+= 1
+            }
+            lastLoadedFolderPathKey = ""
+        }
+
         lastDestination = destination
-        store.destination = destination
+        if store.destination != destination {
+            store.destination = destination
+        }
         recordCurrentRoute()
         store.reloadTracksForCurrentDestination()
         syncWithStore(store)
@@ -1075,6 +1144,11 @@ public final class LibrarySessionController: ObservableObject {
         filteredFolderTracks = []
         totalVisibleDuration = 0
         trackAlphabetIndex = .empty
+        cachedTrackAlphabetIndex = .empty
+        cachedTrackAlphabetSig = ""
+        folderTracksCache.removeAll()
+        lastSyncedKey = nil
+        lastSyncedDrillSig = ""
         albumAlphabetIndex = .empty
         artistAlphabetIndex = .empty
         loadedAlbumTracks = []
@@ -1117,11 +1191,11 @@ public final class LibrarySessionController: ObservableObject {
         albumFetchTask = nil
         artistFetchTask?.cancel()
         artistFetchTask = nil
-        selectedAlbum = nil
-        selectedArtist = nil
-        selectedArtistAlbum = nil
-        selectedArtistTab = .tracks
-        isLoadingArtistDetail = false
+        if selectedAlbum != nil { selectedAlbum = nil }
+        if selectedArtist != nil { selectedArtist = nil }
+        if selectedArtistAlbum != nil { selectedArtistAlbum = nil }
+        if selectedArtistTab != .tracks { selectedArtistTab = .tracks }
+        if isLoadingArtistDetail { isLoadingArtistDetail = false }
         if !loadedAlbumTracks.isEmpty {
             loadedAlbumTracks = []
             loadedAlbumRevision &+= 1
@@ -1205,10 +1279,17 @@ public final class LibrarySessionController: ObservableObject {
         }
     }
 
-    private func fetchFolderTracksAsync(path: String, from store: TapeAmpStore) {
+    private func fetchFolderTracksAsync(path: String, from store: TapeAmpStore, cacheKey: String? = nil) {
         folderFetchTask?.cancel()
         guard !path.isEmpty else {
             loadedFolderTracks = []
+            loadedFolderRevision &+= 1
+            syncWithStore(store)
+            return
+        }
+        let resolvedKey = cacheKey ?? "\(path)|\(store.libraryDataRevision)"
+        if let cached = folderTracksCache[resolvedKey] {
+            loadedFolderTracks = cached
             loadedFolderRevision &+= 1
             syncWithStore(store)
             return
@@ -1221,6 +1302,10 @@ public final class LibrarySessionController: ObservableObject {
             let fetched = db.fetchTracks(inFolder: path, recursive: true)
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.folderFetchGen == gen else { return }
+                if self.folderTracksCache.count >= 4 {
+                    self.folderTracksCache.removeAll(keepingCapacity: true)
+                }
+                self.folderTracksCache[resolvedKey] = fetched
                 self.loadedFolderTracks = fetched
                 self.loadedFolderRevision &+= 1
                 if let s = self.store {
