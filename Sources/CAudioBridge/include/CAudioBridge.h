@@ -18,14 +18,25 @@ typedef struct PDRingBuffer PDRingBuffer;
 PDRingBuffer * _Nullable pd_ring_create(size_t min_capacity_bytes);
 void pd_ring_destroy(PDRingBuffer * _Nullable rb);
 void pd_ring_reset(PDRingBuffer * _Nonnull rb);
+void pd_ring_flush_lockfree(PDRingBuffer * _Nonnull rb);
 size_t pd_ring_capacity(const PDRingBuffer * _Nonnull rb);
 size_t pd_ring_available_read(const PDRingBuffer * _Nonnull rb);
 size_t pd_ring_available_write(const PDRingBuffer * _Nonnull rb);
 size_t pd_ring_write(PDRingBuffer * _Nonnull rb, const uint8_t * _Nonnull data, size_t len);
 size_t pd_ring_read(PDRingBuffer * _Nonnull rb, uint8_t * _Nonnull out_data, size_t len);
+size_t pd_ring_write_aligned(PDRingBuffer * _Nonnull rb, const uint8_t * _Nonnull data, size_t len, size_t frame_stride);
+size_t pd_ring_read_aligned(PDRingBuffer * _Nonnull rb, uint8_t * _Nonnull out_data, size_t max_len, size_t frame_stride);
 void pd_ring_record_io_callback(PDRingBuffer * _Nonnull rb);
 uint64_t pd_ring_io_callback_count(const PDRingBuffer * _Nonnull rb);
 void pd_ring_reset_io_callback_count(PDRingBuffer * _Nonnull rb);
+void pd_ring_record_io_underrun(PDRingBuffer * _Nonnull rb);
+uint64_t pd_ring_io_underrun_count(const PDRingBuffer * _Nonnull rb);
+void pd_ring_reset_io_underrun_count(PDRingBuffer * _Nonnull rb);
+void pd_ring_arm_underrun_tracking(PDRingBuffer * _Nonnull rb);
+void pd_ring_disarm_underrun_tracking(PDRingBuffer * _Nonnull rb);
+bool pd_ring_is_underrun_tracking_armed(const PDRingBuffer * _Nonnull rb);
+void pd_ring_set_intentional_drain(PDRingBuffer * _Nonnull rb, bool draining);
+bool pd_ring_is_intentional_drain(const PDRingBuffer * _Nonnull rb);
 
 // ============================================================================
 // 2. FFmpeg Decoder (Local File + Custom Remote AVIOContext Bridge)

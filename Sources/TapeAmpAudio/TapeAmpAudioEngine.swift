@@ -151,6 +151,11 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
     public var onUnreachableRemoteTrack: (@Sendable (String, String) -> Void)? // (trackId, reason)
     public var onError: (@Sendable (String) -> Void)?
 
+    // Test-only silent virtual HAL device override (nil in production)
+    private var virtualCaptureDevice: AudioOutputDevice?
+    private var virtualCaptureProfile: DeviceAudioProfile?
+    private var virtualFixedSampleRate: Double = 0
+
     public init(
         deviceManager: CoreAudioDeviceManager = .shared,
         meterEngine: AudioMeterEngine = AudioMeterEngine(),
@@ -334,15 +339,86 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         return nextGaplessTrack?.id
     }
 
-    public func resolveOutputDevice() -> AudioOutputDevice? {
-        let devices = deviceManager.listOutputDevices()
+    /// Enables silent virtual HAL capture for automated end-to-end Gapless verification (zero physical audio output).
+    public func enableVirtualCaptureForTesting(
+        _ config: CoreAudioHALOutput.VirtualCaptureConfig,
+        supportedSampleRates: [Double] = [44100, 48000, 88200, 96000],
+        autoSampleRate: Bool = true,
+        onHALFloatBlock: @escaping @Sendable ([Float]) -> Void
+    ) {
+        let virtualUID = "com.tapeamp.virtual.capture.hal"
+        let virtualDevice = AudioOutputDevice(
+            id: 0x7FFF_FFFE,
+            uid: virtualUID,
+            name: "TapeAmp Virtual Capture HAL",
+            transport: .builtIn,
+            supportedSampleRates: supportedSampleRates,
+            supportsIntegerMode: false,
+            supportsHardwareVolume: true,
+            isDefault: true
+        )
+        let virtualProfile = DeviceAudioProfile(
+            deviceUID: virtualUID,
+            exclusiveHogMode: false,
+            integerMode: false,
+            autoSampleRate: autoSampleRate,
+            enableDoP: false,
+            fixedVolumeBypass: true
+        )
         stateLock.lock()
+        virtualCaptureDevice = virtualDevice
+        virtualCaptureProfile = virtualProfile
+        virtualFixedSampleRate = config.fixedSampleRate
+        stateLock.unlock()
+        halOutput.enableVirtualCaptureSink(config, onAudioBlock: onHALFloatBlock)
+    }
+
+    public func disableVirtualCaptureForTesting() {
+        stop()
+        halOutput.disableVirtualCaptureSink()
+        stateLock.lock()
+        virtualCaptureDevice = nil
+        virtualCaptureProfile = nil
+        virtualFixedSampleRate = 0
+        stateLock.unlock()
+    }
+
+    public var ioProcUnderrunCount: UInt64 {
+        halOutput.ioProcUnderrunCount
+    }
+
+    public func resolveOutputDevice() -> AudioOutputDevice? {
+        stateLock.lock()
+        let vDev = virtualCaptureDevice
         let desiredUID = _selectedDeviceUID
         stateLock.unlock()
+        if let vDev { return vDev }
+        let devices = deviceManager.listOutputDevices()
         if let uid = desiredUID, let match = devices.first(where: { $0.uid == uid }) {
             return match
         }
         return devices.first(where: { $0.isDefault }) ?? devices.first
+    }
+
+    private func resolveProfile(for device: AudioOutputDevice) -> DeviceAudioProfile {
+        stateLock.lock()
+        let vProf = virtualCaptureProfile
+        stateLock.unlock()
+        if let vProf, vProf.deviceUID == device.uid {
+            return vProf
+        }
+        return deviceManager.profile(for: device)
+    }
+
+    private func currentNominalSampleRate(for device: AudioOutputDevice) -> Double {
+        stateLock.lock()
+        let isVirtual = (virtualCaptureDevice?.id == device.id)
+        let fixedRate = virtualFixedSampleRate
+        stateLock.unlock()
+        if isVirtual {
+            return fixedRate > 0 ? fixedRate : (device.supportedSampleRates.first ?? 48000.0)
+        }
+        return deviceManager.currentNominalSampleRate(device.id)
     }
 
     // MARK: - Playback Transport
@@ -494,6 +570,94 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
     }
 
+    /// Lock-guarded async pre-open slot so slow NAS/cloud next-track opens never stall active Gapless playback.
+    private final class PreopenSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var targetTrackID: String?
+        private var inFlight: Bool = false
+        private var openedStream: OpenedStream?
+        private var cancelled: Bool = false
+
+        func beginIfNeeded(
+            track: PlayableTrackDescriptor,
+            openWork: @escaping @Sendable () -> OpenedStream?
+        ) {
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                return
+            }
+            if targetTrackID == track.id && (inFlight || openedStream?.track.id == track.id) {
+                lock.unlock()
+                return
+            }
+            let stale = openedStream
+            openedStream = nil
+            targetTrackID = track.id
+            inFlight = true
+            lock.unlock()
+            stale?.close()
+
+            let expectedID = track.id
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let result = openWork()
+                guard let self else {
+                    result?.close()
+                    return
+                }
+                self.lock.lock()
+                if self.cancelled || self.targetTrackID != expectedID {
+                    self.lock.unlock()
+                    result?.close()
+                    return
+                }
+                let old = self.openedStream
+                self.openedStream = result
+                self.inFlight = false
+                self.lock.unlock()
+                old?.close()
+            }
+        }
+
+        func invalidateIfTargetDiffers(from trackID: String?) {
+            lock.lock()
+            guard targetTrackID != trackID else {
+                lock.unlock()
+                return
+            }
+            let stale = openedStream
+            openedStream = nil
+            targetTrackID = nil
+            inFlight = false
+            lock.unlock()
+            stale?.close()
+        }
+
+        func takeIfMatching(_ trackID: String) -> OpenedStream? {
+            lock.lock()
+            guard let s = openedStream, s.track.id == trackID else {
+                lock.unlock()
+                return nil
+            }
+            openedStream = nil
+            targetTrackID = nil
+            inFlight = false
+            lock.unlock()
+            return s
+        }
+
+        func cancelAndClose() {
+            lock.lock()
+            cancelled = true
+            let stale = openedStream
+            openedStream = nil
+            targetTrackID = nil
+            inFlight = false
+            lock.unlock()
+            stale?.close()
+        }
+    }
+
     private func isCancelled(_ generation: UInt64) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -508,7 +672,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             }
             return
         }
-        let initialProfile = deviceManager.profile(for: initialDevice)
+        let initialProfile = resolveProfile(for: initialDevice)
         var preopenedInitial: OpenedStream?
         do {
             preopenedInitial = try openStreamSync(track: initialTrack, device: initialDevice, profile: initialProfile)
@@ -551,30 +715,35 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
 
         var activeTrack = initialTrack
-        var preopenedNext: OpenedStream?
+        let preopenSlot = PreopenSlot()
+        var previousStreamInputChannels: Int = 0
         var isFirstTrackInGeneration = true
+        defer { preopenSlot.cancelAndClose() }
 
         while !isCancelled(generation) {
             guard var device = resolveOutputDevice() else {
                 preopenedInitial?.close()
-                preopenedNext?.close()
+                preopenSlot.cancelAndClose()
                 onError?("未找到可用的 macOS 音频输出设备")
                 return
             }
-            var profile = deviceManager.profile(for: device)
-            deviceManager.startMonitoring(activeDeviceID: device.id)
+            var profile = resolveProfile(for: device)
+            stateLock.lock()
+            let isVirtualDev = (virtualCaptureDevice?.id == device.id)
+            stateLock.unlock()
+            if !isVirtualDev {
+                deviceManager.startMonitoring(activeDeviceID: device.id)
+            }
 
-            // Open stream (or adopt pre-opened initial / gapless stream!)
+            // Open stream (or adopt pre-opened initial / async gapless stream!)
             let stream: OpenedStream
             if let initial = preopenedInitial {
                 stream = initial
                 preopenedInitial = nil
-            } else if let pre = preopenedNext, pre.track.id == activeTrack.id {
+            } else if let pre = preopenSlot.takeIfMatching(activeTrack.id) {
                 stream = pre
-                preopenedNext = nil
             } else {
-                preopenedNext?.close()
-                preopenedNext = nil
+                preopenSlot.invalidateIfTargetDiffers(from: nil)
                 do {
                     stream = try openStreamSync(track: activeTrack, device: device, profile: profile)
                 } catch {
@@ -597,6 +766,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             }
 
             // Explicit user track switch: flush any residual PCM & DSP filter state from the previous track
+            let isContinuingInGeneration = !isFirstTrackInGeneration
             if isFirstTrackInGeneration {
                 isFirstTrackInGeneration = false
                 halOutput.flushRingBuffer()
@@ -605,7 +775,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
             // Determine target sample rate & software vs hardware volume
             let sourceRate = stream.format.sampleRate
-            let currentDevRate = deviceManager.currentNominalSampleRate(device.id)
+            let currentDevRate = currentNominalSampleRate(for: device)
             let targetRate = dspPipeline.targetSampleRate(
                 sourceRate: sourceRate,
                 deviceSupportedRates: device.supportedSampleRates,
@@ -645,17 +815,41 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
             // Configure & start CoreAudio HAL (reuse active IOProc for gapless ONLY after verifying hardware is genuinely running!)
             var activeHAL: CoreAudioHALOutput.ActiveOutputConfig
+            let inputChannelsMatch = (previousStreamInputChannels == 0 || previousStreamInputChannels == stream.format.channels)
             if let existing = halOutput.activeConfig,
                existing.deviceID == device.id,
                abs(existing.sampleRate - Double(targetRate)) < 1.0,
                existing.inputFormat == outputSampleFormat,
                existing.channels >= stream.format.channels,
+               inputChannelsMatch,
                (wantPausedNow || halOutput.ensureHardwareRunning()) {
                 activeHAL = existing
                 if wantPausedNow {
                     halOutput.pauseHardware()
                 }
             } else {
+                // When continuing from a previous track into a different native sample rate or format/channel count
+                // (e.g., 44.1kHz .s16 -> 192kHz->96kHz .f64), drain the short ~0.25s tail cleanly before `configureAndStart`
+                // resets the ring buffer and switches CoreAudio HAL format (preventing clipped endings and cross-format blast!).
+                if isContinuingInGeneration && !wantPausedNow && halOutput.isHardwareRunning {
+                    stateLock.lock()
+                    let pendingJump = (seekTargetSeconds != nil) || deviceSwitchRequested || hardwareRecoveryRequested
+                    stateLock.unlock()
+                    if !pendingJump {
+                        halOutput.beginIntentionalDrain()
+                        let drainStart = CFAbsoluteTimeGetCurrent()
+                        while halOutput.ringBufferAvailableRead > 0
+                            && !isCancelled(generation)
+                            && (CFAbsoluteTimeGetCurrent() - drainStart) < 0.6 {
+                            stateLock.lock()
+                            let abortDrain = pausedFlag || (seekTargetSeconds != nil) || deviceSwitchRequested || hardwareRecoveryRequested
+                            stateLock.unlock()
+                            if abortDrain { break }
+                            usleep(5_000)
+                        }
+                    }
+                }
+                dspPipeline.reset()
                 do {
                     activeHAL = try halOutput.configureAndStart(
                         device: device,
@@ -674,6 +868,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     return
                 }
             }
+            previousStreamInputChannels = stream.format.channels
 
             // Optional opt-in Full-Track Memory Preload (only if user explicitly toggled ON and track <= 250MB PCM)
             if wantPreload && !stream.format.isDSD, let dec = stream.ffmpegDecoder {
@@ -723,8 +918,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             var ioWatchdog = HALIOProcWatchdog(stallThresholdSeconds: 0.40)
             ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
             var eof = false
-            var remotePrefetchAttempted = false
-            var gaplessPreopenAttempted = false
+            var remotePrefetchedTrackID: String? = nil
             var currentHALFormat = activeHAL.inputFormat
 
             func rebuildOrSwitchOutputHardware(
@@ -948,6 +1142,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
                 if let targetSec = pendingSeek {
                     performSeek(stream: stream, seconds: targetSec)
+                    halOutput.flushRingBuffer()
                     dspPipeline.reset()
                     ioWatchdog.reset(callbackCount: halOutput.ioProcCallbackCount)
                     emitStatus(
@@ -1101,13 +1296,14 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 // Refresh live HAL sample rate & signalPath whenever DSP config changes mid-track
+                var skipWriteAfterLiveRateSwitch = false
                 if liveDSPConfig != lastSignalPathDSPConfig {
                     lastSignalPathDSPConfig = liveDSPConfig
                     let desiredLiveRate = dspPipeline.targetSampleRate(
                         sourceRate: sourceRate,
                         deviceSupportedRates: device.supportedSampleRates,
                         autoSampleRate: profile.autoSampleRate,
-                        currentDeviceRate: deviceManager.currentNominalSampleRate(device.id),
+                        currentDeviceRate: currentNominalSampleRate(for: device),
                         isDoP: stream.useDoP
                     )
                     let liveBitExact = dspPipeline.isBitExactPassThrough(
@@ -1119,6 +1315,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                     if abs(Double(desiredLiveRate) - activeHAL.sampleRate) >= 1.0 {
                         let targetFmt: AudioSampleFormat = liveBitExact ? stream.format.sampleFormat : preferredNonBypassFormat
+                        halOutput.flushRingBuffer()
                         dspPipeline.reset()
                         if let updatedHAL = try? halOutput.configureAndStart(
                             device: device,
@@ -1130,6 +1327,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                         ) {
                             activeHAL = updatedHAL
                             currentHALFormat = updatedHAL.inputFormat
+                            skipWriteAfterLiveRateSwitch = true
                         }
                     }
                     signalPath = buildSignalPath(
@@ -1145,6 +1343,11 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                 }
 
+                // Never write a chunk rendered for the old sample rate/format into a freshly reconfigured HAL ring buffer!
+                if skipWriteAfterLiveRateSwitch {
+                    continue
+                }
+
                 // Read-only tap for VU / FFT meters (zero mutation of output buffer!)
                 if meterEngine.isEnabled && processed.frameCount > 0 {
                     meterEngine.ingestReadOnly(
@@ -1155,17 +1358,21 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                 }
 
-                // Write processed bytes into lock-free CoreAudio ring buffer
+                // Write whole aligned frames into lock-free CoreAudio ring buffer
+                let alignStride = max(1, stream.format.channels * currentHALFormat.bytesPerSample)
+                let alignedTotal = (processed.data.count / alignStride) * alignStride
                 var offset = 0
-                while offset < processed.data.count && !isCancelled(generation) {
+                while offset < alignedTotal && !isCancelled(generation) {
                     stateLock.lock()
                     let interruptWrite = pausedFlag || hardwareRecoveryRequested || deviceSwitchRequested || (seekTargetSeconds != nil)
                     stateLock.unlock()
                     if interruptWrite { break }
-                    let slice = offset == 0 ? processed.data : processed.data.subdata(in: offset..<processed.data.count)
+                    let slice = (offset == 0 && alignedTotal == processed.data.count)
+                        ? processed.data
+                        : processed.data.subdata(in: offset..<alignedTotal)
                     let written = halOutput.writePCM(slice)
                     offset += written
-                    if offset < processed.data.count {
+                    if offset < alignedTotal {
                         let wNow = CFAbsoluteTimeGetCurrent()
                         if case .rebuildHardware = ioWatchdog.evaluate(
                             now: wNow,
@@ -1202,35 +1409,39 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                 }
 
-                // T - 15s Hybrid Queue Pre-Warm: pull first 1.5 MB of upcoming remote track into L2 Disk Cache
-                // (Eliminates 1-3s NAS/cloud cold-start stutter while keeping RAM strictly <= 6 MB!)
+                // Hybrid Queue Pre-Warm & Async Non-Blocking Gapless Lookahead (works cleanly for short & NAS tracks!)
                 let remainingSec = stream.format.durationSeconds - elapsed
-                let shouldPrefetchRemote = !remotePrefetchAttempted
-                    && stream.format.durationSeconds > 5
-                    && (remainingSec <= 15.0 || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.75)
-                if shouldPrefetchRemote {
-                    remotePrefetchAttempted = true
-                    stateLock.lock()
-                    let upcoming = nextGaplessTrack
-                    stateLock.unlock()
-                    if let upcoming, upcoming.localFilePath == nil, let factory = upcoming.remoteByteSourceFactory {
-                        Task.detached(priority: .utility) {
-                            if let src = try? await factory() {
-                                _ = await RemoteStreamCache.shared.prefetchPrefix(source: src, bytes: 1_572_864)
+                stateLock.lock()
+                let upcomingForLookahead = nextGaplessTrack
+                stateLock.unlock()
+
+                if let upcoming = upcomingForLookahead {
+                    let shouldPrefetchRemote = (remotePrefetchedTrackID != upcoming.id)
+                        && stream.format.durationSeconds > 3.0
+                        && (remainingSec <= 15.0 || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.65)
+                    if shouldPrefetchRemote {
+                        remotePrefetchedTrackID = upcoming.id
+                        if upcoming.localFilePath == nil, let factory = upcoming.remoteByteSourceFactory {
+                            Task.detached(priority: .utility) {
+                                if let src = try? await factory() {
+                                    _ = await RemoteStreamCache.shared.prefetchPrefix(source: src, bytes: 1_572_864)
+                                }
                             }
                         }
                     }
-                }
 
-                // Gapless lookahead: pre-open next queued track 10s before end (bounded <1MB overhead)
-                if !gaplessPreopenAttempted && stream.format.durationSeconds > 12 && remainingSec < 10.0 {
-                    gaplessPreopenAttempted = true
-                    stateLock.lock()
-                    let upcoming = nextGaplessTrack
-                    stateLock.unlock()
-                    if let upcoming {
-                        preopenedNext = try? openStreamSync(track: upcoming, device: device, profile: profile)
+                    let shouldPreopen = stream.format.durationSeconds > 3.0
+                        && (remainingSec <= 10.0 || (elapsed / max(1.0, stream.format.durationSeconds)) >= 0.50)
+                    if shouldPreopen {
+                        let devSnap = device
+                        let profSnap = profile
+                        preopenSlot.beginIfNeeded(track: upcoming) { [weak self] in
+                            guard let self else { return nil }
+                            return try? self.openStreamSync(track: upcoming, device: devSnap, profile: profSnap)
+                        }
                     }
+                } else {
+                    preopenSlot.invalidateIfTargetDiffers(from: nil)
                 }
             }
 
@@ -1238,7 +1449,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             stream.close()
 
             if isCancelled(generation) {
-                preopenedNext?.close()
+                preopenSlot.cancelAndClose()
                 return
             }
 
@@ -1257,6 +1468,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 continue
             } else {
                 // Drain remaining ring buffer cleanly before marking stopped
+                halOutput.beginIntentionalDrain()
                 while halOutput.ringBufferAvailableRead > 0 && !isCancelled(generation) {
                     usleep(15_000)
                 }

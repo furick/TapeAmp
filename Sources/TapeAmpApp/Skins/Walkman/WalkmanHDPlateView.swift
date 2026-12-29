@@ -334,7 +334,7 @@ public struct WalkmanHDPlateDeckView: View {
                         let now = CFAbsoluteTimeGetCurrent()
                         if doorState == .openEmpty || doorState == .ejecting {
                             lastWindowTapTime = 0
-                            beginCloseToEmpty()
+                            handleCloseDoorAction()
                         } else if now - lastWindowTapTime <= NSEvent.doubleClickInterval {
                             lastWindowTapTime = 0
                             handleEjectAction()
@@ -588,19 +588,30 @@ public struct WalkmanHDPlateDeckView: View {
         isDoorDetached = false
         doorAngleDeg = 0.0
         cassetteSlideYRatio = 0.0
-        cassetteOpacity = 1.0
+        cassetteOpacity = hasTrack ? 1.0 : 0.0
         if store.isWalkmanDoorOpen {
             store.isWalkmanDoorOpen = false
         }
     }
 
+    /// Closes an open cassette bay consistently: if the deck still has an active track, smoothly slides
+    /// that cassette back in and seats the door (`.closedLoaded`); otherwise snaps shut empty (`.closedEmpty`)
+    /// with bare reel spindles and no phantom placeholder shell.
+    private func handleCloseDoorAction() {
+        if store.currentTrack != nil {
+            beginInsertCassette(fromStore: true)
+        } else {
+            beginCloseToEmpty()
+        }
+    }
+
     /// Option A pure local `⏏` action: stops playback and ejects cleanly in place (never opens Library),
-    /// or snaps the empty door shut if already `.openEmpty` / `.ejecting`.
+    /// or re-inserts the track / snaps the door shut if already `.openEmpty` / `.ejecting`.
     private func handleEjectAction() {
         guard !store.isSkinTransitionInputGuarded else { return }
         switch doorState {
         case .openEmpty, .ejecting:
-            beginCloseToEmpty()
+            handleCloseDoorAction()
         case .closedLoaded:
             store.commandBus.stop()
             beginEjectToOpenEmpty(hasTapeToSlideOut: true)
@@ -683,7 +694,7 @@ public struct WalkmanHDPlateDeckView: View {
             guard !Task.isCancelled && choreographyGeneration == gen else { return }
             displayedCassette = .empty
             cassetteSlideYRatio = 0.0
-            cassetteOpacity = 1.0
+            cassetteOpacity = 0.0
             isDoorDetached = false
             doorState = .closedEmpty
             doorChoreographyTask = nil
@@ -1592,6 +1603,8 @@ private struct WalkmanTactileKeyButton: View {
     @State private var isHovered: Bool = false
     @State private var isPressed: Bool = false
     @State private var pushedCursor: Bool = false
+    @State private var pressBeganAt: CFAbsoluteTime = 0
+    @State private var releaseHoldTask: Task<Void, Never>? = nil
 
     private var travelY: CGFloat {
         switch style {
@@ -1773,20 +1786,50 @@ private struct WalkmanTactileKeyButton: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     let inside = CGRect(origin: .zero, size: frame.size).insetBy(dx: -8, dy: -8).contains(value.location)
+                    if inside {
+                        releaseHoldTask?.cancel()
+                        releaseHoldTask = nil
+                    }
                     if isPressed != inside {
                         isPressed = inside
                         if inside {
+                            pressBeganAt = CFAbsoluteTimeGetCurrent()
                             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
                         }
                     }
                 }
                 .onEnded { value in
                     let wasPressed = isPressed
-                    isPressed = false
-                    guard wasPressed else { return }
                     let inside = CGRect(origin: .zero, size: frame.size).insetBy(dx: -8, dy: -8).contains(value.location)
+                    guard wasPressed else {
+                        isPressed = false
+                        return
+                    }
+                    let elapsed = CFAbsoluteTimeGetCurrent() - pressBeganAt
+                    let minVisualHold: Double = isTopPlunger ? 0.11 : 0.08
+                    let remainingHold = max(0.0, minVisualHold - elapsed)
+                    if remainingHold > 0.005 {
+                        releaseHoldTask?.cancel()
+                        releaseHoldTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: UInt64(remainingHold * 1_000_000_000))
+                            guard !Task.isCancelled else { return }
+                            isPressed = false
+                            releaseHoldTask = nil
+                        }
+                    } else {
+                        isPressed = false
+                    }
                     if inside {
-                        action()
+                        if isTopPlunger && remainingHold > 0.01 {
+                            // Let the protruding red/orange cap visibly plunge into the roof before opening the EQ sheet.
+                            let fireDelay = min(0.065, remainingHold)
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: UInt64(fireDelay * 1_000_000_000))
+                                action()
+                            }
+                        } else {
+                            action()
+                        }
                     }
                 }
         )
@@ -1803,6 +1846,8 @@ private struct WalkmanTactileKeyButton: View {
             }
         }
         .onDisappear {
+            releaseHoldTask?.cancel()
+            releaseHoldTask = nil
             if pushedCursor {
                 pushedCursor = false
                 NSCursor.pop()

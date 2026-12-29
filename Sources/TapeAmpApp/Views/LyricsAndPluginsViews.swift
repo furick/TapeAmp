@@ -82,6 +82,145 @@ public final class PlayQueueSelectionStore: ObservableObject {
     public init() {}
 }
 
+/// Non-publishing reference cache for pre-extracted queue search snapshots.
+/// Avoids copying thousands of `TrackRecord` titles/artists on the main thread on every keystroke,
+/// and releases immediately on drawer disappear or queue clear to uphold memory guardrails.
+@MainActor
+private final class PlayQueueSearchSnapshotCache: ObservableObject {
+    var fingerprint: String = ""
+    var items: [PlayQueueSearchHelper.SearchableItem] = []
+
+    func snapshot(for queue: [TrackRecord], fingerprint currentFingerprint: String) -> [PlayQueueSearchHelper.SearchableItem] {
+        if fingerprint == currentFingerprint && items.count == queue.count {
+            return items
+        }
+        var built: [PlayQueueSearchHelper.SearchableItem] = []
+        built.reserveCapacity(queue.count)
+        for idx in 0..<queue.count {
+            let t = queue[idx]
+            built.append(
+                PlayQueueSearchHelper.SearchableItem(
+                    index: idx,
+                    title: t.title,
+                    artist: t.artist,
+                    album: t.album
+                )
+            )
+        }
+        fingerprint = currentFingerprint
+        items = built
+        return built
+    }
+
+    func clear() {
+        fingerprint = ""
+        items.removeAll(keepingCapacity: false)
+    }
+}
+
+/// Focus-isolated queue search bar so clicking into or out of the search `TextField` never invalidates
+/// `PlayQueueDrawerView` (or re-diffs thousands of rows in `LazyVStack`). Keeps the `⌘F` hint in a
+/// non-layout-shifting overlay so AppKit's field editor keeps a stable frame on focus and never cancels
+/// `TextInputUI.CursorUIViewService`.
+private struct PlayQueueSearchBarView: View {
+    @Binding var searchQuery: String
+    let placeholder: String
+    let isSearching: Bool
+    let isFilteringSearch: Bool
+    let hitCount: Int
+    let focusToken: Int
+    let palette: SkinPalette
+    let compactHeader: Bool
+    let onSubmit: () -> Void
+
+    @FocusState private var isSearchFocused: Bool
+
+    var body: some View {
+        let fieldFill: Color = palette.isLCDMonochrome
+            ? palette.primaryText.opacity(isSearchFocused ? 0.13 : 0.07)
+            : palette.cardSurface
+        let fieldStroke: Color = palette.isLCDMonochrome
+            ? palette.primaryText.opacity(isSearchFocused ? 0.72 : 0.28)
+            : (isSearchFocused ? palette.accent.opacity(0.68) : palette.border.opacity(0.95))
+
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(
+                    isSearchFocused
+                        ? (palette.isLCDMonochrome ? palette.primaryText : palette.accent)
+                        : palette.secondaryText.opacity(0.82)
+                )
+
+            TextField(placeholder, text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: compactHeader ? 11 : 11.5))
+                .foregroundColor(palette.primaryText)
+                .focused($isSearchFocused)
+                .onSubmit(onSubmit)
+                .onKeyPress(.escape) {
+                    if !searchQuery.isEmpty {
+                        searchQuery = ""
+                        return .handled
+                    }
+                    if isSearchFocused {
+                        isSearchFocused = false
+                        return .handled
+                    }
+                    return .ignored
+                }
+
+            if isSearching {
+                if !isFilteringSearch {
+                    Text(verbatim: "\(hitCount) 首")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(palette.secondaryText.opacity(0.85))
+                        .fixedSize()
+                }
+
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.secondaryText.opacity(0.82))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("清空搜索 (Esc)")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: compactHeader ? 24 : 26)
+        .overlay(alignment: .trailing) {
+            Text("⌘F")
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundColor(palette.secondaryText.opacity(0.52))
+                .padding(.trailing, 8)
+                .opacity(!isSearching && !isSearchFocused ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .fill(fieldFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .strokeBorder(fieldStroke, lineWidth: isSearchFocused ? 1.05 : 0.85)
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 1)
+        .padding(.bottom, 6)
+        .onChange(of: focusToken) { _, _ in
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
+        }
+    }
+}
+
 /// Live Play Queue & Play History Drawer View (toggle between active queue and recent play history).
 public struct PlayQueueDrawerView: View {
     @ObservedObject var store: TapeAmpStore
@@ -94,8 +233,8 @@ public struct PlayQueueDrawerView: View {
     @State private var filteredHistoryEntries: [PlayHistoryEntry] = []
     @State private var isFilteringSearch: Bool = false
     @State private var filterTask: Task<Void, Never>? = nil
-    @FocusState private var isSearchFocused: Bool
     @StateObject private var queueSelection = PlayQueueSelectionStore()
+    @StateObject private var searchCache = PlayQueueSearchSnapshotCache()
 
     public init(store: TapeAmpStore, palette: SkinPalette, compactHeader: Bool = false) {
         self.store = store
@@ -233,9 +372,14 @@ public struct PlayQueueDrawerView: View {
             }
         }
         .onChange(of: queueFingerprint) { _, _ in
-            if store.playQueue.isEmpty && !searchQuery.isEmpty {
-                searchQuery = ""
-            } else if isSearching && store.queueDrawerMode == .queue {
+            guard !store.playQueue.isEmpty else {
+                searchCache.clear()
+                if !searchQuery.isEmpty {
+                    searchQuery = ""
+                }
+                return
+            }
+            if isSearching && store.queueDrawerMode == .queue {
                 scheduleSearchFilter(immediate: true)
             }
         }
@@ -244,20 +388,16 @@ public struct PlayQueueDrawerView: View {
                 scheduleSearchFilter(immediate: true)
             }
         }
-        .onChange(of: store.queueSearchFocusToken) { _, _ in
-            guard showSearchBar else { return }
-            DispatchQueue.main.async {
-                isSearchFocused = true
-            }
-        }
         .onDisappear {
             filterTask?.cancel()
             filterTask = nil
+            searchCache.clear()
         }
         .alert("清空当前播放队列？", isPresented: $isClearQueueConfirmPresented) {
             Button("取消", role: .cancel) {}
             Button("确认清空", role: .destructive) {
                 searchQuery = ""
+                searchCache.clear()
                 store.clearPlayQueueWithUndo()
             }
         } message: {
@@ -269,84 +409,17 @@ public struct PlayQueueDrawerView: View {
         let hitCount = store.queueDrawerMode == .queue
             ? filteredQueueIndices.count
             : filteredHistoryEntries.count
-        let fieldFill: Color = palette.isLCDMonochrome
-            ? palette.primaryText.opacity(isSearchFocused ? 0.13 : 0.07)
-            : palette.cardSurface
-        let fieldStroke: Color = palette.isLCDMonochrome
-            ? palette.primaryText.opacity(isSearchFocused ? 0.72 : 0.28)
-            : (isSearchFocused ? palette.accent.opacity(0.68) : palette.border.opacity(0.95))
-
-        return HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(
-                    isSearchFocused
-                        ? (palette.isLCDMonochrome ? palette.primaryText : palette.accent)
-                        : palette.secondaryText.opacity(0.82)
-                )
-
-            TextField(
-                store.queueDrawerMode == .queue ? "搜索队列曲目、歌手或拼音…" : "搜索历史记录…",
-                text: $searchQuery
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: compactHeader ? 11 : 11.5))
-            .foregroundColor(palette.primaryText)
-            .focused($isSearchFocused)
-            .onSubmit {
-                playBestSearchMatch()
-            }
-            .onKeyPress(.escape) {
-                if !searchQuery.isEmpty {
-                    searchQuery = ""
-                    return .handled
-                }
-                if isSearchFocused {
-                    isSearchFocused = false
-                    return .handled
-                }
-                return .ignored
-            }
-
-            if isSearching {
-                if !isFilteringSearch {
-                    Text(verbatim: "\(hitCount) 首")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(palette.secondaryText.opacity(0.85))
-                        .fixedSize()
-                }
-
-                Button {
-                    searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.secondaryText.opacity(0.82))
-                        .frame(width: 16, height: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("清空搜索 (Esc)")
-            } else if !isSearchFocused {
-                Text("⌘F")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundColor(palette.secondaryText.opacity(0.52))
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: compactHeader ? 24 : 26)
-        .background(
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .fill(fieldFill)
+        return PlayQueueSearchBarView(
+            searchQuery: $searchQuery,
+            placeholder: store.queueDrawerMode == .queue ? "搜索队列曲目、歌手或拼音…" : "搜索历史记录…",
+            isSearching: isSearching,
+            isFilteringSearch: isFilteringSearch,
+            hitCount: hitCount,
+            focusToken: store.queueSearchFocusToken,
+            palette: palette,
+            compactHeader: compactHeader,
+            onSubmit: playBestSearchMatch
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .strokeBorder(fieldStroke, lineWidth: isSearchFocused ? 1.05 : 0.85)
-        )
-        .padding(.horizontal, 10)
-        .padding(.top, 1)
-        .padding(.bottom, 6)
     }
 
     private func scheduleSearchFilter(immediate: Bool) {
@@ -365,20 +438,7 @@ public struct PlayQueueDrawerView: View {
         isFilteringSearch = true
 
         if mode == .queue {
-            let queue = store.playQueue
-            var snapshot: [PlayQueueSearchHelper.SearchableItem] = []
-            snapshot.reserveCapacity(queue.count)
-            for idx in 0..<queue.count {
-                let t = queue[idx]
-                snapshot.append(
-                    PlayQueueSearchHelper.SearchableItem(
-                        index: idx,
-                        title: t.title,
-                        artist: t.artist,
-                        album: t.album
-                    )
-                )
-            }
+            let snapshot = searchCache.snapshot(for: store.playQueue, fingerprint: queueFingerprint)
             filterTask = Task {
                 if !immediate {
                     try? await Task.sleep(nanoseconds: 55_000_000)

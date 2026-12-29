@@ -2,6 +2,27 @@ import SwiftUI
 import AppKit
 import TapeAmpLibrary
 
+public enum TagEditorSelectAllTarget: Equatable, Sendable {
+    case focusedTextEditor
+    case visibleTrackTable
+    case ignore
+}
+
+public enum TagEditorSelectAllRouter {
+    /// Routes Cmd+A in the Tag Editor window: always preserves native Select All inside focused
+    /// text inputs (`TextField` / `TextEditor` / search bar) and only selects track rows when focus
+    /// is outside text editing and no modal sheet is open.
+    public static func resolve(isFirstResponderTextInput: Bool, hasOpenModalSheet: Bool) -> TagEditorSelectAllTarget {
+        if isFirstResponderTextInput {
+            return .focusedTextEditor
+        }
+        if hasOpenModalSheet {
+            return .ignore
+        }
+        return .visibleTrackTable
+    }
+}
+
 public struct TagEditorWindowView: View {
     @StateObject private var vm: TagEditorViewModel
 
@@ -65,9 +86,28 @@ public struct TagEditorWindowView: View {
                 Button("") { vm.saveChanges() }
                     .keyboardShortcut("s", modifiers: .command)
                     .opacity(0)
-                Button("") { vm.selectAllVisible() }
-                    .keyboardShortcut("a", modifiers: .command)
-                    .opacity(0)
+                Button("") {
+                    let responder = NSApp.keyWindow?.firstResponder
+                    let isTextInput = (responder is NSText) || (responder is NSTextField)
+                    let hasModal = vm.showPolicySheet
+                        || vm.showCoverPickerSheet
+                        || vm.showLyricsPickerSheet
+                        || vm.showSplitAlbumSheet
+                        || vm.showToolboxSheet
+                    switch TagEditorSelectAllRouter.resolve(
+                        isFirstResponderTextInput: isTextInput,
+                        hasOpenModalSheet: hasModal
+                    ) {
+                    case .focusedTextEditor:
+                        NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                    case .visibleTrackTable:
+                        vm.selectAllVisible()
+                    case .ignore:
+                        break
+                    }
+                }
+                .keyboardShortcut("a", modifiers: .command)
+                .opacity(0)
             }
             .frame(width: 0, height: 0)
         )

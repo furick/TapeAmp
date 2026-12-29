@@ -1636,6 +1636,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        store?.flushPersistedPlayQueueNow()
         store?.audioEngine.stop()
     }
 

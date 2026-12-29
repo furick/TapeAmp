@@ -165,6 +165,9 @@ public final class TapeAmpStore: ObservableObject {
     @Published public var volume: Float = 0.85
     @Published public var repeatMode: RepeatMode = .all {
         didSet {
+            if !isRestoringPlaybackModes {
+                UserDefaults.standard.set(repeatMode.rawValue, forKey: "com.tapeamp.repeatMode")
+            }
             if currentTrack != nil && !playQueue.isEmpty {
                 prepareNextGaplessTrack()
             }
@@ -172,11 +175,15 @@ public final class TapeAmpStore: ObservableObject {
     }
     @Published public var isShuffled: Bool = false {
         didSet {
+            if !isRestoringPlaybackModes {
+                UserDefaults.standard.set(isShuffled, forKey: "com.tapeamp.isShuffled")
+            }
             if currentTrack != nil && !playQueue.isEmpty {
                 prepareNextGaplessTrack()
             }
         }
     }
+    private var isRestoringPlaybackModes: Bool = false
     @Published public var playQueue: [TrackRecord] = [] {
         didSet {
             if !isRestoringPersistedQueue {
@@ -428,7 +435,8 @@ public final class TapeAmpStore: ObservableObject {
     private var lastDayWalkmanColorway: WalkmanColorway = .dayBlueSilver
     private var lastNightWalkmanColorway: WalkmanColorway = .nightBlackGold
     private var lastDayCDStyle: CDPlayerStyle = .cd100
-    private var lastObservedSystemScheme: ColorScheme = .dark
+    private var lastObservedSystemScheme: ColorScheme = TapeAmpStore.currentOSColorScheme
+    @Published public private(set) var observedOSColorScheme: ColorScheme = TapeAmpStore.currentOSColorScheme
     @Published public var cassetteRackViewMode: CassetteRackViewMode = .cases
     @Published public var cassetteRackSearchQuery: String = ""
     @Published public var isWalkmanDoorOpen: Bool = false
@@ -569,6 +577,7 @@ public final class TapeAmpStore: ObservableObject {
     private var appDidBecomeActiveObserver: NSObjectProtocol?
     private var workspaceDidWakeObserver: NSObjectProtocol?
     private var screensDidWakeObserver: NSObjectProtocol?
+    private var appAppearanceObservation: NSKeyValueObservation?
     private var preMuteVolume: Float = 0.25
     private var consecutiveUnreachableSkips: Int = 0
     private var plannedNextTrackID: String?
@@ -588,6 +597,10 @@ public final class TapeAmpStore: ObservableObject {
 
     /// True macOS system Light/Dark appearance, immune to any `.preferredColorScheme(...)` override on SwiftUI windows.
     public static var currentOSColorScheme: ColorScheme {
+        if let app = NSApp, app.appearance == nil {
+            let match = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .darkAqua ? .dark : .light
+        }
         if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle"),
            style.caseInsensitiveCompare("Dark") == .orderedSame {
             return .dark
@@ -599,22 +612,35 @@ public final class TapeAmpStore: ObservableObject {
     public func setAppearanceMode(_ mode: LibraryAppearanceMode, systemScheme: ColorScheme) {
         let trueSystem = Self.currentOSColorScheme
         lastObservedSystemScheme = trueSystem
+        if observedOSColorScheme != trueSystem {
+            observedOSColorScheme = trueSystem
+        }
         libraryAppearance = mode
         syncHardwareDayNightVariant(for: mode, systemScheme: trueSystem)
     }
 
-    /// Keeps Follow-System appearance synced when macOS toggles Dark/Light mode live.
-    public func syncSystemAppearanceIfNeeded(_ systemScheme: ColorScheme) {
-        let trueSystem = Self.currentOSColorScheme
-        let changed = lastObservedSystemScheme != trueSystem
+    /// Re-reads the live macOS system Light/Dark appearance and updates both `@Published observedOSColorScheme`
+    /// and hardware Day/Night variants (Walkman / iPod Classic), even when individual windows pin `.preferredColorScheme`.
+    public func refreshSystemAppearanceFromOS(explicitScheme: ColorScheme? = nil) {
+        let trueSystem = explicitScheme ?? Self.currentOSColorScheme
+        let changed = (lastObservedSystemScheme != trueSystem) || (observedOSColorScheme != trueSystem)
         lastObservedSystemScheme = trueSystem
+        if observedOSColorScheme != trueSystem {
+            observedOSColorScheme = trueSystem
+        }
         guard changed, libraryAppearance == .system, activeSkin.supportsAppearanceMode else { return }
         syncHardwareDayNightVariant(for: .system, systemScheme: trueSystem)
     }
 
+    /// Keeps Follow-System appearance synced when macOS toggles Dark/Light mode live.
+    public func syncSystemAppearanceIfNeeded(_ systemScheme: ColorScheme) {
+        _ = systemScheme
+        refreshSystemAppearanceFromOS()
+    }
+
     /// Effective ColorScheme for Day/Night-capable skins.
     public func resolvedColorScheme(systemScheme: ColorScheme) -> ColorScheme {
-        libraryAppearance.colorScheme ?? Self.currentOSColorScheme
+        libraryAppearance.colorScheme ?? observedOSColorScheme
     }
 
     private func syncHardwareDayNightVariant(for mode: LibraryAppearanceMode, systemScheme: ColorScheme) {
@@ -755,6 +781,15 @@ public final class TapeAmpStore: ObservableObject {
             self.channelBalance = restoredDSP.channelBalance
             self.audioEngine.updateDSPConfig(restoredDSP)
         }
+        self.isRestoringPlaybackModes = true
+        if let savedRepeat = UserDefaults.standard.string(forKey: "com.tapeamp.repeatMode"),
+           let mode = RepeatMode(rawValue: savedRepeat) {
+            self.repeatMode = mode
+        }
+        if UserDefaults.standard.object(forKey: "com.tapeamp.isShuffled") != nil {
+            self.isShuffled = UserDefaults.standard.bool(forKey: "com.tapeamp.isShuffled")
+        }
+        self.isRestoringPlaybackModes = false
 
         self.remoteManager.registerCloudPluginFactory { [pluginHost, streamCache] cfg in
             pluginHost.makeCloudSourceProvider(for: cfg, cache: streamCache)
@@ -799,7 +834,14 @@ public final class TapeAmpStore: ObservableObject {
         // Restore last active play queue session (Foobar2000 / Winamp style — paused, zero auto-play)
         restorePersistedQueueIfAvailable()
 
-        // Re-sync volume whenever TapeAmp returns to foreground (e.g. after sleep/wake or Control Center changes)
+        // Real-time macOS system Light/Dark mode observation via native in-process AppKit KVO (0% idle CPU, zero IPC)
+        self.appAppearanceObservation = NSApp?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSystemAppearanceFromOS()
+            }
+        }
+
+        // Re-sync volume & appearance whenever TapeAmp returns to foreground (e.g. after sleep/wake or Control Center changes)
         self.appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -807,6 +849,7 @@ public final class TapeAmpStore: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.syncVolumeFromSystem()
+                self?.refreshSystemAppearanceFromOS()
             }
         }
 
@@ -820,6 +863,7 @@ public final class TapeAmpStore: ObservableObject {
                 guard let self else { return }
                 self.refreshDevices()
                 self.syncVolumeFromSystem()
+                self.refreshSystemAppearanceFromOS()
                 self.audioEngine.requestHardwareRecovery(reason: "NSWorkspace.didWake")
             }
         }
@@ -833,12 +877,14 @@ public final class TapeAmpStore: ObservableObject {
                 guard let self else { return }
                 self.refreshDevices()
                 self.syncVolumeFromSystem()
+                self.refreshSystemAppearanceFromOS()
                 self.audioEngine.requestHardwareRecovery(reason: "NSWorkspace.screensDidWake")
             }
         }
     }
 
     deinit {
+        appAppearanceObservation?.invalidate()
         if let observer = appDidBecomeActiveObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -1882,8 +1928,12 @@ public final class TapeAmpStore: ObservableObject {
     // MARK: - Lightweight Play Queue Session Persistence (Foobar2000 / Winamp Model)
 
     private struct PersistedQueueSession: Codable {
-        var version: Int = 1
+        var version: Int = 2
         var queueIndex: Int
+        var currentTrackID: String?
+        /// Complete ordered track IDs for the entire queue (no 2,000-track truncation!).
+        var trackIDs: [String]?
+        /// Fallback full records for ad-hoc / non-library tracks (plus active track safety copy).
         var tracks: [TrackRecord]
     }
 
@@ -1895,58 +1945,124 @@ public final class TapeAmpStore: ObservableObject {
         return dir.appendingPathComponent("last_queue.json")
     }
 
+    private func buildPersistedQueueSession() -> PersistedQueueSession? {
+        guard !playQueue.isEmpty else { return nil }
+        let allIDs = playQueue.map(\.id)
+        let activeID: String?
+        if let cur = currentTrack, allIDs.contains(cur.id) {
+            activeID = cur.id
+        } else if queueIndex >= 0 && queueIndex < playQueue.count {
+            activeID = playQueue[queueIndex].id
+        } else {
+            activeID = playQueue.first?.id
+        }
+
+        // Persist full records only for ad-hoc (non-library) tracks + the active track as fallback,
+        // while keeping the entire ordered `trackIDs` list intact even for 10,000+ track queues.
+        var fallbackRecords: [TrackRecord] = []
+        var seenFallbackIDs: Set<String> = []
+        for t in playQueue {
+            if t.sourceId == "adhoc" || t.id == activeID {
+                if seenFallbackIDs.insert(t.id).inserted {
+                    var copy = t
+                    copy.embeddedLyrics = ""
+                    fallbackRecords.append(copy)
+                }
+            }
+        }
+        return PersistedQueueSession(
+            version: 2,
+            queueIndex: queueIndex,
+            currentTrackID: activeID,
+            trackIDs: allIDs,
+            tracks: fallbackRecords
+        )
+    }
+
     private func schedulePersistPlayQueue() {
         persistQueueTask?.cancel()
-        let snapshotTracks = Array(playQueue.prefix(2000)).map { t -> TrackRecord in
-            var copy = t
-            copy.embeddedLyrics = "" // Keep persisted queue JSON featherweight
-            return copy
-        }
-        let snapshotIndex = queueIndex
+        let payload = buildPersistedQueueSession()
         let destURL = Self.persistedQueueFileURL
         persistQueueTask = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
-            if snapshotTracks.isEmpty {
+            if let payload {
+                if let data = try? JSONEncoder().encode(payload) {
+                    try? data.write(to: destURL, options: .atomic)
+                }
+            } else {
                 try? FileManager.default.removeItem(at: destURL)
-                return
             }
-            let payload = PersistedQueueSession(version: 1, queueIndex: snapshotIndex, tracks: snapshotTracks)
+        }
+    }
+
+    /// Synchronously flushes the current play queue & exact active track ID on app termination
+    /// so quitting within the 350ms debounce window never loses the latest track switch.
+    public func flushPersistedPlayQueueNow() {
+        persistQueueTask?.cancel()
+        persistQueueTask = nil
+        let destURL = Self.persistedQueueFileURL
+        if let payload = buildPersistedQueueSession() {
             if let data = try? JSONEncoder().encode(payload) {
                 try? data.write(to: destURL, options: .atomic)
             }
+        } else {
+            try? FileManager.default.removeItem(at: destURL)
         }
     }
 
     private func restorePersistedQueueIfAvailable() {
         let url = Self.persistedQueueFileURL
         guard let data = try? Data(contentsOf: url),
-              let session = try? JSONDecoder().decode(PersistedQueueSession.self, from: data),
-              !session.tracks.isEmpty else {
+              let session = try? JSONDecoder().decode(PersistedQueueSession.self, from: data) else {
             return
         }
+        let orderedIDs: [String]
+        if let ids = session.trackIDs, !ids.isEmpty {
+            orderedIDs = ids
+        } else {
+            orderedIDs = session.tracks.map(\.id)
+        }
+        guard !orderedIDs.isEmpty else { return }
+
+        // Single fast batch DB map lookup instead of N per-track SQLite queries on launch
+        var dbByID: [String: TrackRecord] = [:]
+        for t in database.fetchAllTracks() {
+            dbByID[t.id] = t
+        }
+        var fallbackByID: [String: TrackRecord] = [:]
+        for t in session.tracks {
+            fallbackByID[t.id] = t
+        }
+
         let fm = FileManager.default
         var restored: [TrackRecord] = []
-        restored.reserveCapacity(session.tracks.count)
-        for t in session.tracks {
-            if t.originType == .local && !fm.fileExists(atPath: t.filePath) {
+        restored.reserveCapacity(orderedIDs.count)
+        for id in orderedIDs {
+            guard let candidate = dbByID[id] ?? fallbackByID[id] else { continue }
+            if candidate.originType == .local && !fm.fileExists(atPath: candidate.filePath) {
                 continue
             }
-            if let fresh = database.fetchTrack(id: t.id) {
-                restored.append(fresh)
-            } else {
-                restored.append(t)
-            }
+            restored.append(candidate)
         }
         guard !restored.isEmpty else { return }
+
+        let safeIdx: Int
+        if let targetID = session.currentTrackID,
+           let exactIdx = restored.firstIndex(where: { $0.id == targetID }) {
+            safeIdx = exactIdx
+        } else {
+            safeIdx = max(0, min(session.queueIndex, restored.count - 1))
+        }
+
         isRestoringPersistedQueue = true
         self.playQueue = restored
-        let safeIdx = max(0, min(session.queueIndex, restored.count - 1))
         self.queueIndex = safeIdx
-        let track = restored[safeIdx]
-        self.currentTrack = track
-        loadArtworkForCurrentTrack(track)
-        loadLyrics(for: track)
+        let rawTrack = restored[safeIdx]
+        let hydratedActive = database.fetchTrack(id: rawTrack.id) ?? rawTrack
+        self.currentTrack = hydratedActive
+        loadArtworkForCurrentTrack(hydratedActive)
+        loadLyrics(for: hydratedActive)
         isRestoringPersistedQueue = false
     }
 
@@ -2108,6 +2224,8 @@ public final class TapeAmpStore: ObservableObject {
                     return try await provider.openByteSource(for: entry)
                 },
                 filenameHint: (track.filePath as NSString).lastPathComponent,
+                cueStartFrame: track.cueStartFrame,
+                cueEndFrame: track.cueEndFrame,
                 replayGainTrackDB: track.replayGainTrackDB,
                 replayGainAlbumDB: track.replayGainAlbumDB,
                 replayGainPeak: track.replayGainPeak

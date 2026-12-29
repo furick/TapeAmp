@@ -1072,6 +1072,18 @@ func runV2Tests() async {
         try await testFLACEdgeCasesCoverFailureAndBackgroundCachePurgeGuard()
     }
 
+    await runTest("P0 Hearing-Safety Guard: HAL Ring Reset, Lock-Free Flush, Frame Alignment, Underrun Arming, NaN Sanitizer & 24/192->96kHz Downsample") {
+        try testP0HearingSafetyHALRingResetLockFreeFlushAndSanitizerGuard()
+    }
+
+    await runTest("Sample-Accurate Gapless Playback Bit-Exact Split-File Parity (Continuous Non-Aligned Cut & Async PreopenSlot)") {
+        try testSampleAccurateGaplessBitExactSplitFileParity()
+    }
+
+    await runTest("UX & Stability Guard: Queue Search Isolation, macOS Light/Dark KVO, Full-Queue/Shuffle Persist, Walkman Door/Plunger, Tag Cmd+A & Pure Gapless Cleanliness") {
+        try testUXStabilityAndPureGaplessBranchGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -4412,6 +4424,446 @@ func testFLACEdgeCasesCoverFailureAndBackgroundCachePurgeGuard() async throws {
 
     let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
     try assertTrue(storeSrc.contains("WalkmanHDPlateDeckView.clearPlateSliceCache()"), "enterBackgroundLowMemoryMode must purge WalkmanPlateSliceCache")
+}
+
+func testP0HearingSafetyHALRingResetLockFreeFlushAndSanitizerGuard() throws {
+    // 1. Float & Double hearing-safety sanitizers (NaN / ±Inf -> 0.0, finite clamped to [-1, 1])
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(.nan), 0.0, "NaN Float must sanitize to 0.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(.infinity), 0.0, "+Inf Float must sanitize to 0.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(-.infinity), 0.0, "-Inf Float must sanitize to 0.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(1e30), 1.0, "+1e30 Float must clamp to 1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(-1e30), -1.0, "-1e30 Float must clamp to -1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputFloat(0.25), 0.25, "Normal Float must pass untouched")
+
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(.nan), 0.0, "NaN Double must sanitize to 0.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(.infinity), 0.0, "+Inf Double must sanitize to 0.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(-.infinity), 0.0, "-Inf Double must sanitize to 0.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(1e300), 1.0, "+1e300 Double must clamp to 1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(-1e300), -1.0, "-1e300 Double must clamp to -1.0")
+    try assertEqual(CoreAudioHALOutput.sanitizeOutputDouble(-0.5), -0.5, "Normal Double must pass untouched")
+
+    // 2. Lock-free C ring buffer whole-frame alignment, full-buffer flush reclaim & underrun/drain tracking
+    guard let rb = pd_ring_create(4096) else {
+        throw TestFailure(message: "Failed to create PDRingBuffer")
+    }
+    defer { pd_ring_destroy(rb) }
+
+    let cap = pd_ring_capacity(rb)
+    try assertTrue(cap >= 4096 && (cap & (cap - 1)) == 0, "Ring capacity must be power-of-two >= 4096")
+
+    let src50 = [UInt8](repeating: 0x5A, count: 50)
+    let wAligned = src50.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, 50, 16) }
+    try assertEqual(wAligned, 48, "pd_ring_write_aligned(50, stride 16) must write exactly 48 bytes")
+
+    var dst30 = [UInt8](repeating: 0, count: 30)
+    let rAligned = dst30.withUnsafeMutableBufferPointer { pd_ring_read_aligned(rb, $0.baseAddress!, 30, 16) }
+    try assertEqual(rAligned, 16, "pd_ring_read_aligned(30, stride 16) must read exactly 16 bytes")
+    try assertEqual(pd_ring_available_read(rb), 32, "32 aligned bytes must remain readable")
+
+    // Fill to capacity, lock-free flush, then consumer tick must immediately reclaim full writable space
+    pd_ring_reset(rb)
+    let fullChunk = [UInt8](repeating: 0x33, count: cap)
+    let filled = fullChunk.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, cap, 16) }
+    try assertEqual(filled, cap, "Ring buffer must fill to full capacity")
+    try assertEqual(pd_ring_available_write(rb), 0, "Full ring must report 0 writable bytes")
+
+    pd_ring_arm_underrun_tracking(rb)
+    try assertTrue(pd_ring_is_underrun_tracking_armed(rb), "Underrun tracking must arm cleanly")
+    pd_ring_flush_lockfree(rb)
+    try assertTrue(!pd_ring_is_underrun_tracking_armed(rb), "Lock-free flush must disarm underrun tracking")
+    try assertEqual(pd_ring_available_read(rb), 0, "Lock-free flush must drop all queued bytes immediately")
+    var drainProbe = [UInt8](repeating: 0, count: 64)
+    let afterFlushRead = drainProbe.withUnsafeMutableBufferPointer { pd_ring_read_aligned(rb, $0.baseAddress!, 64, 16) }
+    try assertEqual(afterFlushRead, 0, "Consumer read immediately after flush must return 0 bytes and advance read_pos")
+    try assertEqual(pd_ring_available_write(rb), cap, "Consumer advance after flush must reclaim 100% ring capacity without deadlock")
+
+    // Intentional drain flag disarms underrun tracking and auto-clears on next aligned write
+    pd_ring_arm_underrun_tracking(rb)
+    pd_ring_set_intentional_drain(rb, true)
+    try assertTrue(pd_ring_is_intentional_drain(rb), "Intentional drain flag must be set")
+    try assertTrue(!pd_ring_is_underrun_tracking_armed(rb), "Intentional drain must disarm underrun tracking")
+    _ = src50.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, 32, 16) }
+    try assertTrue(!pd_ring_is_intentional_drain(rb), "Subsequent aligned PCM write must clear intentional drain flag")
+
+    // 3. Concurrent SPSC + lock-free flush stress (0 misaligned reads, 0 underflow, 0 deadlocks)
+    pd_ring_reset(rb)
+    final class RingStressState: @unchecked Sendable {
+        let rb: OpaquePointer
+        let cap: Int
+        let lock = NSLock()
+        var stop = false
+        var misalignmentCount = 0
+        var overflowReadCount = 0
+        var totalReadBytes = 0
+        init(rb: OpaquePointer, cap: Int) { self.rb = rb; self.cap = cap }
+    }
+    let stress = RingStressState(rb: rb, cap: cap)
+    let stressGroup = DispatchGroup()
+    stressGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        var out = [UInt8](repeating: 0, count: 256)
+        while true {
+            let n = out.withUnsafeMutableBufferPointer { pd_ring_read_aligned(stress.rb, $0.baseAddress!, 256, 16) }
+            let avail = pd_ring_available_read(stress.rb)
+            if (n % 16) != 0 || avail > stress.cap {
+                stress.lock.lock()
+                if (n % 16) != 0 { stress.misalignmentCount += 1 }
+                if avail > stress.cap { stress.overflowReadCount += 1 }
+                stress.lock.unlock()
+            }
+            if n > 0 {
+                stress.lock.lock()
+                stress.totalReadBytes += n
+                stress.lock.unlock()
+            } else {
+                stress.lock.lock()
+                let done = stress.stop
+                stress.lock.unlock()
+                if done { break }
+                usleep(50)
+            }
+        }
+        stressGroup.leave()
+    }
+    let payload = [UInt8](repeating: 0x22, count: 320)
+    for iter in 0..<400 {
+        _ = payload.withUnsafeBufferPointer { pd_ring_write_aligned(rb, $0.baseAddress!, 320, 16) }
+        if iter % 37 == 0 {
+            pd_ring_flush_lockfree(rb)
+        }
+        usleep(40)
+    }
+    stress.lock.lock()
+    stress.stop = true
+    stress.lock.unlock()
+    try assertEqual(stressGroup.wait(timeout: .now() + 3.0), .success, "Concurrent ring stress consumer must terminate promptly")
+    try assertEqual(stress.misalignmentCount, 0, "Concurrent lock-free flush must never break 16-byte frame alignment")
+    try assertEqual(stress.overflowReadCount, 0, "Concurrent lock-free flush must never underflow w - r")
+    try assertTrue(stress.totalReadBytes > 0, "Concurrent ring stress must transfer aligned audio bytes")
+
+    // 4. CoreAudioHALOutput.writePCM frame alignment (default .f32 stereo = 8B/frame: 100B -> 96B) + flushRingBuffer()
+    let hal = CoreAudioHALOutput(ringBufferBytes: 64 * 1024)
+    let writtenHAL = hal.writePCM(Data(repeating: 0, count: 100))
+    try assertEqual(writtenHAL, 96, "CoreAudioHALOutput.writePCM must align writes to whole frames (100B -> 96B)")
+    try assertEqual(hal.ringBufferAvailableRead, 96, "HAL ring readable bytes must match aligned write")
+    hal.flushRingBuffer()
+    try assertEqual(hal.ringBufferAvailableRead, 0, "HAL flushRingBuffer must clear queued audio")
+
+    // 5. DSPPipeline 24-bit/192kHz (.s32 left-aligned) -> 96kHz (.f64) sine downsample + NaN/±Inf neutralization
+    let dsp64 = DSPPipeline(config: DSPConfiguration(
+        isPureDirectBypass: true,
+        peqEnabled: false,
+        headphoneEQEnabled: false,
+        replayGainMode: .off,
+        upsampleMode: .autoOnly,
+        processingPrecision: .float64
+    ))
+    let inFrames = 4096
+    var s32In = [Int32](repeating: 0, count: inFrames * 2)
+    for f in 0..<inFrames {
+        let s = sin(2.0 * .pi * 1000.0 * Double(f) / 192_000.0) * 0.5
+        let q = Int32((s * 2_147_483_647.0).rounded()) & ~Int32(0xFF) // 24-bit left-aligned in Int32
+        s32In[f * 2] = q
+        s32In[f * 2 + 1] = q
+    }
+    let s32Data = s32In.withUnsafeBytes { Data($0) }
+    var peakDown: Double = 0
+    var outFramesTotal = 0
+    for _ in 0..<4 {
+        let blk = dsp64.process(
+            inputData: s32Data,
+            inputFormat: .s32,
+            frameCount: inFrames,
+            channels: 2,
+            sourceRate: 192_000,
+            outputRate: 96_000,
+            softwareVolume: 1.0,
+            replayGainLinear: 1.0,
+            preferredOutputFormat: .f64
+        )
+        try assertEqual(blk.format, .f64, "192k->96k float64 downsample must emit .f64")
+        outFramesTotal += blk.frameCount
+        blk.data.withUnsafeBytes { raw in
+            let doubles = raw.bindMemory(to: Double.self)
+            for v in doubles {
+                if !v.isFinite || abs(v) > 1.0 {
+                    peakDown = .infinity
+                    break
+                }
+                peakDown = max(peakDown, abs(v))
+            }
+        }
+    }
+    try assertTrue(outFramesTotal > 0, "192k->96k downsample must emit resampled frames")
+    try assertTrue(peakDown.isFinite && peakDown >= 0.45 && peakDown <= 0.55,
+                   "24/192->96kHz 0.5-amp sine peak must stay in [0.45, 0.55], got \(peakDown)")
+
+    // NaN / ±Inf injection into both Float64 and Float32 DSP paths must sanitize to 0.0
+    let toxicDoubles: [Double] = [.nan, .infinity, -.infinity, 2.5, -2.5, 0.25]
+    let toxicData = toxicDoubles.withUnsafeBytes { Data($0) }
+    let dspSan64 = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: false, processingPrecision: .float64))
+    let blkSan64 = dspSan64.process(
+        inputData: toxicData, inputFormat: .f64, frameCount: 3, channels: 2,
+        sourceRate: 48_000, outputRate: 48_000, softwareVolume: 1.0, replayGainLinear: 1.0, preferredOutputFormat: .f64
+    )
+    blkSan64.data.withUnsafeBytes { raw in
+        let out = Array(raw.bindMemory(to: Double.self))
+        if out.count != 6 || out[0] != 0.0 || out[1] != 0.0 || out[2] != 0.0 || out[3] > 1.0 || out[4] < -1.0 || !out.allSatisfy(\.isFinite) {
+            peakDown = -1.0
+        }
+    }
+    try assertTrue(peakDown > 0, "Float64 DSP path must neutralize NaN/±Inf to 0.0 and clamp within [-1, 1]")
+
+    let dspSan32 = DSPPipeline(config: DSPConfiguration(isPureDirectBypass: false, processingPrecision: .float32))
+    let blkSan32 = dspSan32.process(
+        inputData: toxicData, inputFormat: .f64, frameCount: 3, channels: 2,
+        sourceRate: 48_000, outputRate: 48_000, softwareVolume: 1.0, replayGainLinear: 1.0, preferredOutputFormat: .f32
+    )
+    var f32OK = true
+    blkSan32.data.withUnsafeBytes { raw in
+        let out = Array(raw.bindMemory(to: Float.self))
+        if out.count != 6 || out[0] != 0.0 || out[1] != 0.0 || out[2] != 0.0 || out[3] > 1.0 || out[4] < -1.0 || !out.allSatisfy(\.isFinite) {
+            f32OK = false
+        }
+    }
+    try assertTrue(f32OK, "Float32 DSP path must neutralize NaN/±Inf to 0.0 and clamp within [-1, 1]")
+
+    // 6. Source-level invariants on CoreAudioHALOutput & TapeAmpAudioEngine
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let halSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/CoreAudioHALOutput.swift"), encoding: .utf8)
+    let engSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/TapeAmpAudioEngine.swift"), encoding: .utf8)
+
+    if let cfgRange = halSrc.range(of: "let asbd = readStreamVirtualOrPhysicalFormat"),
+       let resetRange = halSrc.range(of: "pd_ring_reset(rtContext.ringBuffer)", range: cfgRange.upperBound..<halSrc.endIndex),
+       let fmtRange = halSrc.range(of: "rtContext.inputFormat = inputFormat", range: cfgRange.upperBound..<halSrc.endIndex) {
+        try assertTrue(resetRange.lowerBound < fmtRange.lowerBound,
+                       "configureAndStart must call pd_ring_reset BEFORE updating rtContext.inputFormat")
+    } else {
+        throw TestFailure(message: "Could not verify pd_ring_reset ordering in CoreAudioHALOutput.configureAndStart")
+    }
+    try assertTrue(halSrc.contains("pd_ring_read_aligned("), "HAL IOProc must use frame-aligned pd_ring_read_aligned")
+    try assertTrue(halSrc.contains("pd_ring_flush_lockfree("), "HAL flushRingBuffer must use lock-free drop cursor while running")
+    try assertTrue(halSrc.contains("sanitizeOutputFloat(") && halSrc.contains("sanitizeOutputDouble("),
+                   "HAL output adapters must pass all float/double samples through hearing-safety sanitizer")
+
+    if let ioStart = halSrc.range(of: "private static let ioProcCallback: AudioDeviceIOProc =") {
+        let ioTail = String(halSrc[ioStart.lowerBound...])
+        try assertTrue(!ioTail.contains("print(") && !ioTail.contains("NSLog(") && !ioTail.contains("FileHandle("),
+                       "CoreAudio real-time ioProcCallback must NEVER log or perform file I/O")
+    } else {
+        throw TestFailure(message: "Could not locate ioProcCallback in CoreAudioHALOutput.swift")
+    }
+
+    try assertTrue(engSrc.contains("halOutput.beginIntentionalDrain()"),
+                   "TapeAmpAudioEngine must mark intentional drain before cross-rate HAL switches and EOF drains")
+    try assertTrue(engSrc.contains("skipWriteAfterLiveRateSwitch"),
+                   "TapeAmpAudioEngine must skip writing pre-switch chunk after mid-track live rate switch")
+    try assertTrue(engSrc.contains("let alignStride = max(1, stream.format.channels * currentHALFormat.bytesPerSample)"),
+                   "TapeAmpAudioEngine must frame-align ring writes to currentHALFormat.bytesPerSample")
+    try assertTrue(engSrc.contains("private final class PreopenSlot"),
+                   "TapeAmpAudioEngine must pre-open next gapless track asynchronously via PreopenSlot")
+}
+
+func testSampleAccurateGaplessBitExactSplitFileParity() throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_gapless_e2e_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func writePCM16WAV(samples: [Int16], sampleRate: Int, channels: Int, to path: String) throws {
+        let dataBytes = samples.count * 2
+        var data = Data(capacity: 44 + dataBytes)
+        func le32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
+        func le16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
+        data.append(contentsOf: "RIFF".utf8); le32(UInt32(36 + dataBytes))
+        data.append(contentsOf: "WAVEfmt ".utf8); le32(16); le16(1); le16(UInt16(channels))
+        le32(UInt32(sampleRate)); le32(UInt32(sampleRate * channels * 2))
+        le16(UInt16(channels * 2)); le16(16)
+        data.append(contentsOf: "data".utf8); le32(UInt32(dataBytes))
+        samples.withUnsafeBufferPointer { buf in
+            data.append(UnsafeBufferPointer(
+                start: UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self),
+                count: dataBytes
+            ))
+        }
+        try data.write(to: URL(fileURLWithPath: path))
+    }
+
+    final class CaptureCollector: @unchecked Sendable {
+        let lock = NSLock()
+        var samples: [Float] = []
+        var events: [(String, Bool, String?)] = []
+        func append(_ blk: [Float]) {
+            lock.lock(); samples.append(contentsOf: blk); lock.unlock()
+        }
+        func recordEvent(_ fid: String, _ cont: Bool, _ nid: String?) {
+            lock.lock(); events.append((fid, cont, nid)); lock.unlock()
+        }
+    }
+
+    func runCapture(tracks: [PlayableTrackDescriptor]) throws -> (samples: [Float], events: [(String, Bool, String?)], underruns: UInt64) {
+        let dspCfg = DSPConfiguration(
+            isPureDirectBypass: true,
+            peqEnabled: false,
+            headphoneEQEnabled: false,
+            replayGainMode: .off,
+            upsampleMode: .autoOnly,
+            processingPrecision: .float64
+        )
+        let engine = TapeAmpAudioEngine(dspConfig: dspCfg)
+        let collector = CaptureCollector()
+        let doneSem = DispatchSemaphore(value: 0)
+
+        engine.enableVirtualCaptureForTesting(
+            CoreAudioHALOutput.VirtualCaptureConfig(
+                fixedSampleRate: 0,
+                channels: 2,
+                blockFrames: 512,
+                callbackIntervalMicroseconds: 400,
+                realTimePacing: false,
+                physicalIsFloat: true,
+                physicalBitsPerChannel: 32
+            ),
+            supportedSampleRates: [44100, 48000, 88200, 96000],
+            autoSampleRate: true
+        ) { blk in
+            collector.append(blk)
+        }
+        engine.onTrackFinished = { fid, cont, nid in
+            collector.recordEvent(fid, cont, nid)
+            if !cont { doneSem.signal() }
+        }
+        if tracks.count >= 2 {
+            engine.setNextGaplessTrack(tracks[1])
+        }
+        engine.play(track: tracks[0])
+        let res = doneSem.wait(timeout: .now() + 15.0)
+        let underruns = engine.ioProcUnderrunCount
+        engine.disableVirtualCaptureForTesting()
+        try assertEqual(res, .success, "Virtual HAL gapless playback must complete before timeout")
+        return (collector.samples, collector.events, underruns)
+    }
+
+    func verifyBitExactParity(label: String, fullPath: String, p1Path: String, p2Path: String, expectedFrames: Int) throws {
+        let dFull = PlayableTrackDescriptor(id: "\(label)-full", title: "Full", artist: "Test", album: "Gapless", localFilePath: fullPath)
+        let dP1 = PlayableTrackDescriptor(id: "\(label)-p1", title: "Part1", artist: "Test", album: "Gapless", localFilePath: p1Path)
+        let dP2 = PlayableTrackDescriptor(id: "\(label)-p2", title: "Part2", artist: "Test", album: "Gapless", localFilePath: p2Path)
+
+        let fullRun = try runCapture(tracks: [dFull])
+        let splitRun = try runCapture(tracks: [dP1, dP2])
+
+        try assertEqual(fullRun.samples.count / 2, expectedFrames, "\(label) full capture must emit exact \(expectedFrames) frames")
+        try assertEqual(splitRun.samples.count / 2, expectedFrames, "\(label) split gapless capture must emit exact \(expectedFrames) frames (0 extra silence, 0 dropped/dup frames)")
+        try assertEqual(splitRun.underruns, 0, "\(label) gapless transition must incur 0 IOProc underruns")
+        try assertEqual(splitRun.events.count, 2, "\(label) split playback must emit 2 track-finished events")
+        try assertTrue(splitRun.events[0].0 == "\(label)-p1" && splitRun.events[0].1 == true && splitRun.events[0].2 == "\(label)-p2",
+                       "\(label) part 1 must hand off gaplessly into part 2")
+        try assertTrue(splitRun.events[1].0 == "\(label)-p2" && splitRun.events[1].1 == false && splitRun.events[1].2 == nil,
+                       "\(label) part 2 must terminate cleanly at EOF")
+
+        let hashFull = fullRun.samples.withUnsafeBytes { SHA256.hash(data: $0) }
+        let hashSplit = splitRun.samples.withUnsafeBytes { SHA256.hash(data: $0) }
+        try assertEqual(hashSplit, hashFull, "\(label) split gapless PCM stream must be 100% SHA-256 bit-identical to uncut file")
+    }
+
+    let sr = 44_100
+    let totalFrames = sr * 8 // 352,800 frames (8.0s)
+    let splitFrame = 177_539 // Non-aligned to 512 / 2048 / 4096 inside loud non-zero audio
+    var pcm = [Int16](repeating: 0, count: totalFrames * 2)
+    for f in 0..<totalFrames {
+        let t = Double(f) / Double(sr)
+        let env = 0.45 + 0.15 * sin(2.0 * .pi * 0.37 * t)
+        let l = env * (0.65 * sin(2.0 * .pi * 440.0 * t) + 0.35 * sin(2.0 * .pi * 659.25 * t + 0.4))
+        let r = env * (0.60 * sin(2.0 * .pi * 554.37 * t + 0.9) + 0.40 * sin(2.0 * .pi * 880.0 * t + 1.2))
+        pcm[f * 2] = Int16((l * 32767.0).rounded())
+        pcm[f * 2 + 1] = Int16((r * 32767.0).rounded())
+    }
+
+    let fullWav = dir.appendingPathComponent("full.wav").path
+    let p1Wav = dir.appendingPathComponent("part1.wav").path
+    let p2Wav = dir.appendingPathComponent("part2.wav").path
+    try writePCM16WAV(samples: pcm, sampleRate: sr, channels: 2, to: fullWav)
+    try writePCM16WAV(samples: Array(pcm[0..<(splitFrame * 2)]), sampleRate: sr, channels: 2, to: p1Wav)
+    try writePCM16WAV(samples: Array(pcm[(splitFrame * 2)..<(totalFrames * 2)]), sampleRate: sr, channels: 2, to: p2Wav)
+
+    try verifyBitExactParity(label: "WAV", fullPath: fullWav, p1Path: p1Wav, p2Path: p2Wav, expectedFrames: totalFrames)
+
+    let ffmpegBin = "/opt/homebrew/bin/ffmpeg"
+    if FileManager.default.isExecutableFile(atPath: ffmpegBin) {
+        func encodeFLAC(_ src: String, _ dst: String) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: ffmpegBin)
+            p.arguments = ["-nostdin", "-y", "-v", "error", "-i", src, "-c:a", "flac", dst]
+            p.standardInput = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            try assertEqual(p.terminationStatus, 0, "ffmpeg FLAC encode failed for \(dst)")
+        }
+        let fullFlac = dir.appendingPathComponent("full.flac").path
+        let p1Flac = dir.appendingPathComponent("part1.flac").path
+        let p2Flac = dir.appendingPathComponent("part2.flac").path
+        try encodeFLAC(fullWav, fullFlac)
+        try encodeFLAC(p1Wav, p1Flac)
+        try encodeFLAC(p2Wav, p2Flac)
+        try verifyBitExactParity(label: "FLAC", fullPath: fullFlac, p1Path: p1Flac, p2Path: p2Flac, expectedFrames: totalFrames)
+    }
+}
+
+func testUXStabilityAndPureGaplessBranchGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let lyricsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let appSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/FloatingWindowsAndApp.swift"), encoding: .utf8)
+    let baySrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/Walkman/WalkmanCassetteBayView.swift"), encoding: .utf8)
+    let hdSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Skins/Walkman/WalkmanHDPlateView.swift"), encoding: .utf8)
+    let tagWinSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagEditorWindowView.swift"), encoding: .utf8)
+    let tagTblSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagTrackTableView.swift"), encoding: .utf8)
+    let settingsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/BatchTagAndSourceWizards.swift"), encoding: .utf8)
+    let engSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/TapeAmpAudioEngine.swift"), encoding: .utf8)
+    let halSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/CoreAudioHALOutput.swift"), encoding: .utf8)
+    let typesSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpAudio/AudioTypes.swift"), encoding: .utf8)
+
+    // 1. Play Queue search focus isolation & snapshot cache (zero main-thread hitch on focus)
+    try assertTrue(lyricsSrc.contains("private struct PlayQueueSearchBarView: View"), "PlayQueueSearchBarView must isolate @FocusState from queue rows")
+    try assertTrue(lyricsSrc.contains("private final class PlayQueueSearchSnapshotCache: ObservableObject"), "PlayQueue must pre-build search snapshot off-focus")
+    try assertTrue(lyricsSrc.contains(".overlay(alignment: .trailing)"), "PlayQueue search ⌘F / clear hint must use non-layout-shifting trailing overlay")
+
+    // 2. macOS Light/Dark automatic KVO sync (zero polling, zero DistributedNotificationCenter lag)
+    try assertTrue(storeSrc.contains("NSApp?.observe(\\.effectiveAppearance"), "TapeAmpStore must observe NSApp.effectiveAppearance via KVO")
+    try assertTrue(!storeSrc.contains("DistributedNotificationCenter"), "TapeAmpStore must not rely on fragile DistributedNotificationCenter for theme sync")
+    try assertTrue(storeSrc.contains("@Published public private(set) var observedOSColorScheme"), "TapeAmpStore must publish observedOSColorScheme reactively")
+
+    // 3. Full-queue persistence (no 2000-track truncation), exact currentTrackID, Shuffle/Repeat persistence & quit flush
+    try assertTrue(!storeSrc.contains("playQueue.prefix(2000)"), "Queue persistence must not truncate queues at 2000 tracks")
+    try assertTrue(storeSrc.contains("var currentTrackID: String?"), "PersistedQueueSession must store exact currentTrackID")
+    try assertTrue(storeSrc.contains("\"com.tapeamp.isShuffled\"") && storeSrc.contains("\"com.tapeamp.repeatMode\""),
+                   "TapeAmpStore must persist Shuffle and Repeat modes across restarts")
+    try assertTrue(appSrc.contains("flushPersistedPlayQueueNow()"), "applicationWillTerminate must flush persisted queue synchronously")
+
+    // 4. Walkman door close cassette re-insertion & orange/red EQ plunger visual press hold
+    try assertTrue(baySrc.contains("if !isDoorDetached && displayInfo.isLoaded"), "WalkmanCassetteBayView must not render phantom empty cassette when unloaded")
+    try assertTrue(hdSrc.contains("private func handleCloseDoorAction()"), "WalkmanHDPlateView must re-insert active cassette consistently on door close")
+    try assertTrue(hdSrc.contains("let minVisualHold: Double = isTopPlunger ? 0.11 : 0.08") && hdSrc.contains("releaseHoldTask"),
+                   "Walkman top plunger must maintain minimum visual press hold so quick clicks always register visibly")
+
+    // 5. Tag Editor Cmd+A routing respects active NSText / NSTextField & resigns text focus on track row click
+    try assertTrue(tagWinSrc.contains("public enum TagEditorSelectAllRouter"), "TagEditorWindowView must route Cmd+A via TagEditorSelectAllRouter")
+    try assertTrue(tagWinSrc.contains("#selector(NSText.selectAll(_:))"), "TagEditorWindowView must forward Cmd+A to focused NSText field editor")
+    try assertTrue(tagTblSrc.contains("if NSApp.keyWindow?.firstResponder is NSText") && tagTblSrc.contains("makeFirstResponder(nil)"),
+                   "TagTrackTableView must resign NSText first responder when clicking track rows")
+
+    // 6. Pure Gapless branch cleanliness (zero Crossfade / Sequential Fade UI or engine remnants)
+    try assertTrue(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Sources/TapeAmpAudio/CrossfadeEngine.swift").path),
+                   "Pure gapless branch must NOT contain CrossfadeEngine.swift")
+    for (name, src) in [
+        ("BatchTagAndSourceWizards.swift", settingsSrc),
+        ("TapeAmpStore.swift", storeSrc),
+        ("TapeAmpAudioEngine.swift", engSrc),
+        ("CoreAudioHALOutput.swift", halSrc),
+        ("AudioTypes.swift", typesSrc)
+    ] {
+        try assertTrue(!src.contains("crossfadeConfig") && !src.contains("TrackTransitionMode") && !src.contains("CrossfadeConfiguration") && !src.contains("rt_fade_"),
+                       "Pure gapless branch file \(name) must not contain Crossfade / Sequential Fade symbols")
+    }
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

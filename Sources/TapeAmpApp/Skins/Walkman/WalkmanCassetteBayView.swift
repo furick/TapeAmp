@@ -113,7 +113,7 @@ struct WalkmanCassetteBayView: View {
                 // When the 3D hinged door is closed & seated, the cassette sits recessed BEHIND the HD cutout bezel
                 // for razor-sharp edge depth. When the door flips open or swaps, the cassette rides inside the
                 // unclipped 3D hinged door pocket in `overlayLayer` so it visibly rises out of the angled lid!
-                if !isDoorDetached {
+                if !isDoorDetached && displayInfo.isLoaded {
                     WalkmanCassetteShellView(
                         clock: clock,
                         displayInfo: displayInfo,
@@ -1649,7 +1649,7 @@ struct WalkmanCassetteGlassOverlay: View {
                     }
 
                     // 2) Riding Cassette Shell (slides smoothly UP & OUT / DOWN & IN of the tilted open door pocket!)
-                    if isDoorDetached {
+                    if isDoorDetached && displayInfo.isLoaded {
                         WalkmanCassetteShellView(
                             clock: clock,
                             displayInfo: displayInfo,

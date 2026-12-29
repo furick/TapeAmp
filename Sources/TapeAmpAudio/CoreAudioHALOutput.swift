@@ -118,6 +118,38 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         public let inputFormat: AudioSampleFormat
     }
 
+    /// Silent virtual HAL sink configuration used exclusively by automated end-to-end verification tests
+    /// to capture the exact post-HAL-conversion PCM stream without opening physical audio hardware.
+    public struct VirtualCaptureConfig: Sendable {
+        /// Fixed output sample rate in Hz, or `0` to match each requested `targetSampleRate` (simulating Auto-SR).
+        public let fixedSampleRate: Double
+        public let channels: Int
+        public let blockFrames: Int
+        public let callbackIntervalMicroseconds: UInt32
+        /// When `true`, paces callbacks at 1x real-time (`blockFrames / effectiveSampleRate`) instead of `callbackIntervalMicroseconds`.
+        public let realTimePacing: Bool
+        public let physicalIsFloat: Bool
+        public let physicalBitsPerChannel: Int
+
+        public init(
+            fixedSampleRate: Double = 0,
+            channels: Int = 2,
+            blockFrames: Int = 512,
+            callbackIntervalMicroseconds: UInt32 = 1000,
+            realTimePacing: Bool = false,
+            physicalIsFloat: Bool = true,
+            physicalBitsPerChannel: Int = 32
+        ) {
+            self.fixedSampleRate = fixedSampleRate
+            self.channels = max(1, channels)
+            self.blockFrames = max(64, blockFrames)
+            self.callbackIntervalMicroseconds = callbackIntervalMicroseconds
+            self.realTimePacing = realTimePacing
+            self.physicalIsFloat = physicalIsFloat
+            self.physicalBitsPerChannel = physicalBitsPerChannel
+        }
+    }
+
     // Shared real-time context passed as raw pointer to C CoreAudio IOProc callback (zero Swift ARC on audio thread)
     private final class RTContext {
         let ringBuffer: OpaquePointer
@@ -155,6 +187,14 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
     private var isRunning: Bool = false
     private let controlLock = NSLock()
 
+    // Test-only silent virtual HAL sink (nil in production -> zero overhead)
+    private var virtualCaptureConfig: VirtualCaptureConfig?
+    private var virtualOutputSink: (@Sendable ([Float]) -> Void)?
+    private let virtualStateLock = NSLock()
+    private var virtualStopRequested: Bool = false
+    private var virtualPaused: Bool = false
+    private var virtualExitSemaphore: DispatchSemaphore?
+
     public private(set) var activeConfig: ActiveOutputConfig?
 
     public init(deviceManager: CoreAudioDeviceManager = .shared, ringBufferBytes: Int = 2 * 1024 * 1024) {
@@ -181,17 +221,74 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         pd_ring_io_callback_count(rtContext.ringBuffer)
     }
 
+    /// Monotonic lock-free counter incremented whenever CoreAudio `ioProcCallback` reads fewer bytes than requested
+    /// during armed steady-state playback (excluding startup and post-flush refill windows).
+    public var ioProcUnderrunCount: UInt64 {
+        pd_ring_io_underrun_count(rtContext.ringBuffer)
+    }
+
+    /// Marks an intentional ring-buffer drain (e.g., cross-rate HAL switch or EOF stop)
+    /// so draining the final tail frames never produces false-positive underrun counts.
+    /// Automatically clears on the next PCM write or ring reset.
+    public func beginIntentionalDrain() {
+        pd_ring_set_intentional_drain(rtContext.ringBuffer, true)
+    }
+
+    /// Enables silent virtual HAL capture mode (test harness only). Drains the exact lock-free ring buffer
+    /// through `pd_ring_read_aligned` and the same sample format adapter + safety sanitizer without opening speakers.
+    public func enableVirtualCaptureSink(
+        _ config: VirtualCaptureConfig,
+        onAudioBlock: @escaping @Sendable ([Float]) -> Void
+    ) {
+        controlLock.lock()
+        stopLocked(releaseHog: true)
+        virtualCaptureConfig = config
+        virtualOutputSink = onAudioBlock
+        controlLock.unlock()
+    }
+
+    public func disableVirtualCaptureSink() {
+        controlLock.lock()
+        stopLocked(releaseHog: true)
+        virtualCaptureConfig = nil
+        virtualOutputSink = nil
+        controlLock.unlock()
+    }
+
+    /// Hard hearing-safety sanitizer for all floating-point PCM outputs entering CoreAudio HAL.
+    /// Neutralizes NaN / ±Inf to silence (0.0) and clamps finite samples strictly within [-1.0, 1.0].
+    @inline(__always)
+    public static func sanitizeOutputFloat(_ value: Float) -> Float {
+        value.isFinite ? max(-1.0, min(1.0, value)) : 0.0
+    }
+
+    @inline(__always)
+    public static func sanitizeOutputDouble(_ value: Double) -> Double {
+        value.isFinite ? max(-1.0, min(1.0, value)) : 0.0
+    }
+
+    /// Writes whole PCM frames into the lock-free ring buffer (strictly aligned to `inputChannels * inputFormat.bytesPerSample`)
+    /// so partial frames can never corrupt multi-byte float/integer alignment across buffer wrap or pause interrupts.
     @discardableResult
     public func writePCM(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
+        let frameStride = max(1, rtContext.inputChannels * rtContext.inputFormat.bytesPerSample)
         return data.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return pd_ring_write(rtContext.ringBuffer, ptr, data.count)
+            return pd_ring_write_aligned(rtContext.ringBuffer, ptr, data.count, frameStride)
         }
     }
 
+    /// Flushes queued ring-buffer audio without ever racing a live CoreAudio IOProc consumer.
+    /// Uses a lock-free monotonic drop cursor while IOProc is active, and a hard zero-reset when stopped.
     public func flushRingBuffer() {
-        pd_ring_reset(rtContext.ringBuffer)
+        controlLock.lock()
+        if isRunning {
+            pd_ring_flush_lockfree(rtContext.ringBuffer)
+        } else {
+            pd_ring_reset(rtContext.ringBuffer)
+        }
+        controlLock.unlock()
     }
 
     /// Atomically switches the ring buffer input PCM format (e.g. .s16 <-> .f32 when toggling Pure Direct / EQ mid-track)
@@ -202,6 +299,38 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         guard rtContext.inputFormat != newFormat else { return }
 
         let wasRunning = isRunning
+        if virtualCaptureConfig != nil {
+            virtualStateLock.lock()
+            virtualPaused = true
+            virtualStateLock.unlock()
+            usleep(3_000)
+            pd_ring_reset(rtContext.ringBuffer)
+            rtContext.inputFormat = newFormat
+            if let old = activeConfig {
+                activeConfig = ActiveOutputConfig(
+                    deviceID: old.deviceID,
+                    deviceName: old.deviceName,
+                    sampleRate: old.sampleRate,
+                    channels: old.channels,
+                    isHogActive: old.isHogActive,
+                    isIntegerActive: old.isIntegerActive,
+                    physicalBitsPerChannel: old.physicalBitsPerChannel,
+                    physicalBytesPerFrame: old.physicalBytesPerFrame,
+                    physicalIsFloat: old.physicalIsFloat,
+                    physicalIsNonInterleaved: old.physicalIsNonInterleaved,
+                    physicalIsBigEndian: old.physicalIsBigEndian,
+                    physicalIsAlignedHigh: old.physicalIsAlignedHigh,
+                    inputFormat: newFormat
+                )
+            }
+            if wasRunning {
+                virtualStateLock.lock()
+                virtualPaused = false
+                virtualStateLock.unlock()
+            }
+            return
+        }
+
         if wasRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
             AudioDeviceStop(activeDeviceID, proc)
             isRunning = false
@@ -249,6 +378,134 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         // Stop previous IOProc if switching devices, format, or forcing a clean hardware rebuild
         stopLocked(releaseHog: forceFullReset || activeDeviceID != device.id)
 
+        // Test-only silent virtual HAL sink path (bypasses physical CoreAudio hardware while keeping
+        // the exact lock-free ring buffer, frame alignment, format conversion, and safety sanitizer!)
+        if let vCfg = virtualCaptureConfig {
+            let effectiveRate = vCfg.fixedSampleRate > 0 ? vCfg.fixedSampleRate : targetSampleRate
+            let outChannels = max(1, vCfg.channels)
+            let bytesPerSample = max(1, vCfg.physicalBitsPerChannel / 8)
+
+            pd_ring_reset(rtContext.ringBuffer)
+            rtContext.inputFormat = inputFormat
+            rtContext.inputChannels = max(1, channels)
+            rtContext.physicalIsFloat = vCfg.physicalIsFloat
+            rtContext.physicalIsNonInterleaved = false
+            rtContext.physicalBitsPerChannel = vCfg.physicalBitsPerChannel
+            rtContext.physicalBytesPerFrame = outChannels * bytesPerSample
+            rtContext.physicalIsBigEndian = false
+            rtContext.physicalIsAlignedHigh = false
+            rtContext.physicalChannels = outChannels
+
+            activeDeviceID = device.id
+            isRunning = true
+
+            let exitSem = DispatchSemaphore(value: 0)
+            virtualStateLock.lock()
+            virtualStopRequested = false
+            virtualPaused = false
+            virtualExitSemaphore = exitSem
+            virtualStateLock.unlock()
+
+            let sink = virtualOutputSink
+            let ctx = rtContext
+            let blockFrames = vCfg.blockFrames
+            let sleepUs: UInt32 = vCfg.realTimePacing
+                ? UInt32(max(100.0, (Double(blockFrames) / max(1.0, effectiveRate)) * 1_000_000.0))
+                : vCfg.callbackIntervalMicroseconds
+            let consumerThread = Thread { [weak self] in
+                defer { exitSem.signal() }
+                var localScratch = [UInt8](repeating: 0, count: max(4096, blockFrames * 16 * 8))
+                var outFloats = [Float](repeating: 0, count: blockFrames * outChannels)
+                while let self {
+                    self.virtualStateLock.lock()
+                    let shouldStop = self.virtualStopRequested
+                    let isPausedNow = self.virtualPaused
+                    self.virtualStateLock.unlock()
+                    if shouldStop { break }
+                    if isPausedNow {
+                        usleep(2_000)
+                        continue
+                    }
+
+                    pd_ring_record_io_callback(ctx.ringBuffer)
+                    let inCh = ctx.inputChannels
+                    let inFmt = ctx.inputFormat
+                    let inStride = max(1, inCh * inFmt.bytesPerSample)
+                    let bytesNeeded = blockFrames * inStride
+                    if localScratch.count < bytesNeeded {
+                        localScratch = [UInt8](repeating: 0, count: bytesNeeded)
+                    }
+                    let bytesRead = localScratch.withUnsafeMutableBufferPointer { buf in
+                        pd_ring_read_aligned(ctx.ringBuffer, buf.baseAddress!, bytesNeeded, inStride)
+                    }
+                    if bytesRead == bytesNeeded {
+                        if !pd_ring_is_intentional_drain(ctx.ringBuffer) {
+                            pd_ring_arm_underrun_tracking(ctx.ringBuffer)
+                        }
+                    } else if !pd_ring_is_intentional_drain(ctx.ringBuffer)
+                        && pd_ring_is_underrun_tracking_armed(ctx.ringBuffer) {
+                        pd_ring_record_io_underrun(ctx.ringBuffer)
+                    }
+                    let framesRead = bytesRead / inStride
+                    if framesRead > 0, let sink {
+                        let sampleCount = framesRead * outChannels
+                        if outFloats.count < sampleCount {
+                            outFloats = [Float](repeating: 0, count: sampleCount)
+                        }
+                        localScratch.withUnsafeBytes { raw in
+                            for f in 0..<framesRead {
+                                for c in 0..<outChannels {
+                                    let srcCh = c < inCh ? c : (inCh - 1)
+                                    let idx = f * inCh + srcCh
+                                    let sample: Float
+                                    switch inFmt {
+                                    case .s16:
+                                        let p = raw.bindMemory(to: Int16.self)
+                                        sample = Float(p[idx]) * (1.0 / 32768.0)
+                                    case .s32, .dop24:
+                                        let p = raw.bindMemory(to: Int32.self)
+                                        sample = Float(p[idx]) * (1.0 / 2_147_483_648.0)
+                                    case .f32:
+                                        let p = raw.bindMemory(to: Float.self)
+                                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
+                                    case .f64:
+                                        let p = raw.bindMemory(to: Double.self)
+                                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx]))
+                                    }
+                                    outFloats[f * outChannels + c] = sample
+                                }
+                            }
+                        }
+                        sink(Array(outFloats.prefix(sampleCount)))
+                    }
+                    if sleepUs > 0 {
+                        usleep(sleepUs)
+                    }
+                }
+            }
+            consumerThread.name = "com.tapeamp.virtual.hal.consumer"
+            consumerThread.qualityOfService = .userInteractive
+            consumerThread.start()
+
+            let cfg = ActiveOutputConfig(
+                deviceID: device.id,
+                deviceName: device.name,
+                sampleRate: effectiveRate,
+                channels: outChannels,
+                isHogActive: false,
+                isIntegerActive: false,
+                physicalBitsPerChannel: vCfg.physicalBitsPerChannel,
+                physicalBytesPerFrame: outChannels * bytesPerSample,
+                physicalIsFloat: vCfg.physicalIsFloat,
+                physicalIsNonInterleaved: false,
+                physicalIsBigEndian: false,
+                physicalIsAlignedHigh: false,
+                inputFormat: inputFormat
+            )
+            activeConfig = cfg
+            return cfg
+        }
+
         let devID = device.id
         var hogAcquired = false
 
@@ -287,6 +544,12 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         // 4. Read the actual active output ASBD that CoreAudio IOProc will hand us
         let asbd = readStreamVirtualOrPhysicalFormat(devID: devID, preferPhysical: integerModeActive)
         let actualRate = deviceManager.currentNominalSampleRate(devID)
+
+        // CRITICAL HEARING-SAFETY INVARIANT: Always purge the lock-free ring buffer while IOProc is stopped
+        // BEFORE updating `inputFormat` / `inputChannels`! Leaving even 4 bytes of a prior `.s16`/`.s32`
+        // track in the ring when switching to `.f64` (16 bytes/frame) misaligns every subsequent Double
+        // and blasts ±Infinity / ±1e300 full-scale digital noise straight into CoreAudio!
+        pd_ring_reset(rtContext.ringBuffer)
 
         rtContext.inputFormat = inputFormat
         rtContext.inputChannels = max(1, channels)
@@ -365,6 +628,9 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
     public var isHardwareRunning: Bool {
         controlLock.lock()
         defer { controlLock.unlock() }
+        if virtualCaptureConfig != nil {
+            return isRunning && activeDeviceID != kAudioObjectUnknown
+        }
         return isRunning && ioProcID != nil && activeDeviceID != kAudioObjectUnknown
     }
 
@@ -385,6 +651,13 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
     public func pauseHardware() {
         controlLock.lock()
         defer { controlLock.unlock() }
+        if virtualCaptureConfig != nil {
+            virtualStateLock.lock()
+            virtualPaused = true
+            virtualStateLock.unlock()
+            isRunning = false
+            return
+        }
         if isRunning, let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
             AudioDeviceStop(activeDeviceID, proc)
             isRunning = false
@@ -398,6 +671,17 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
     public func ensureHardwareRunning() -> Bool {
         controlLock.lock()
         defer { controlLock.unlock() }
+        if virtualCaptureConfig != nil {
+            guard activeDeviceID != kAudioObjectUnknown else {
+                isRunning = false
+                return false
+            }
+            virtualStateLock.lock()
+            virtualPaused = false
+            virtualStateLock.unlock()
+            isRunning = true
+            return true
+        }
         guard let proc = ioProcID, activeDeviceID != kAudioObjectUnknown else {
             isRunning = false
             return false
@@ -421,6 +705,22 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
     }
 
     private func stopLocked(releaseHog: Bool) {
+        if virtualCaptureConfig != nil {
+            virtualStateLock.lock()
+            virtualStopRequested = true
+            virtualPaused = false
+            let sem = virtualExitSemaphore
+            virtualExitSemaphore = nil
+            virtualStateLock.unlock()
+            _ = sem?.wait(timeout: .now() + 1.0)
+            isRunning = false
+            if releaseHog {
+                activeDeviceID = kAudioObjectUnknown
+                activeConfig = nil
+            }
+            return
+        }
+
         if let proc = ioProcID, activeDeviceID != kAudioObjectUnknown {
             if isRunning {
                 AudioDeviceStop(activeDeviceID, proc)
@@ -573,7 +873,17 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         let bytesNeeded = framesRequested * inFrameStride
         guard bytesNeeded <= ctx.scratchCapacityBytes else { return noErr }
 
-        let bytesRead = pd_ring_read(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded)
+        // Atomically acknowledge any pending lock-free flush AND read strictly whole frames (`k * inFrameStride`)
+        // so `read_pos` never drifts out of frame alignment and never underflows against `write_pos`.
+        let bytesRead = pd_ring_read_aligned(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded, inFrameStride)
+        if bytesRead == bytesNeeded {
+            if !pd_ring_is_intentional_drain(ctx.ringBuffer) {
+                pd_ring_arm_underrun_tracking(ctx.ringBuffer)
+            }
+        } else if !pd_ring_is_intentional_drain(ctx.ringBuffer)
+            && pd_ring_is_underrun_tracking_armed(ctx.ringBuffer) {
+            pd_ring_record_io_underrun(ctx.ringBuffer)
+        }
         let framesRead = bytesRead / inFrameStride
         guard framesRead > 0 else { return noErr }
 
@@ -602,9 +912,14 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
             }
         }
 
-        // Fast path: Interleaved Float32 -> Interleaved Float32
+        // Fast path: Interleaved Float32 -> Interleaved Float32 (with unconditional hearing-safety NaN/Inf/[-1, 1] clamp!)
         if !ctx.physicalIsNonInterleaved && ctx.physicalIsFloat && ctx.inputFormat == .f32 && inChannels == outChannels {
-            memcpy(firstBuf.mData!, ctx.scratchPtr, framesRead * inFrameStride)
+            let src = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
+            let dst = firstBuf.mData!.assumingMemoryBound(to: Float.self)
+            let total = framesRead * inChannels
+            for i in 0..<total {
+                dst[i] = CoreAudioHALOutput.sanitizeOutputFloat(src[i])
+            }
             return noErr
         }
 
@@ -625,10 +940,10 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         sample = Float(p[idx]) * (1.0 / 2147483648.0)
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
-                        sample = p[idx]
+                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
                     case .f64:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
-                        sample = Float(p[idx])
+                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx]))
                     }
 
                     if ctx.physicalIsNonInterleaved {
@@ -650,11 +965,13 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         val32 = p[idx]
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
-                        let clamped = max(-1.0, min(0.9999999, p[idx]))
+                        let safe = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
+                        let clamped = max(-1.0, min(0.9999999, safe))
                         val32 = Int32(clamped * 2147483647.0)
                     case .f64:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
-                        let clamped = max(-1.0, min(0.9999999995, p[idx]))
+                        let safe = CoreAudioHALOutput.sanitizeOutputDouble(p[idx])
+                        let clamped = max(-1.0, min(0.9999999995, safe))
                         val32 = Int32((clamped * 2_147_483_647.0).rounded(.toNearestOrEven))
                     }
 

@@ -643,6 +643,11 @@ public final class DSPPipeline: @unchecked Sendable {
             return vol
         }
 
+        @inline(__always)
+        func sanitizeDouble(_ v: Double) -> Double {
+            v.isFinite ? max(-1.0, min(1.0, v)) : 0.0
+        }
+
         let targetFmt: AudioSampleFormat = (preferredOutputFormat == .dop24) ? .f64 : preferredOutputFormat
 
         switch targetFmt {
@@ -655,7 +660,7 @@ public final class DSPPipeline: @unchecked Sendable {
                         let base = f * channels
                         for c in 0..<channels {
                             let v = scratchDoubleOut[base + c] * sampleGain(channel: c)
-                            dst[base + c] = max(-1.0, min(1.0, v))
+                            dst[base + c] = sanitizeDouble(v)
                         }
                     }
                 } else {
@@ -663,7 +668,7 @@ public final class DSPPipeline: @unchecked Sendable {
                         let base = f * channels
                         for c in 0..<channels {
                             let v = scratchDoubleIn[base + c] * sampleGain(channel: c)
-                            dst[base + c] = max(-1.0, min(1.0, v))
+                            dst[base + c] = sanitizeDouble(v)
                         }
                     }
                 }
@@ -727,7 +732,7 @@ public final class DSPPipeline: @unchecked Sendable {
                         let base = f * channels
                         for c in 0..<channels {
                             let v = scratchDoubleOut[base + c] * sampleGain(channel: c)
-                            dst[base + c] = Float(max(-1.0, min(1.0, v)))
+                            dst[base + c] = Float(sanitizeDouble(v))
                         }
                     }
                 } else {
@@ -735,7 +740,7 @@ public final class DSPPipeline: @unchecked Sendable {
                         let base = f * channels
                         for c in 0..<channels {
                             let v = scratchDoubleIn[base + c] * sampleGain(channel: c)
-                            dst[base + c] = Float(max(-1.0, min(1.0, v)))
+                            dst[base + c] = Float(sanitizeDouble(v))
                         }
                     }
                 }
@@ -804,7 +809,7 @@ public final class DSPPipeline: @unchecked Sendable {
                     let base = f * channels
                     for c in 0..<channels {
                         let v = Double(scratchFloatOut[base + c]) * sampleGain(channel: c)
-                        dst[base + c] = Float(max(-1.0, min(1.0, v)))
+                        dst[base + c] = Float(v.isFinite ? max(-1.0, min(1.0, v)) : 0.0)
                     }
                 }
             } else {
@@ -812,7 +817,7 @@ public final class DSPPipeline: @unchecked Sendable {
                     let base = f * channels
                     for c in 0..<channels {
                         let v = Double(scratchFloatIn[base + c]) * sampleGain(channel: c)
-                        dst[base + c] = Float(max(-1.0, min(1.0, v)))
+                        dst[base + c] = Float(v.isFinite ? max(-1.0, min(1.0, v)) : 0.0)
                     }
                 }
             }
