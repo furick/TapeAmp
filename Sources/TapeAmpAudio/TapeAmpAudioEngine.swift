@@ -461,6 +461,15 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
 
     public func play(track: PlayableTrackDescriptor, startAtSeconds: Double = 0) {
         stateLock.lock()
+        let wasActivelyPlaying = (_state == .playing)
+        let activeTransitionMode = _crossfadeConfig.mode
+        let shouldManualFadeOut = wasActivelyPlaying
+            && activeTransitionMode == .fadeOutIn
+            && halOutput.isHardwareRunning
+        let alreadyFadingOut = halOutput.isManualFadeOutActive
+        let manualFadeInSec: Double = (activeTransitionMode == .fadeOutIn && (shouldManualFadeOut || alreadyFadingOut))
+            ? CrossfadeConfiguration.manualSkipFadeInSeconds
+            : 0.0
         playbackGeneration &+= 1
         let gen = playbackGeneration
         stopRequested = false
@@ -473,13 +482,19 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         _state = .buffering
         stateLock.unlock()
 
-        halOutput.flushRingBuffer()
+        if shouldManualFadeOut {
+            // 0ms-latency raised-cosine fade-out inside CoreAudio IOProc while the new track opens in parallel!
+            _ = halOutput.beginManualFadeOut(durationSeconds: CrossfadeConfiguration.manualSkipFadeOutSeconds)
+        } else if !alreadyFadingOut {
+            halOutput.clearManualFadeOut()
+            halOutput.flushRingBuffer()
+        }
         meterEngine.reset()
 
         emitStatus(state: .buffering, currentTime: startAtSeconds, duration: 0, format: nil, signalPath: .idle, trackId: track.id, notice: nil, generation: gen)
 
         let thread = Thread { [weak self] in
-            self?.runDecodeLoop(initialTrack: track, generation: gen)
+            self?.runDecodeLoop(initialTrack: track, generation: gen, manualFadeInSeconds: manualFadeInSec)
         }
         thread.name = "com.tapeamp.audio.decode"
         thread.qualityOfService = .userInitiated
@@ -499,6 +514,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         let gen = playbackGeneration
         stateLock.unlock()
 
+        halOutput.clearManualFadeOut()
         halOutput.pauseHardware()
         meterEngine.reset()
         emitStatusUpdateOnlyState(.paused, trackId: trackId, generation: gen)
@@ -561,6 +577,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         nextGaplessTrack = nil
         stateLock.unlock()
 
+        halOutput.clearManualFadeOut()
         halOutput.stopAndRelease()
         halOutput.flushRingBuffer()
         meterEngine.reset()
@@ -786,13 +803,101 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         }
     }
 
+    private struct SequentialFadeOutSummary {
+        let outgoingTrack: PlayableTrackDescriptor
+        let outgoingSampleRate: Int
+        let incomingTrack: PlayableTrackDescriptor
+        let incomingSampleRate: Int
+        let plannedFadeOutSec: Double
+        let plannedFadeInSec: Double
+        let scheduledFadeOutSec: Double
+        let decodedRemainingAAtStart: Double
+        let preopenReadyTime: Double?
+        let preopenLeadTimeSec: Double?
+        let ringUnderrunAtStart: UInt64
+        let fadeOutTotalFrames: Int
+        let fadeOutProcessedFrames: Int
+        let outgoingEarlyEOF: Bool
+        let outgoingPeak: Double
+        let outgoingRMS: Double
+        let fadeOutOutputPeak: Double
+        let fadeOutOutputSumSq: Double
+        let fadeOutOutputSamples: Int
+        let fadeOutActualSec: Double
+    }
+
+    private final class ActiveSequentialFadeOutSession {
+        let outgoingTrack: PlayableTrackDescriptor
+        let outgoingSampleRate: Int
+        let incomingTrack: PlayableTrackDescriptor
+        let incomingSampleRate: Int
+        let plannedFadeOutSec: Double
+        let plannedFadeInSec: Double
+        let scheduledFadeOutSec: Double
+        let decodedRemainingAAtStart: Double
+        let preopenReadyTime: Double?
+        let preopenLeadTimeSec: Double?
+        let ringUnderrunAtStart: UInt64
+        let processor: SequentialFadeProcessor
+        var outgoingEarlyEOF: Bool = false
+
+        init(
+            outgoingTrack: PlayableTrackDescriptor,
+            outgoingSampleRate: Int,
+            incomingTrack: PlayableTrackDescriptor,
+            incomingSampleRate: Int,
+            plannedFadeOutSec: Double,
+            plannedFadeInSec: Double,
+            scheduledFadeOutSec: Double,
+            decodedRemainingAAtStart: Double,
+            preopenReadyTime: Double?,
+            preopenLeadTimeSec: Double?,
+            ringUnderrunAtStart: UInt64,
+            processor: SequentialFadeProcessor
+        ) {
+            self.outgoingTrack = outgoingTrack
+            self.outgoingSampleRate = outgoingSampleRate
+            self.incomingTrack = incomingTrack
+            self.incomingSampleRate = incomingSampleRate
+            self.plannedFadeOutSec = plannedFadeOutSec
+            self.plannedFadeInSec = plannedFadeInSec
+            self.scheduledFadeOutSec = scheduledFadeOutSec
+            self.decodedRemainingAAtStart = decodedRemainingAAtStart
+            self.preopenReadyTime = preopenReadyTime
+            self.preopenLeadTimeSec = preopenLeadTimeSec
+            self.ringUnderrunAtStart = ringUnderrunAtStart
+            self.processor = processor
+        }
+    }
+
+    private struct PendingSequentialFadeIn {
+        let fadeInSeconds: Double
+        let naturalSummary: SequentialFadeOutSummary?
+    }
+
+    private final class ActiveSequentialFadeInSession {
+        let fadeInSeconds: Double
+        let processor: SequentialFadeProcessor
+        let naturalSummary: SequentialFadeOutSummary?
+
+        init(fadeInSeconds: Double, processor: SequentialFadeProcessor, naturalSummary: SequentialFadeOutSummary?) {
+            self.fadeInSeconds = fadeInSeconds
+            self.processor = processor
+            self.naturalSummary = naturalSummary
+        }
+    }
+
     private func isCancelled(_ generation: UInt64) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return stopRequested || playbackGeneration != generation
     }
 
-    private func runDecodeLoop(initialTrack: PlayableTrackDescriptor, generation: UInt64) {
+    private func runDecodeLoop(
+        initialTrack: PlayableTrackDescriptor,
+        generation: UInt64,
+        manualFadeInSeconds: Double = 0.0
+    ) {
         // Open the initial track off the HAL lock so slow remote/NAS opens never stall or race active audio.
         guard let initialDevice = resolveOutputDevice() else {
             if !isCancelled(generation) {
@@ -845,6 +950,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
         var activeTrack = initialTrack
         let preopenSlot = PreopenSlot()
         var adoptedActiveStream: OpenedStream? = nil
+        var pendingSequentialFadeIn: PendingSequentialFadeIn? = manualFadeInSeconds > 0
+            ? PendingSequentialFadeIn(fadeInSeconds: manualFadeInSeconds, naturalSummary: nil)
+            : nil
         var previousStreamInputChannels: Int = 0
         var isFirstTrackInGeneration = true
         defer {
@@ -903,10 +1011,24 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 return
             }
 
-            // Explicit user track switch: flush any residual PCM & DSP filter state from the previous track
+            // Explicit user track switch: if a manual-skip RT fade-out ramp is active, wait cleanly for it
+            // to reach 0.0 silence (<= ~280ms, overlapped with stream opening above!) before flushing & starting.
             let isContinuingInGeneration = !isFirstTrackInGeneration
             if isFirstTrackInGeneration {
                 isFirstTrackInGeneration = false
+                if halOutput.isManualFadeOutActive {
+                    let waitStart = CFAbsoluteTimeGetCurrent()
+                    while !halOutput.isManualFadeOutComplete
+                        && !isCancelled(generation)
+                        && (CFAbsoluteTimeGetCurrent() - waitStart) < 0.45 {
+                        usleep(4_000)
+                    }
+                    halOutput.clearManualFadeOut()
+                }
+                if isCancelled(generation) {
+                    stream.close()
+                    return
+                }
                 halOutput.flushRingBuffer()
                 dspPipeline.reset()
             } else if wasAdoptedFromCrossfade {
@@ -978,6 +1100,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     let pendingJump = (seekTargetSeconds != nil) || deviceSwitchRequested || hardwareRecoveryRequested
                     stateLock.unlock()
                     if !pendingJump {
+                        halOutput.beginIntentionalDrain()
                         let drainStart = CFAbsoluteTimeGetCurrent()
                         while halOutput.ringBufferAvailableRead > 0
                             && !isCancelled(generation)
@@ -1072,14 +1195,34 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
             var eof = false
             var completedViaCrossfade = false
             var activeCrossfade: ActiveCrossfadeSession? = nil
+            var activeSequentialFadeOut: ActiveSequentialFadeOutSession? = nil
+            var activeSequentialFadeIn: ActiveSequentialFadeInSession? = nil
             var remotePrefetchedTrackID: String? = nil
             var currentHALFormat = activeHAL.inputFormat
+            if let pendingIn = pendingSequentialFadeIn {
+                pendingSequentialFadeIn = nil
+                if !stream.useDoP && pendingIn.fadeInSeconds > 0.01 {
+                    let fadeInFrames = max(1, Int((pendingIn.fadeInSeconds * activeHAL.sampleRate).rounded()))
+                    let proc = SequentialFadeProcessor(
+                        direction: .fadeIn,
+                        totalFrames: fadeInFrames,
+                        channels: stream.format.channels,
+                        outputFormat: currentHALFormat,
+                        ditherMode: dspPipeline.config.ditherMode
+                    )
+                    activeSequentialFadeIn = ActiveSequentialFadeInSession(
+                        fadeInSeconds: pendingIn.fadeInSeconds,
+                        processor: proc,
+                        naturalSummary: pendingIn.naturalSummary
+                    )
+                }
+            }
             var skipDiagTrackID: String? = nil
             var skipDiagReason: String? = nil
             var skipDiagRemainingA: Double = 0
             var skipDiagIncomingRate: Int = 0
-            var skipDiagUnderrunAtMark: UInt64 = halOutput.ioProcUnderrunCount
-            let trackUnderrunBaseline: UInt64 = halOutput.ioProcUnderrunCount
+            var skipDiagUnderrunAtMark: UInt64? = nil
+            var tailWindowUnderrunMark: UInt64? = nil
 
             func rebuildOrSwitchOutputHardware(
                 targetDevice newDevice: AudioOutputDevice,
@@ -1354,6 +1497,12 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 if let targetSec = pendingSeek {
+                    activeSequentialFadeIn = nil
+                    activeSequentialFadeOut = nil
+                    tailWindowUnderrunMark = nil
+                    skipDiagTrackID = nil
+                    skipDiagReason = nil
+                    skipDiagUnderrunAtMark = nil
                     performSeek(stream: stream, seconds: targetSec)
                     halOutput.flushRingBuffer()
                     dspPipeline.reset()
@@ -1453,7 +1602,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 }
 
                 // Check if it's time to enter automatic local-window crossfade (zero HAL stop, zero click!)
-                if activeCrossfade == nil && liveCrossfadeCfg.enabled && !stream.useDoP {
+                if activeCrossfade == nil && liveCrossfadeCfg.mode == .crossfade && !stream.useDoP {
                     let decodedRemainingA = max(0, stream.format.durationSeconds - rawDecodedSeconds(stream: stream))
                     if decodedRemainingA <= liveCrossfadeCfg.clampedDuration
                         && decodedRemainingA >= CrossfadePlanner.minimumEffectiveFadeSeconds {
@@ -1790,13 +1939,89 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     continue
                 }
 
-                // Read next decoded PCM / DoP chunk (normal Bit-Perfect / DSP single-stream path)
-                let readResult = readNextChunk(from: stream, maxFrames: chunkFrames, scratchBuf: &decodeBuf)
+                // Check if it's time to enter non-overlapping Sequential Fade Out (`mode == .fadeOutIn`)
+                if activeCrossfade == nil && activeSequentialFadeOut == nil && liveCrossfadeCfg.mode == .fadeOutIn && !stream.useDoP {
+                    let decodedRemainingA = max(0, stream.format.durationSeconds - rawDecodedSeconds(stream: stream))
+                    let maxOutWindow = liveCrossfadeCfg.clampedDuration * 0.5
+                    if decodedRemainingA <= maxOutWindow
+                        && decodedRemainingA >= CrossfadePlanner.minimumSequentialHalfFadeSeconds {
+                        stateLock.lock()
+                        let upcoming = nextGaplessTrack
+                        stateLock.unlock()
+                        if let upcoming,
+                           let preMeta = preopenSlot.peekReadyMetadata(matching: upcoming.id) {
+                            let decision = CrossfadePlanner.evaluateSequentialFade(
+                                config: liveCrossfadeCfg,
+                                outgoingTrack: activeTrack,
+                                incomingTrack: upcoming,
+                                outgoingDuration: stream.format.durationSeconds,
+                                incomingDuration: preMeta.format.durationSeconds,
+                                outgoingUsesDoP: stream.useDoP,
+                                incomingUsesDoP: preMeta.useDoP
+                            )
+                            switch decision {
+                            case .gapless(let skipReason):
+                                if skipDiagTrackID != upcoming.id {
+                                    skipDiagTrackID = upcoming.id
+                                    skipDiagReason = skipReason.rawValue
+                                    skipDiagRemainingA = decodedRemainingA
+                                    skipDiagIncomingRate = preMeta.format.sampleRate
+                                    skipDiagUnderrunAtMark = halOutput.ioProcUnderrunCount
+                                }
+                            case .sequentialFade(let plannedOutSec, let plannedInSec):
+                                if decodedRemainingA <= plannedOutSec {
+                                    let actualOutSec = min(plannedOutSec, decodedRemainingA)
+                                    let totalOutFrames = max(1, Int((actualOutSec * activeHAL.sampleRate).rounded()))
+                                    let timing = preopenSlot.currentTiming(matching: upcoming.id)
+                                    let entryTime = CFAbsoluteTimeGetCurrent()
+                                    let leadTime = timing.readyTimestamp.map { max(0.0, entryTime - $0) }
+                                    let proc = SequentialFadeProcessor(
+                                        direction: .fadeOut,
+                                        totalFrames: totalOutFrames,
+                                        channels: stream.format.channels,
+                                        outputFormat: currentHALFormat,
+                                        ditherMode: dspPipeline.config.ditherMode
+                                    )
+                                    activeSequentialFadeOut = ActiveSequentialFadeOutSession(
+                                        outgoingTrack: activeTrack,
+                                        outgoingSampleRate: stream.format.sampleRate,
+                                        incomingTrack: upcoming,
+                                        incomingSampleRate: preMeta.format.sampleRate,
+                                        plannedFadeOutSec: plannedOutSec,
+                                        plannedFadeInSec: plannedInSec,
+                                        scheduledFadeOutSec: actualOutSec,
+                                        decodedRemainingAAtStart: decodedRemainingA,
+                                        preopenReadyTime: timing.openDurationSec,
+                                        preopenLeadTimeSec: leadTime,
+                                        ringUnderrunAtStart: halOutput.ioProcUnderrunCount,
+                                        processor: proc
+                                    )
+                                }
+                            case .crossfade:
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // Read next decoded PCM / DoP chunk (normal Bit-Perfect / DSP / Sequential Fade single-stream path)
+                let maxFramesThisRead: Int
+                if let seqOut = activeSequentialFadeOut {
+                    let rateRatio = Double(max(1, sourceRate)) / max(1.0, activeHAL.sampleRate)
+                    let estInFrames = max(1, Int(ceil(Double(seqOut.processor.remainingFrames) * rateRatio)))
+                    maxFramesThisRead = min(chunkFrames, estInFrames)
+                } else {
+                    maxFramesThisRead = chunkFrames
+                }
+                let readResult = readNextChunk(from: stream, maxFrames: maxFramesThisRead, scratchBuf: &decodeBuf)
                 let framesRead = readResult.frameCount
                 let chunkData = readResult.data
                 let chunkFormat = readResult.format
 
                 if framesRead <= 0 {
+                    if let seqOut = activeSequentialFadeOut, !seqOut.processor.isComplete {
+                        seqOut.outgoingEarlyEOF = true
+                    }
                     eof = true
                     break
                 }
@@ -1888,18 +2113,117 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     continue
                 }
 
+                // Apply single-stream Sequential Fade Out / Fade In when active (zero overlap, 100% HAL-format native!)
+                var outputBytesForHAL = processed.data
+                var outputFormatForHAL = processed.format
+                var finishTrackAfterFadeOut = false
+
+                if let seqIn = activeSequentialFadeIn, processed.frameCount > 0 {
+                    if seqIn.processor.outputFormat != currentHALFormat {
+                        // Recreate processor if user toggled EQ/Pure Direct mid fade-in
+                        let remaining = max(1, seqIn.processor.remainingFrames)
+                        let rebuilt = SequentialFadeProcessor(
+                            direction: .fadeIn,
+                            totalFrames: remaining,
+                            channels: stream.format.channels,
+                            outputFormat: currentHALFormat,
+                            ditherMode: dspPipeline.config.ditherMode
+                        )
+                        activeSequentialFadeIn = ActiveSequentialFadeInSession(
+                            fadeInSeconds: seqIn.fadeInSeconds,
+                            processor: rebuilt,
+                            naturalSummary: seqIn.naturalSummary
+                        )
+                    }
+                    if let curSeqIn = activeSequentialFadeIn {
+                        outputBytesForHAL = curSeqIn.processor.processChunk(
+                            data: processed.data,
+                            inputFormat: processed.format,
+                            frameCount: processed.frameCount,
+                            inputChannels: stream.format.channels
+                        )
+                        outputFormatForHAL = curSeqIn.processor.outputFormat
+                        if curSeqIn.processor.isComplete {
+                            if let summary = curSeqIn.naturalSummary {
+                                let inActualSec = Double(curSeqIn.processor.framesProcessed) / max(1.0, activeHAL.sampleRate)
+                                let totalOutSamples = summary.fadeOutOutputSamples + curSeqIn.processor.totalSamplesMeasured
+                                let combinedMixedSumSq = summary.fadeOutOutputSumSq + curSeqIn.processor.outputSumSq
+                                let combinedMixedRMS = totalOutSamples > 0 ? sqrt(combinedMixedSumSq / Double(totalOutSamples)) : 0.0
+                                let combinedMixedPeak = max(summary.fadeOutOutputPeak, curSeqIn.processor.outputPeak)
+                                let seqDiag = CrossfadeTransitionDiagnostics(
+                                    outgoingTrackID: summary.outgoingTrack.id,
+                                    outgoingTitle: summary.outgoingTrack.title,
+                                    incomingTrackID: summary.incomingTrack.id,
+                                    incomingTitle: summary.incomingTrack.title,
+                                    outgoingSampleRate: summary.outgoingSampleRate,
+                                    incomingSampleRate: summary.incomingSampleRate,
+                                    activeHALSampleRate: activeHAL.sampleRate,
+                                    activeHALFormat: "\(currentHALFormat)",
+                                    outcome: "fadeOutIn",
+                                    crossfadeSkipReason: nil,
+                                    plannedFadeSec: summary.plannedFadeOutSec + summary.plannedFadeInSec,
+                                    scheduledFadeSec: summary.scheduledFadeOutSec + curSeqIn.fadeInSeconds,
+                                    actualFadeSec: summary.fadeOutActualSec + inActualSec,
+                                    decodedRemainingA: summary.decodedRemainingAAtStart,
+                                    preopenReadyTime: summary.preopenReadyTime,
+                                    preopenLeadTimeSec: summary.preopenLeadTimeSec,
+                                    totalFadeFrames: summary.fadeOutTotalFrames + curSeqIn.processor.totalFrames,
+                                    actualFramesMixed: summary.fadeOutProcessedFrames + curSeqIn.processor.framesProcessed,
+                                    outgoingEarlyEOF: summary.outgoingEarlyEOF,
+                                    incomingFIFODepletionCount: 0,
+                                    ringBufferUnderrunCount: halOutput.ioProcUnderrunCount &- summary.ringUnderrunAtStart,
+                                    outgoingPeak: summary.outgoingPeak,
+                                    outgoingRMS: summary.outgoingRMS,
+                                    incomingPeak: curSeqIn.processor.sourcePeak,
+                                    incomingRMS: curSeqIn.processor.sourceRMS,
+                                    mixedPeak: combinedMixedPeak,
+                                    mixedRMS: combinedMixedRMS
+                                )
+                                recordTransitionDiagnostics(seqDiag, persistIfEnabled: liveCrossfadeCfg.enabled)
+                            }
+                            activeSequentialFadeIn = nil
+                        }
+                    }
+                } else if let seqOut = activeSequentialFadeOut, processed.frameCount > 0 {
+                    let framesToFade = min(processed.frameCount, seqOut.processor.remainingFrames)
+                    if framesToFade > 0 {
+                        outputBytesForHAL = seqOut.processor.processChunk(
+                            data: processed.data,
+                            inputFormat: processed.format,
+                            frameCount: framesToFade,
+                            inputChannels: stream.format.channels
+                        )
+                        outputFormatForHAL = seqOut.processor.outputFormat
+                    } else {
+                        outputBytesForHAL = Data()
+                    }
+                    if seqOut.processor.isComplete {
+                        finishTrackAfterFadeOut = true
+                    }
+                }
+
                 // Read-only tap for VU / FFT meters (zero mutation of output buffer!)
-                if meterEngine.isEnabled && processed.frameCount > 0 {
-                    meterEngine.ingestReadOnly(
-                        data: processed.data,
-                        format: processed.format,
-                        frameCount: processed.frameCount,
-                        channels: stream.format.channels
-                    )
+                if meterEngine.isEnabled && !outputBytesForHAL.isEmpty {
+                    let meterFrames = outputBytesForHAL.count / max(1, stream.format.channels * outputFormatForHAL.bytesPerSample)
+                    if meterFrames > 0 {
+                        meterEngine.ingestReadOnly(
+                            data: outputBytesForHAL,
+                            format: outputFormatForHAL,
+                            frameCount: meterFrames,
+                            channels: stream.format.channels
+                        )
+                    }
                 }
 
                 // Write processed bytes into lock-free CoreAudio ring buffer
-                writeToRingBuffer(processed.data)
+                if !outputBytesForHAL.isEmpty {
+                    writeToRingBuffer(outputBytesForHAL)
+                }
+
+                if finishTrackAfterFadeOut {
+                    eof = true
+                    break
+                }
 
                 // Compute elapsed time & emit throttled UI progress (~10Hz)
                 let elapsed = currentElapsedSeconds(
@@ -1922,9 +2246,12 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     )
                 }
 
-                // Hybrid Queue Pre-Warm & Async Non-Blocking Lookahead (dynamically scaled for up to 12s crossfade!)
+                // Hybrid Queue Pre-Warm & Async Non-Blocking Lookahead (dynamically scaled for up to 12s transitions!)
                 let remainingSec = stream.format.durationSeconds - elapsed
                 let configuredFadeLead = liveCrossfadeCfg.enabled ? liveCrossfadeCfg.clampedDuration : 0.0
+                if tailWindowUnderrunMark == nil && remainingSec <= max(4.0, configuredFadeLead) {
+                    tailWindowUnderrunMark = halOutput.ioProcUnderrunCount
+                }
                 let prefetchLeadSec = max(15.0, configuredFadeLead + 8.0)
                 let preopenLeadSec = max(10.0, configuredFadeLead + 4.0)
 
@@ -1996,7 +2323,36 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 stateLock.lock()
                 let cfCfgAtEOF = _crossfadeConfig
                 stateLock.unlock()
-                if cfCfgAtEOF.enabled {
+
+                // If Sequential Fade Out executed cleanly for this exact nextTrack, hand off fade-in + diagnostics to Track B!
+                if let seqOut = activeSequentialFadeOut, seqOut.incomingTrack.id == nextTrack.id {
+                    let summary = SequentialFadeOutSummary(
+                        outgoingTrack: seqOut.outgoingTrack,
+                        outgoingSampleRate: seqOut.outgoingSampleRate,
+                        incomingTrack: seqOut.incomingTrack,
+                        incomingSampleRate: seqOut.incomingSampleRate,
+                        plannedFadeOutSec: seqOut.plannedFadeOutSec,
+                        plannedFadeInSec: seqOut.plannedFadeInSec,
+                        scheduledFadeOutSec: seqOut.scheduledFadeOutSec,
+                        decodedRemainingAAtStart: seqOut.decodedRemainingAAtStart,
+                        preopenReadyTime: seqOut.preopenReadyTime,
+                        preopenLeadTimeSec: seqOut.preopenLeadTimeSec,
+                        ringUnderrunAtStart: seqOut.ringUnderrunAtStart,
+                        fadeOutTotalFrames: seqOut.processor.totalFrames,
+                        fadeOutProcessedFrames: seqOut.processor.framesProcessed,
+                        outgoingEarlyEOF: seqOut.outgoingEarlyEOF,
+                        outgoingPeak: seqOut.processor.sourcePeak,
+                        outgoingRMS: seqOut.processor.sourceRMS,
+                        fadeOutOutputPeak: seqOut.processor.outputPeak,
+                        fadeOutOutputSumSq: seqOut.processor.outputSumSq,
+                        fadeOutOutputSamples: seqOut.processor.totalSamplesMeasured,
+                        fadeOutActualSec: Double(seqOut.processor.framesProcessed) / max(1.0, activeHAL.sampleRate)
+                    )
+                    pendingSequentialFadeIn = PendingSequentialFadeIn(
+                        fadeInSeconds: seqOut.plannedFadeInSec,
+                        naturalSummary: summary
+                    )
+                } else if cfCfgAtEOF.enabled {
                     let timing = preopenSlot.currentTiming(matching: nextTrack.id)
                     let reason: String
                     if stream.useDoP {
@@ -2010,7 +2366,9 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                     } else {
                         reason = "gaplessFallback"
                     }
-                    let underrunBase = (skipDiagTrackID == nextTrack.id) ? skipDiagUnderrunAtMark : trackUnderrunBaseline
+                    let underrunBase = (skipDiagTrackID == nextTrack.id ? skipDiagUnderrunAtMark : nil)
+                        ?? tailWindowUnderrunMark
+                        ?? halOutput.ioProcUnderrunCount
                     let gaplessDiag = CrossfadeTransitionDiagnostics(
                         outgoingTrackID: activeTrack.id,
                         outgoingTitle: activeTrack.title,
@@ -2049,6 +2407,7 @@ public final class TapeAmpAudioEngine: @unchecked Sendable {
                 continue
             } else {
                 // Drain remaining ring buffer cleanly before marking stopped
+                halOutput.beginIntentionalDrain()
                 while halOutput.ringBufferAvailableRead > 0 && !isCancelled(generation) {
                     usleep(15_000)
                 }

@@ -999,36 +999,44 @@ public struct AudioSettingsAndSignalPathSheet: View {
                         .padding(6)
                     }
 
-                    // 2.5 Automatic Track Crossfade (Apple Music-style single switch; expands slider only when ON)
+                    // 2.5 Track Transition Mode (Minimalist 3-way segmented picker; expands slider only when active)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
-                            Text("曲间淡入淡出")
+                            Text("曲间过渡")
                                 .font(.system(size: 12, weight: .medium))
 
                             Spacer()
 
-                            if store.crossfadeConfig.enabled {
-                                Text(String(format: "%.1f 秒", store.crossfadeConfig.clampedDuration))
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.accentColor)
-                            }
-
-                            Toggle("", isOn: Binding(
-                                get: { store.crossfadeConfig.enabled },
-                                set: { enabled in
+                            Picker("", selection: Binding(
+                                get: { store.crossfadeConfig.mode },
+                                set: { newMode in
                                     withAnimation(.easeInOut(duration: 0.16)) {
-                                        store.crossfadeConfig.enabled = enabled
+                                        store.crossfadeConfig.mode = newMode
                                     }
                                     store.applyCrossfadeConfig()
                                 }
-                            ))
+                            )) {
+                                ForEach(TrackTransitionMode.allCases, id: \.self) { mode in
+                                    Text(mode.displayTitle).tag(mode)
+                                }
+                            }
                             .labelsHidden()
-                            .toggleStyle(.switch)
+                            .pickerStyle(.segmented)
+                            .frame(width: 210)
                             .controlSize(.small)
                         }
 
-                        if store.crossfadeConfig.enabled {
+                        if store.crossfadeConfig.mode != .gapless {
                             HStack(spacing: 10) {
+                                Text(
+                                    store.crossfadeConfig.mode == .fadeOutIn
+                                        ? String(format: "淡出 %.1fs + 淡入 %.1fs", store.crossfadeConfig.clampedDuration * 0.5, store.crossfadeConfig.clampedDuration * 0.5)
+                                        : String(format: "重叠 %.1fs", store.crossfadeConfig.clampedDuration)
+                                )
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .frame(minWidth: 126, alignment: .leading)
+
                                 Text("1s")
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundColor(.secondary)
@@ -1138,7 +1146,7 @@ public struct AudioSettingsAndSignalPathSheet: View {
 
                             Divider()
 
-                            Toggle("曲间淡入淡出跳过同专辑连续曲目", isOn: Binding(
+                            Toggle("曲间过渡跳过同专辑连续曲目", isOn: Binding(
                                 get: { store.crossfadeConfig.skipConsecutiveAlbumTracks },
                                 set: {
                                     store.crossfadeConfig.skipConsecutiveAlbumTracks = $0

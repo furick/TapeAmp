@@ -12,6 +12,10 @@ struct PDRingBuffer {
     _Atomic size_t drop_until_pos;
     _Atomic uint64_t io_callback_count;
     _Atomic uint64_t io_underrun_count;
+    _Atomic uint32_t io_underrun_armed;
+    _Atomic uint32_t io_intentional_drain;
+    _Atomic uint32_t rt_fade_total_frames;
+    _Atomic uint32_t rt_fade_elapsed_frames;
 };
 
 static size_t next_power_of_two(size_t v) {
@@ -43,6 +47,10 @@ PDRingBuffer *pd_ring_create(size_t min_capacity_bytes) {
     atomic_init(&rb->drop_until_pos, 0);
     atomic_init(&rb->io_callback_count, 0);
     atomic_init(&rb->io_underrun_count, 0);
+    atomic_init(&rb->io_underrun_armed, 0);
+    atomic_init(&rb->io_intentional_drain, 0);
+    atomic_init(&rb->rt_fade_total_frames, 0);
+    atomic_init(&rb->rt_fade_elapsed_frames, 0);
     return rb;
 }
 
@@ -54,6 +62,10 @@ void pd_ring_destroy(PDRingBuffer *rb) {
 
 // Hard reset: ONLY call when consumer IOProc is stopped!
 void pd_ring_reset(PDRingBuffer *rb) {
+    atomic_store_explicit(&rb->io_underrun_armed, 0, memory_order_release);
+    atomic_store_explicit(&rb->io_intentional_drain, 0, memory_order_release);
+    atomic_store_explicit(&rb->rt_fade_total_frames, 0, memory_order_release);
+    atomic_store_explicit(&rb->rt_fade_elapsed_frames, 0, memory_order_release);
     atomic_store_explicit(&rb->drop_until_pos, 0, memory_order_release);
     atomic_store_explicit(&rb->read_pos, 0, memory_order_release);
     atomic_store_explicit(&rb->write_pos, 0, memory_order_release);
@@ -63,6 +75,8 @@ void pd_ring_reset(PDRingBuffer *rb) {
 // Advances a monotonic drop cursor to current write_pos without ever mutating read_pos from outside the consumer,
 // preventing unsigned underflow races on `w - r` and preserving whole-frame alignment.
 void pd_ring_flush_lockfree(PDRingBuffer *rb) {
+    // Disarm underrun tracking while producer refills after a seek or track-change flush.
+    atomic_store_explicit(&rb->io_underrun_armed, 0, memory_order_release);
     size_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
     size_t cur_d = atomic_load_explicit(&rb->drop_until_pos, memory_order_relaxed);
     while ((ptrdiff_t)(w - cur_d) > 0) {
@@ -118,6 +132,7 @@ size_t pd_ring_write_aligned(PDRingBuffer *rb, const uint8_t *data, size_t len, 
         memcpy(rb->buffer, data + first, to_write - first);
     }
 
+    atomic_store_explicit(&rb->io_intentional_drain, 0, memory_order_release);
     atomic_store_explicit(&rb->write_pos, w + to_write, memory_order_release);
     return to_write;
 }
@@ -183,4 +198,73 @@ uint64_t pd_ring_io_underrun_count(const PDRingBuffer *rb) {
 
 void pd_ring_reset_io_underrun_count(PDRingBuffer *rb) {
     atomic_store_explicit(&rb->io_underrun_count, 0, memory_order_release);
+}
+
+void pd_ring_arm_underrun_tracking(PDRingBuffer *rb) {
+    atomic_store_explicit(&rb->io_underrun_armed, 1, memory_order_release);
+}
+
+void pd_ring_disarm_underrun_tracking(PDRingBuffer *rb) {
+    atomic_store_explicit(&rb->io_underrun_armed, 0, memory_order_release);
+}
+
+bool pd_ring_is_underrun_tracking_armed(const PDRingBuffer *rb) {
+    return atomic_load_explicit(&rb->io_underrun_armed, memory_order_acquire) != 0;
+}
+
+void pd_ring_set_intentional_drain(PDRingBuffer *rb, bool draining) {
+    atomic_store_explicit(&rb->io_intentional_drain, draining ? 1u : 0u, memory_order_release);
+    if (draining) {
+        atomic_store_explicit(&rb->io_underrun_armed, 0, memory_order_release);
+    }
+}
+
+bool pd_ring_is_intentional_drain(const PDRingBuffer *rb) {
+    return atomic_load_explicit(&rb->io_intentional_drain, memory_order_acquire) != 0;
+}
+
+void pd_ring_arm_rt_fadeout(PDRingBuffer *rb, uint32_t total_frames) {
+    if (total_frames == 0) {
+        pd_ring_clear_rt_fadeout(rb);
+        return;
+    }
+    // Idempotent for rapid multi-click skipping: if a fadeout is already running, let it finish cleanly
+    // instead of resetting progress back to 100%.
+    uint32_t existing = atomic_load_explicit(&rb->rt_fade_total_frames, memory_order_acquire);
+    if (existing > 0) {
+        return;
+    }
+    atomic_store_explicit(&rb->rt_fade_elapsed_frames, 0, memory_order_release);
+    atomic_store_explicit(&rb->rt_fade_total_frames, total_frames, memory_order_release);
+}
+
+void pd_ring_clear_rt_fadeout(PDRingBuffer *rb) {
+    atomic_store_explicit(&rb->rt_fade_total_frames, 0, memory_order_release);
+    atomic_store_explicit(&rb->rt_fade_elapsed_frames, 0, memory_order_release);
+}
+
+void pd_ring_get_rt_fadeout(const PDRingBuffer *rb, uint32_t *out_elapsed, uint32_t *out_total) {
+    uint32_t total = atomic_load_explicit(&rb->rt_fade_total_frames, memory_order_acquire);
+    uint32_t elapsed = atomic_load_explicit(&rb->rt_fade_elapsed_frames, memory_order_acquire);
+    *out_total = total;
+    *out_elapsed = elapsed;
+}
+
+void pd_ring_advance_rt_fadeout(PDRingBuffer *rb, uint32_t frames) {
+    uint32_t total = atomic_load_explicit(&rb->rt_fade_total_frames, memory_order_acquire);
+    if (total == 0) return;
+    uint32_t cur = atomic_load_explicit(&rb->rt_fade_elapsed_frames, memory_order_relaxed);
+    uint32_t next = (cur + frames > total) ? total : (cur + frames);
+    atomic_store_explicit(&rb->rt_fade_elapsed_frames, next, memory_order_release);
+}
+
+bool pd_ring_is_rt_fadeout_active(const PDRingBuffer *rb) {
+    return atomic_load_explicit(&rb->rt_fade_total_frames, memory_order_acquire) > 0;
+}
+
+bool pd_ring_is_rt_fadeout_complete(const PDRingBuffer *rb) {
+    uint32_t total = atomic_load_explicit(&rb->rt_fade_total_frames, memory_order_acquire);
+    if (total == 0) return false;
+    uint32_t elapsed = atomic_load_explicit(&rb->rt_fade_elapsed_frames, memory_order_acquire);
+    return elapsed >= total;
 }

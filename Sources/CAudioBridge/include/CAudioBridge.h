@@ -32,6 +32,19 @@ void pd_ring_reset_io_callback_count(PDRingBuffer * _Nonnull rb);
 void pd_ring_record_io_underrun(PDRingBuffer * _Nonnull rb);
 uint64_t pd_ring_io_underrun_count(const PDRingBuffer * _Nonnull rb);
 void pd_ring_reset_io_underrun_count(PDRingBuffer * _Nonnull rb);
+void pd_ring_arm_underrun_tracking(PDRingBuffer * _Nonnull rb);
+void pd_ring_disarm_underrun_tracking(PDRingBuffer * _Nonnull rb);
+bool pd_ring_is_underrun_tracking_armed(const PDRingBuffer * _Nonnull rb);
+void pd_ring_set_intentional_drain(PDRingBuffer * _Nonnull rb, bool draining);
+bool pd_ring_is_intentional_drain(const PDRingBuffer * _Nonnull rb);
+
+// Lock-free real-time output fade-out ramp state (for zero-latency manual track skip fade-out)
+void pd_ring_arm_rt_fadeout(PDRingBuffer * _Nonnull rb, uint32_t total_frames);
+void pd_ring_clear_rt_fadeout(PDRingBuffer * _Nonnull rb);
+void pd_ring_get_rt_fadeout(const PDRingBuffer * _Nonnull rb, uint32_t * _Nonnull out_elapsed, uint32_t * _Nonnull out_total);
+void pd_ring_advance_rt_fadeout(PDRingBuffer * _Nonnull rb, uint32_t frames);
+bool pd_ring_is_rt_fadeout_active(const PDRingBuffer * _Nonnull rb);
+bool pd_ring_is_rt_fadeout_complete(const PDRingBuffer * _Nonnull rb);
 
 // ============================================================================
 // 2. FFmpeg Decoder (Local File + Custom Remote AVIOContext Bridge)

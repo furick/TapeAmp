@@ -320,6 +320,10 @@ public struct TagTrackTableView: View {
 
     /// Detects double-click via timestamp delta against `NSEvent.doubleClickInterval` (zero single-click delay).
     private func handleRowTap(prop: BatchTagProposal, visibleIDs: [String]) {
+        // Resign any active inspector/search text field editor so subsequent Cmd+A targets the track table cleanly.
+        if NSApp.keyWindow?.firstResponder is NSText {
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
         let now = Date().timeIntervalSinceReferenceDate
         let isDoubleClick = (lastClickTrackID == prop.id) && (now - lastClickTime <= NSEvent.doubleClickInterval)
         lastClickTrackID = prop.id

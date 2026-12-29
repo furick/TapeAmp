@@ -1092,6 +1092,14 @@ func runV2Tests() async {
         try await testCrossfadeE2ERealEngineHALCaptureAndDiagnostics()
     }
 
+    await runTest("Sequential Fade (Fade Out/In): Raised Cosine, Zero-Overlap E2E, 44.1k->48k Cross-Rate & Manual-Skip RT Short Fade") {
+        try await testSequentialFadeRaisedCosineCrossRateAndManualSkipE2E()
+    }
+
+    await runTest("Audit Coverage: Same-Channel Limiter, Resampled 44.1k->48k Promotion, Underrun Arming & Tag Editor Cmd+A Guard") {
+        try await testOpusAuditCoverageAndTagEditorCmdAGuard()
+    }
+
     if let diagTrackA = ProcessInfo.processInfo.environment["TAPEAMP_DIAG_TRACK_A"],
        let diagTrackB = ProcessInfo.processInfo.environment["TAPEAMP_DIAG_TRACK_B"],
        !diagTrackA.isEmpty, !diagTrackB.isEmpty {
@@ -4801,7 +4809,7 @@ func testCrossfadeHeterogeneousResamplerAndUIWiringGuard() throws {
     try assertTrue(storeSrc.contains("com.tapeamp.crossfadeConfig") && storeSrc.contains("applyCrossfadeConfig()"), "TapeAmpStore must persist and sync CrossfadeConfiguration")
     try assertTrue(storeSrc.contains("albumGroupingKey: track.albumGroupingKey") && storeSrc.contains("backingSourceKey: backingKey"), "makePlayableDescriptor must pass albumGroupingKey and backingSourceKey for planner rules")
     try assertTrue(engineSrc.contains("CrossfadePlanner.evaluate(") && engineSrc.contains("title: \"曲间交叉淡化\""), "TapeAmpAudioEngine must evaluate CrossfadePlanner and surface live crossfade in SignalPathSnapshot")
-    try assertTrue(settingsSrc.contains("Text(\"曲间淡入淡出\")") && settingsSrc.contains("if store.crossfadeConfig.enabled {") && settingsSrc.contains("Toggle(\"曲间淡入淡出跳过同专辑连续曲目\""), "Audio Settings panel must expose clean single-switch Crossfade control with expandable slider and advanced album-skip toggle")
+    try assertTrue(settingsSrc.contains("Text(\"曲间过渡\")") && settingsSrc.contains("ForEach(TrackTransitionMode.allCases") && settingsSrc.contains("if store.crossfadeConfig.mode != .gapless {") && settingsSrc.contains("Toggle(\"曲间过渡跳过同专辑连续曲目\""), "Audio Settings panel must expose clean 3-mode TrackTransitionMode segmented picker with conditional slider and advanced album-skip toggle")
 
     // 3. Queue search focus isolation & non-layout-shifting ⌘F overlay guard (prevents 6,790+ row re-diff & CursorUIViewService cancel)
     let lyricsSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/LyricsAndPluginsViews.swift"), encoding: .utf8)
@@ -5428,6 +5436,322 @@ func runRealTrackTransitionDiagnosticProbe(trackAPath: String, trackBPath: Strin
             print(json)
         }
     }
+}
+
+func testSequentialFadeRaisedCosineCrossRateAndManualSkipE2E() async throws {
+    // 1. Raised Cosine mathematical checkpoints (matching 4s = 2s fade-out + 2s fade-in table)
+    let outChecks: [(Double, Double)] = [
+        (0.00, 1.000000), (0.25, 0.853553), (0.50, 0.500000), (0.75, 0.146447), (1.00, 0.000000)
+    ]
+    for (p, exp) in outChecks {
+        let g = SequentialFadeCurve.fadeOutGain(progress: p)
+        try assertTrue(abs(g - exp) < 1e-5, "fadeOutGain(\(p)) expected \(exp), got \(g)")
+    }
+    let inChecks: [(Double, Double)] = [
+        (0.00, 0.000000), (0.25, 0.146447), (0.50, 0.500000), (0.75, 0.853553), (1.00, 1.000000)
+    ]
+    for (p, exp) in inChecks {
+        let g = SequentialFadeCurve.fadeInGain(progress: p)
+        try assertTrue(abs(g - exp) < 1e-5, "fadeInGain(\(p)) expected \(exp), got \(g)")
+    }
+
+    // 2. Legacy CrossfadeConfiguration JSON migration & 3-mode Codable round-trip
+    let legacyOn = try JSONDecoder().decode(CrossfadeConfiguration.self, from: Data(#"{"enabled":true,"durationSeconds":5.0}"#.utf8))
+    try assertEqual(legacyOn.mode, .crossfade, "Legacy enabled=true must migrate to .crossfade")
+    try assertEqual(legacyOn.clampedDuration, 5.0)
+    let legacyOff = try JSONDecoder().decode(CrossfadeConfiguration.self, from: Data(#"{"enabled":false}"#.utf8))
+    try assertEqual(legacyOff.mode, .gapless, "Legacy enabled=false must migrate to .gapless")
+    let seqCfg = CrossfadeConfiguration(mode: .fadeOutIn, durationSeconds: 4.0)
+    let roundTrip = try JSONDecoder().decode(CrossfadeConfiguration.self, from: JSONEncoder().encode(seqCfg))
+    try assertEqual(roundTrip.mode, .fadeOutIn, "Sequential fade mode must persist via Codable")
+    try assertTrue(roundTrip.enabled && roundTrip.isSequentialFadeActive && !roundTrip.isCrossfadeActive, "Sequential fade flags must match .fadeOutIn mode")
+
+    // 3. Planner rules: Sequential Fade allows cross-sample-rate, protects DSD DoP & CUE seamless
+    let dummyA = PlayableTrackDescriptor(id: "sq-a", title: "A", artist: "Art", album: "Alb", trackNumber: 1, localFilePath: "/tmp/a.wav")
+    let dummyB = PlayableTrackDescriptor(id: "sq-b", title: "B", artist: "Art", album: "Alb", trackNumber: 2, localFilePath: "/tmp/b.wav")
+    try assertEqual(
+        CrossfadePlanner.evaluateSequentialFade(
+            config: seqCfg, outgoingTrack: dummyA, incomingTrack: dummyB,
+            outgoingDuration: 180, incomingDuration: 180, outgoingUsesDoP: false, incomingUsesDoP: false
+        ),
+        .sequentialFade(fadeOutSeconds: 2.0, fadeInSeconds: 2.0),
+        "4s Sequential Fade must split cleanly into 2.0s out + 2.0s in"
+    )
+    try assertEqual(
+        CrossfadePlanner.evaluateSequentialFade(
+            config: seqCfg, outgoingTrack: dummyA, incomingTrack: dummyB,
+            outgoingDuration: 180, incomingDuration: 180, outgoingUsesDoP: true, incomingUsesDoP: false
+        ),
+        .gapless(reason: .dsdDoPProtected),
+        "Sequential Fade must protect native DSD DoP"
+    )
+
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_seqfade_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 4. E2E #1: Same-rate 48kHz, 10s + 10s, 4.0s Sequential Fade (2.0s out + 2.0s in, ZERO overlap -> exact 20.0s = 960,000 frames!)
+    let sr = 48_000
+    let trackSec = 10.0
+    let pathA = tmpDir.appendingPathComponent("seqA_48k_10s.wav").path
+    let pathB = tmpDir.appendingPathComponent("seqB_48k_10s.wav").path
+    try makeFloat32StereoSineWAV(at: pathA, sampleRate: sr, durationSeconds: trackSec, leftFreqHz: 440, leftAmplitude: 0.5, rightFreqHz: 0, rightAmplitude: 0)
+    try makeFloat32StereoSineWAV(at: pathB, sampleRate: sr, durationSeconds: trackSec, leftFreqHz: 0, leftAmplitude: 0, rightFreqHz: 880, rightAmplitude: 0.5)
+
+    do {
+        let engine = TapeAmpAudioEngine(dspConfig: DSPConfiguration(isPureDirectBypass: true, processingPrecision: .float64))
+        engine.persistTransitionDiagnosticsToLog = false
+        engine.updateCrossfadeConfig(CrossfadeConfiguration(mode: .fadeOutIn, durationSeconds: 4.0))
+
+        let capLock = NSLock()
+        var samples: [Float] = []
+        var diags: [CrossfadeTransitionDiagnostics] = []
+        let doneSem = DispatchSemaphore(value: 0)
+
+        engine.enableVirtualCaptureForTesting(
+            CoreAudioHALOutput.VirtualCaptureConfig(fixedSampleRate: 0, channels: 2, blockFrames: 512, callbackIntervalMicroseconds: 800),
+            supportedSampleRates: [44100, 48000, 96000],
+            autoSampleRate: true
+        ) { blk in capLock.withLock { samples.append(contentsOf: blk) } }
+        defer { engine.disableVirtualCaptureForTesting() }
+
+        engine.onTransitionDiagnostics = { d in capLock.withLock { diags.append(d) } }
+        engine.onTrackFinished = { _, continued, _ in if !continued { doneSem.signal() } }
+
+        let dA = PlayableTrackDescriptor(id: "seq1-a", title: "Seq A", artist: "T", album: "Alb1", localFilePath: pathA)
+        let dB = PlayableTrackDescriptor(id: "seq1-b", title: "Seq B", artist: "T", album: "Alb2", localFilePath: pathB)
+        engine.setNextGaplessTrack(dB)
+        engine.play(track: dA)
+
+        try assertEqual(doneSem.wait(timeout: .now() + 15.0), .success, "Sequential Fade E2E #1 must finish cleanly")
+        engine.disableVirtualCaptureForTesting()
+
+        let cap = capLock.withLock { samples }
+        let capDiags = capLock.withLock { diags }
+        try assertEqual(capDiags.count, 1, "Expected 1 fadeOutIn diagnostic record")
+        let d = capDiags[0]
+        try assertEqual(d.outcome, "fadeOutIn", "Outcome must be fadeOutIn")
+        try assertTrue(d.crossfadeSkipReason == nil, "Sequential fade E2E #1 must not report a skip reason")
+        try assertEqual(d.outgoingEarlyEOF, false)
+        try assertEqual(d.ringBufferUnderrunCount, 0)
+        try assertTrue(abs(d.actualFadeSec - 4.0) < 0.06, "Total sequential fade sec should be ~4.0s (got \(d.actualFadeSec))")
+
+        // Verify ZERO overlap across all frames: never have both L > 1e-4 AND R > 1e-4 on the same frame!
+        let totalFrames = cap.count / 2
+        try assertTrue(abs(totalFrames - Int((trackSec + trackSec) * Double(sr))) <= 2048,
+                       "Sequential fade total frames must be ~960,000 (20s, zero overlap), got \(totalFrames)")
+        var overlapFrames = 0
+        for f in 0..<totalFrames {
+            if abs(cap[f * 2]) > 1e-4 && abs(cap[f * 2 + 1]) > 1e-4 {
+                overlapFrames += 1
+            }
+        }
+        try assertEqual(overlapFrames, 0, "Sequential fade must have ZERO overlapping frames between Track A and Track B!")
+
+        // Verify midpoint around t = 10.0s (480,000) is near absolute silence on BOTH channels
+        let midFrame = min(totalFrames - 256, Int(trackSec * Double(sr)) - 1)
+        let peakAtMid = max(abs(cap[midFrame * 2]), abs(cap[midFrame * 2 + 1]))
+        try assertTrue(peakAtMid < 0.02, "Midpoint between A fade-out and B fade-in must reach near-silence, got \(peakAtMid)")
+    }
+
+    // 5. E2E #2: Cross-sample-rate 44.1kHz -> 48kHz Sequential Fade MUST succeed (NOT skipped for hardwareFormatSwitchRequired!)
+    let pathA44 = tmpDir.appendingPathComponent("seqA_44k_10s.wav").path
+    try makeFloat32StereoSineWAV(at: pathA44, sampleRate: 44_100, durationSeconds: 10.0, leftFreqHz: 440, leftAmplitude: 0.5, rightFreqHz: 0, rightAmplitude: 0)
+    do {
+        let engine = TapeAmpAudioEngine(dspConfig: DSPConfiguration(isPureDirectBypass: true, processingPrecision: .float64))
+        engine.persistTransitionDiagnosticsToLog = false
+        engine.updateCrossfadeConfig(CrossfadeConfiguration(mode: .fadeOutIn, durationSeconds: 4.0))
+
+        let capLock = NSLock()
+        var diags: [CrossfadeTransitionDiagnostics] = []
+        let doneSem = DispatchSemaphore(value: 0)
+        engine.enableVirtualCaptureForTesting(
+            CoreAudioHALOutput.VirtualCaptureConfig(fixedSampleRate: 0, channels: 2, blockFrames: 512, callbackIntervalMicroseconds: 800),
+            supportedSampleRates: [44100, 48000, 96000],
+            autoSampleRate: true
+        ) { _ in }
+        defer { engine.disableVirtualCaptureForTesting() }
+        engine.onTransitionDiagnostics = { d in capLock.withLock { diags.append(d) } }
+        engine.onTrackFinished = { _, continued, _ in if !continued { doneSem.signal() } }
+
+        let dA44 = PlayableTrackDescriptor(id: "seq2-a44", title: "Seq A 44k", artist: "T", album: "Alb1", localFilePath: pathA44)
+        let dB48 = PlayableTrackDescriptor(id: "seq2-b48", title: "Seq B 48k", artist: "T", album: "Alb2", localFilePath: pathB)
+        engine.setNextGaplessTrack(dB48)
+        engine.play(track: dA44)
+
+        try assertEqual(doneSem.wait(timeout: .now() + 15.0), .success, "Cross-rate Sequential Fade E2E #2 must finish cleanly")
+        engine.disableVirtualCaptureForTesting()
+
+        let capDiags = capLock.withLock { diags }
+        try assertEqual(capDiags.count, 1)
+        try assertEqual(capDiags[0].outcome, "fadeOutIn", "44.1kHz -> 48kHz Sequential Fade must execute cleanly without skipping")
+        try assertTrue(capDiags[0].crossfadeSkipReason == nil, "Cross-rate Sequential Fade E2E #2 must not report a skip reason")
+        try assertEqual(capDiags[0].outgoingSampleRate, 44100)
+        try assertEqual(capDiags[0].incomingSampleRate, 48000)
+        try assertEqual(capDiags[0].ringBufferUnderrunCount, 0)
+    }
+
+    // 6. E2E #3: Manual-Skip Short Fade (280ms RT fade-out + 350ms fade-in in .fadeOutIn mode, 1x real-time pacing)
+    do {
+        let engine = TapeAmpAudioEngine(dspConfig: DSPConfiguration(isPureDirectBypass: true, processingPrecision: .float64))
+        engine.persistTransitionDiagnosticsToLog = false
+        engine.updateCrossfadeConfig(CrossfadeConfiguration(mode: .fadeOutIn, durationSeconds: 4.0))
+
+        let capLock = NSLock()
+        var samples: [Float] = []
+        engine.enableVirtualCaptureForTesting(
+            CoreAudioHALOutput.VirtualCaptureConfig(fixedSampleRate: 48000, channels: 2, blockFrames: 512, realTimePacing: true),
+            supportedSampleRates: [48000],
+            autoSampleRate: true
+        ) { blk in capLock.withLock { samples.append(contentsOf: blk) } }
+        defer { engine.disableVirtualCaptureForTesting() }
+
+        let dA = PlayableTrackDescriptor(id: "man-a", title: "Manual A", artist: "T", album: "Alb1", localFilePath: pathA)
+        let dB = PlayableTrackDescriptor(id: "man-b", title: "Manual B", artist: "T", album: "Alb2", localFilePath: pathB)
+        engine.play(track: dA)
+        try await Task.sleep(nanoseconds: 260_000_000) // Let Track A establish steady-state playback at 1x real-time
+        engine.play(track: dB)                         // Manual skip! Triggers 280ms RT fade-out + 350ms fade-in
+        try await Task.sleep(nanoseconds: 900_000_000) // Capture full 280ms fade-out + 350ms fade-in + steady B
+        engine.disableVirtualCaptureForTesting()
+
+        let cap = capLock.withLock { samples }
+        let totalFrames = cap.count / 2
+        // Find last frame where Track A (L) > 0.01 and first frame where Track B (R) > 0.01
+        var lastActiveA = -1
+        var firstActiveB = -1
+        for f in 0..<totalFrames {
+            if abs(cap[f * 2]) > 0.01 { lastActiveA = f }
+            if firstActiveB < 0 && abs(cap[f * 2 + 1]) > 0.01 { firstActiveB = f }
+        }
+        try assertTrue(lastActiveA > 4000 && firstActiveB > lastActiveA,
+                       "Manual skip must finish Track A fade-out (lastA=\(lastActiveA)) before Track B fades in (firstB=\(firstActiveB))")
+
+        // Verify smooth attenuation on Track A tail (peak drops well below 0.5 before cut!) and smooth rise on Track B head
+        let tailWindowStart = max(0, lastActiveA - 1024)
+        var peakAEnd: Float = 0
+        for f in tailWindowStart...lastActiveA { peakAEnd = max(peakAEnd, abs(cap[f * 2])) }
+        try assertTrue(peakAEnd < 0.15, "Manual skip RT fade-out tail must taper smoothly below 0.15 (got \(peakAEnd))")
+
+        var peakBStart: Float = 0
+        for f in firstActiveB..<min(totalFrames, firstActiveB + 1024) { peakBStart = max(peakBStart, abs(cap[f * 2 + 1])) }
+        var peakBSteady: Float = 0
+        for f in max(0, totalFrames - 2048)..<totalFrames { peakBSteady = max(peakBSteady, abs(cap[f * 2 + 1])) }
+        try assertTrue(peakBStart < 0.15 && peakBSteady > 0.45,
+                       "Manual skip fade-in must ramp from soft start (\(peakBStart)) up to full amplitude (\(peakBSteady))")
+    }
+}
+
+func testOpusAuditCoverageAndTagEditorCmdAGuard() async throws {
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_audit_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 1. Underrun armed-tracking guard: starts disarmed, disarms on lock-free flush & reset (eliminates startup/seek false positives)
+    let rb = pd_ring_create(8192)!
+    defer { pd_ring_destroy(rb) }
+    try assertTrue(!pd_ring_is_underrun_tracking_armed(rb), "Underrun tracking must start disarmed")
+    pd_ring_arm_underrun_tracking(rb)
+    try assertTrue(pd_ring_is_underrun_tracking_armed(rb), "Arming must mark tracking armed")
+    pd_ring_flush_lockfree(rb)
+    try assertTrue(!pd_ring_is_underrun_tracking_armed(rb), "Lock-free flush (seek/skip) must disarm underrun tracking until refill completes")
+    pd_ring_arm_underrun_tracking(rb)
+    pd_ring_reset(rb)
+    try assertTrue(!pd_ring_is_underrun_tracking_armed(rb), "Hard reset must disarm underrun tracking")
+
+    // 2. Same-Channel Overlap + Soft-Limiter E2E (A=440Hz & B=445Hz on L+R at amp 0.85 -> 5Hz beat sweeps into 0° in-phase sum 0.85*sqrt(2)=1.202 > 1.0)
+    let sr = 48_000
+    let pathHotA = tmpDir.appendingPathComponent("hotA_48k_10s.wav").path
+    let pathHotB = tmpDir.appendingPathComponent("hotB_48k_10s.wav").path
+    try makeFloat32StereoSineWAV(at: pathHotA, sampleRate: sr, durationSeconds: 10.0, leftFreqHz: 440, leftAmplitude: 0.85, rightFreqHz: 440, rightAmplitude: 0.85)
+    try makeFloat32StereoSineWAV(at: pathHotB, sampleRate: sr, durationSeconds: 10.0, leftFreqHz: 445, leftAmplitude: 0.85, rightFreqHz: 445, rightAmplitude: 0.85)
+    do {
+        let engine = TapeAmpAudioEngine(dspConfig: DSPConfiguration(isPureDirectBypass: true, processingPrecision: .float64))
+        engine.persistTransitionDiagnosticsToLog = false
+        engine.updateCrossfadeConfig(CrossfadeConfiguration(mode: .crossfade, durationSeconds: 4.0))
+
+        let capLock = NSLock()
+        var samples: [Float] = []
+        var diags: [CrossfadeTransitionDiagnostics] = []
+        let doneSem = DispatchSemaphore(value: 0)
+        engine.enableVirtualCaptureForTesting(
+            CoreAudioHALOutput.VirtualCaptureConfig(fixedSampleRate: 0, channels: 2, blockFrames: 512, callbackIntervalMicroseconds: 800),
+            supportedSampleRates: [48000],
+            autoSampleRate: true
+        ) { blk in capLock.withLock { samples.append(contentsOf: blk) } }
+        defer { engine.disableVirtualCaptureForTesting() }
+        engine.onTransitionDiagnostics = { d in capLock.withLock { diags.append(d) } }
+        engine.onTrackFinished = { _, continued, _ in if !continued { doneSem.signal() } }
+
+        let dA = PlayableTrackDescriptor(id: "hot-a", title: "Hot A", artist: "T", album: "Alb1", localFilePath: pathHotA)
+        let dB = PlayableTrackDescriptor(id: "hot-b", title: "Hot B", artist: "T", album: "Alb2", localFilePath: pathHotB)
+        engine.setNextGaplessTrack(dB)
+        engine.play(track: dA)
+        try assertEqual(doneSem.wait(timeout: .now() + 15.0), .success, "Same-channel overlap E2E must finish cleanly")
+        engine.disableVirtualCaptureForTesting()
+
+        let cap = capLock.withLock { samples }
+        let capDiags = capLock.withLock { diags }
+        try assertEqual(capDiags.count, 1)
+        try assertEqual(capDiags[0].outcome, "crossfade")
+        var maxPeak: Float = 0
+        for s in cap {
+            try assertTrue(s.isFinite && abs(s) <= 1.0, "Soft-limited overlap must never produce NaN/Inf or exceed 1.0")
+            maxPeak = max(maxPeak, abs(s))
+        }
+        try assertTrue(maxPeak > 0.985 && maxPeak <= 0.9995,
+                       "In-phase 0.85+0.85 overlap must actively engage softLimit into (0.985, 0.9995] without hard clipping (got \(maxPeak))")
+    }
+
+    // 3. Resampled 44.1kHz -> Fixed 48kHz HAL Crossfade E2E (quantifies resampled promotion path & zero NaN/underrun)
+    let path44A = tmpDir.appendingPathComponent("res44A_10s.wav").path
+    let path44B = tmpDir.appendingPathComponent("res44B_10s.wav").path
+    try makeFloat32StereoSineWAV(at: path44A, sampleRate: 44_100, durationSeconds: 10.0, leftFreqHz: 440, leftAmplitude: 0.5, rightFreqHz: 0, rightAmplitude: 0)
+    try makeFloat32StereoSineWAV(at: path44B, sampleRate: 44_100, durationSeconds: 10.0, leftFreqHz: 0, leftAmplitude: 0, rightFreqHz: 880, rightAmplitude: 0.5)
+    do {
+        let engine = TapeAmpAudioEngine(dspConfig: DSPConfiguration(isPureDirectBypass: true, processingPrecision: .float64))
+        engine.persistTransitionDiagnosticsToLog = false
+        engine.updateCrossfadeConfig(CrossfadeConfiguration(mode: .crossfade, durationSeconds: 4.0))
+
+        let capLock = NSLock()
+        var samples: [Float] = []
+        var diags: [CrossfadeTransitionDiagnostics] = []
+        let doneSem = DispatchSemaphore(value: 0)
+        engine.enableVirtualCaptureForTesting(
+            CoreAudioHALOutput.VirtualCaptureConfig(fixedSampleRate: 48000, channels: 2, blockFrames: 512, callbackIntervalMicroseconds: 800),
+            supportedSampleRates: [48000],
+            autoSampleRate: false
+        ) { blk in capLock.withLock { samples.append(contentsOf: blk) } }
+        defer { engine.disableVirtualCaptureForTesting() }
+        engine.onTransitionDiagnostics = { d in capLock.withLock { diags.append(d) } }
+        engine.onTrackFinished = { _, continued, _ in if !continued { doneSem.signal() } }
+
+        let dA = PlayableTrackDescriptor(id: "res44-a", title: "Res 44 A", artist: "T", album: "Alb1", localFilePath: path44A)
+        let dB = PlayableTrackDescriptor(id: "res44-b", title: "Res 44 B", artist: "T", album: "Alb2", localFilePath: path44B)
+        engine.setNextGaplessTrack(dB)
+        engine.play(track: dA)
+        try assertEqual(doneSem.wait(timeout: .now() + 15.0), .success, "Resampled 44.1k->48k Crossfade E2E must finish cleanly")
+        engine.disableVirtualCaptureForTesting()
+
+        let cap = capLock.withLock { samples }
+        let capDiags = capLock.withLock { diags }
+        try assertEqual(capDiags.count, 1)
+        try assertEqual(capDiags[0].outcome, "crossfade")
+        try assertEqual(capDiags[0].activeHALSampleRate, 48000)
+        try assertEqual(capDiags[0].ringBufferUnderrunCount, 0)
+        try assertTrue(cap.allSatisfy { $0.isFinite && abs($0) <= 1.0 }, "All resampled crossfade output samples must remain finite and within [-1, 1]")
+    }
+
+    // 4. Tag Editor Cmd+A First-Responder Routing Guard (focused TextField/TextEditor selects text, NOT right track list!)
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let tagWinSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagEditorWindowView.swift"), encoding: .utf8)
+    let tagTableSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Views/TagEditor/TagTrackTableView.swift"), encoding: .utf8)
+    try assertTrue(tagWinSrc.contains("public enum TagEditorSelectAllRouter"), "TagEditorWindowView must route Cmd+A through TagEditorSelectAllRouter")
+    try assertTrue(tagWinSrc.contains("(responder is NSText) || (responder is NSTextField)") && tagWinSrc.contains("NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)"),
+                   "TagEditorWindowView must forward Cmd+A to NSText.selectAll when a text field/editor is focused")
+    try assertTrue(!tagWinSrc.contains("Button(\"\") { vm.selectAllVisible() }\n                    .keyboardShortcut(\"a\""),
+                   "TagEditorWindowView must NEVER unconditionally hijack Cmd+A to vm.selectAllVisible()")
+    try assertTrue(tagTableSrc.contains("if NSApp.keyWindow?.firstResponder is NSText {\n            NSApp.keyWindow?.makeFirstResponder(nil)"),
+                   "TagTrackTableView row click must resign active NSText first responder so subsequent Cmd+A cleanly targets track rows")
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

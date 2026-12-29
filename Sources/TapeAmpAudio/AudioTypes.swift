@@ -285,14 +285,48 @@ public enum DitherMode: String, Codable, Sendable, CaseIterable {
     case off = "关闭"
 }
 
-/// Configuration for natural end-of-track automatic Crossfade transitions.
-/// Manual skips, pause/resume, and seek always remain instant and unaffected.
+/// User-selectable track-to-track transition behavior.
+public enum TrackTransitionMode: String, Codable, Sendable, CaseIterable, Equatable {
+    case gapless = "gapless"
+    case fadeOutIn = "fadeOutIn"
+    case crossfade = "crossfade"
+
+    public var displayTitle: String {
+        switch self {
+        case .gapless: return "无缝"
+        case .fadeOutIn: return "淡出淡入"
+        case .crossfade: return "交叉淡化"
+        }
+    }
+}
+
+/// Configuration for automatic track transitions (`gapless`, sequential `fadeOutIn`, or overlapping `crossfade`).
+/// In `fadeOutIn` mode, manual track skips also apply a responsive short raised-cosine fade-out/in.
 public struct CrossfadeConfiguration: Codable, Sendable, Equatable {
     public static let minDurationSeconds: Double = 1.0
     public static let maxDurationSeconds: Double = 12.0
     public static let defaultDurationSeconds: Double = 4.0
+    public static let manualSkipFadeOutSeconds: Double = 0.28
+    public static let manualSkipFadeInSeconds: Double = 0.35
 
-    public var enabled: Bool
+    public var mode: TrackTransitionMode
+
+    /// Backward-compatible boolean view (`true` whenever transition mode is not `.gapless`).
+    /// Setting `true` activates `.crossfade` if currently `.gapless`; setting `false` switches to `.gapless`.
+    public var enabled: Bool {
+        get { mode != .gapless }
+        set {
+            if newValue {
+                if mode == .gapless { mode = .crossfade }
+            } else {
+                mode = .gapless
+            }
+        }
+    }
+
+    public var isCrossfadeActive: Bool { mode == .crossfade }
+    public var isSequentialFadeActive: Bool { mode == .fadeOutIn }
+
     public var durationSeconds: Double {
         didSet {
             let clamped = Self.clampDuration(durationSeconds)
@@ -314,18 +348,20 @@ public struct CrossfadeConfiguration: Codable, Sendable, Equatable {
     }
 
     public init(
+        mode: TrackTransitionMode? = nil,
         enabled: Bool = false,
         durationSeconds: Double = CrossfadeConfiguration.defaultDurationSeconds,
         skipConsecutiveAlbumTracks: Bool = false,
         protectCueSheetSeamless: Bool = true
     ) {
-        self.enabled = enabled
+        self.mode = mode ?? (enabled ? .crossfade : .gapless)
         self.durationSeconds = Self.clampDuration(durationSeconds)
         self.skipConsecutiveAlbumTracks = skipConsecutiveAlbumTracks
         self.protectCueSheetSeamless = protectCueSheetSeamless
     }
 
     private enum CodingKeys: String, CodingKey {
+        case mode
         case enabled
         case durationSeconds
         case skipConsecutiveAlbumTracks
@@ -334,11 +370,25 @@ public struct CrossfadeConfiguration: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        if let decodedMode = try c.decodeIfPresent(TrackTransitionMode.self, forKey: .mode) {
+            self.mode = decodedMode
+        } else {
+            let legacyEnabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            self.mode = legacyEnabled ? .crossfade : .gapless
+        }
         let rawDuration = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? Self.defaultDurationSeconds
         self.durationSeconds = Self.clampDuration(rawDuration)
         self.skipConsecutiveAlbumTracks = try c.decodeIfPresent(Bool.self, forKey: .skipConsecutiveAlbumTracks) ?? false
         self.protectCueSheetSeamless = try c.decodeIfPresent(Bool.self, forKey: .protectCueSheetSeamless) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(mode, forKey: .mode)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(durationSeconds, forKey: .durationSeconds)
+        try c.encode(skipConsecutiveAlbumTracks, forKey: .skipConsecutiveAlbumTracks)
+        try c.encode(protectCueSheetSeamless, forKey: .protectCueSheetSeamless)
     }
 }
 

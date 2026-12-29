@@ -170,18 +170,24 @@ public struct CrossfadeMixLevelStats: Sendable, Equatable {
 /// Deterministic decision produced by `CrossfadePlanner` for a natural outgoing -> incoming transition.
 public enum CrossfadeDecision: Sendable, Equatable {
     case crossfade(durationSeconds: Double)
+    case sequentialFade(fadeOutSeconds: Double, fadeInSeconds: Double)
     case gapless(reason: CrossfadeSkipReason)
 
     public var activeDurationSeconds: Double? {
-        if case .crossfade(let d) = self { return d }
-        return nil
+        switch self {
+        case .crossfade(let d): return d
+        case .sequentialFade(let outSec, let inSec): return outSec + inSec
+        case .gapless: return nil
+        }
     }
 }
 
-/// Pure, deterministic eligibility & duration planner for automatic natural track crossfades.
+/// Pure, deterministic eligibility & duration planner for automatic natural track transitions
+/// (both overlapping Equal-Power Crossfade and non-overlapping Sequential Fade Out / Fade In).
 public enum CrossfadePlanner {
     public static let minimumTrackDurationSeconds: Double = 3.0
     public static let minimumEffectiveFadeSeconds: Double = 0.5
+    public static let minimumSequentialHalfFadeSeconds: Double = 0.25
     public static let maxTrackFraction: Double = 0.35
     public static let cueBoundaryToleranceFrames: Int64 = 4410
 
@@ -197,7 +203,7 @@ public enum CrossfadePlanner {
         incomingChannels: Int,
         requiresHALReconfigureAfterFade: Bool = false
     ) -> CrossfadeDecision {
-        guard config.enabled else {
+        guard config.mode == .crossfade else {
             return .gapless(reason: .disabled)
         }
 
@@ -240,6 +246,50 @@ public enum CrossfadePlanner {
             return .gapless(reason: .trackTooShort)
         }
         return .crossfade(durationSeconds: effectiveDuration)
+    }
+
+    /// Evaluates eligibility and exact fade-out / fade-in half-durations for non-overlapping Sequential Fade.
+    /// Because tracks hand off at absolute `0.0` silence, cross-sample-rate and cross-bit-depth HAL switches
+    /// succeed cleanly without skipping or stuttering!
+    public static func evaluateSequentialFade(
+        config: CrossfadeConfiguration,
+        outgoingTrack: PlayableTrackDescriptor,
+        incomingTrack: PlayableTrackDescriptor,
+        outgoingDuration: Double,
+        incomingDuration: Double,
+        outgoingUsesDoP: Bool,
+        incomingUsesDoP: Bool
+    ) -> CrossfadeDecision {
+        guard config.mode == .fadeOutIn else {
+            return .gapless(reason: .disabled)
+        }
+
+        if outgoingUsesDoP || incomingUsesDoP {
+            return .gapless(reason: .dsdDoPProtected)
+        }
+
+        if config.protectCueSheetSeamless && isCueSeamlessBoundary(outgoing: outgoingTrack, incoming: incomingTrack) {
+            return .gapless(reason: .cueSeamlessProtected)
+        }
+
+        if config.skipConsecutiveAlbumTracks && isSameAlbumConsecutive(outgoing: outgoingTrack, incoming: incomingTrack) {
+            return .gapless(reason: .sameAlbumConsecutive)
+        }
+
+        guard outgoingDuration.isFinite, incomingDuration.isFinite,
+              outgoingDuration >= minimumTrackDurationSeconds,
+              incomingDuration >= minimumTrackDurationSeconds else {
+            return .gapless(reason: .trackTooShort)
+        }
+
+        let halfTarget = config.clampedDuration * 0.5
+        let fadeOutSec = min(halfTarget, outgoingDuration * maxTrackFraction)
+        let fadeInSec = min(halfTarget, incomingDuration * maxTrackFraction)
+        guard fadeOutSec >= minimumSequentialHalfFadeSeconds,
+              fadeInSec >= minimumSequentialHalfFadeSeconds else {
+            return .gapless(reason: .trackTooShort)
+        }
+        return .sequentialFade(fadeOutSeconds: fadeOutSec, fadeInSeconds: fadeInSec)
     }
 
     public static func isCueSeamlessBoundary(
@@ -325,6 +375,191 @@ public enum CrossfadeCurve {
         }
         let limited = threshold + headroom * tanh((mag - threshold) / headroom)
         return sample >= 0.0 ? limited : -limited
+    }
+}
+
+/// Raised-cosine gain law for non-overlapping Sequential Fade (`Fade Out / Fade In`).
+/// Zero first derivative at both endpoints (`p = 0` and `p = 1`) ensures silky, click-free attenuation and entry.
+public enum SequentialFadeCurve {
+    /// Raised cosine fade-out: `1.0 -> 0.0` via `0.5 * (1 + cos(pi * p))`.
+    @inline(__always)
+    public static func fadeOutGain(progress: Double) -> Double {
+        if !progress.isFinite || progress <= 0.0 { return 1.0 }
+        if progress >= 1.0 { return 0.0 }
+        return 0.5 * (1.0 + cos(.pi * progress))
+    }
+
+    /// Raised cosine fade-in: `0.0 -> 1.0` via `0.5 * (1 - cos(pi * p))`.
+    @inline(__always)
+    public static func fadeInGain(progress: Double) -> Double {
+        if !progress.isFinite || progress <= 0.0 { return 0.0 }
+        if progress >= 1.0 { return 1.0 }
+        return 0.5 * (1.0 - cos(.pi * progress))
+    }
+}
+
+/// Single-stream 64-bit raised-cosine fade processor for Sequential Fade (`Fade Out / Fade In`).
+/// Applies zero-clipping attenuation (`0 <= gain <= 1`) and packs directly into the active HAL format
+/// with TPDF dither for integer outputs so Pure Direct / Hog / Integer mode continues uninterrupted.
+public final class SequentialFadeProcessor {
+    public enum Direction: Sendable, Equatable {
+        case fadeOut
+        case fadeIn
+    }
+
+    public let direction: Direction
+    public let totalFrames: Int
+    public let channels: Int
+    public let outputFormat: AudioSampleFormat
+    public let ditherMode: DitherMode
+
+    public private(set) var framesProcessed: Int = 0
+    private var ditherGenerator = TPDFDitherGenerator()
+    private var scratchScaled: [Double] = []
+
+    // Pre-gain source & post-gain output level telemetry
+    private var sourcePeakAccum: Double = 0.0
+    private var sourceSumSqAccum: Double = 0.0
+    private var outputPeakAccum: Double = 0.0
+    private var outputSumSqAccum: Double = 0.0
+    private var statsSampleCount: Int = 0
+
+    public init(
+        direction: Direction,
+        totalFrames: Int,
+        channels: Int,
+        outputFormat: AudioSampleFormat,
+        ditherMode: DitherMode = .autoTPDF
+    ) {
+        self.direction = direction
+        self.totalFrames = max(1, totalFrames)
+        self.channels = max(1, channels)
+        self.outputFormat = (outputFormat == .dop24) ? .f64 : outputFormat
+        self.ditherMode = ditherMode
+    }
+
+    public var remainingFrames: Int {
+        max(0, totalFrames - framesProcessed)
+    }
+
+    public var isComplete: Bool {
+        framesProcessed >= totalFrames
+    }
+
+    public var sourcePeak: Double { sourcePeakAccum }
+    public var sourceRMS: Double { statsSampleCount > 0 ? sqrt(sourceSumSqAccum / Double(statsSampleCount)) : 0.0 }
+    public var outputPeak: Double { outputPeakAccum }
+    public var outputRMS: Double { statsSampleCount > 0 ? sqrt(outputSumSqAccum / Double(statsSampleCount)) : 0.0 }
+    public var totalSamplesMeasured: Int { statsSampleCount }
+    public var outputSumSq: Double { outputSumSqAccum }
+
+    /// Applies raised-cosine fade to `frameCount` frames.
+    /// Any frames beyond `remainingFrames` pass at unity (`1.0`) for `.fadeIn` or silence (`0.0`) for `.fadeOut`.
+    public func processChunk(
+        data: Data,
+        inputFormat: AudioSampleFormat,
+        frameCount: Int,
+        inputChannels: Int
+    ) -> Data {
+        guard frameCount > 0, inputChannels > 0 else { return Data() }
+        let totalSamples = frameCount * channels
+        if scratchScaled.count < totalSamples {
+            scratchScaled = [Double](repeating: 0.0, count: totalSamples)
+        }
+
+        let invTotal = 1.0 / Double(totalFrames)
+        let dir = direction
+        var fadedFramesThisCall = 0
+
+        data.withUnsafeBytes { raw in
+            for f in 0..<frameCount {
+                let globalIdx = framesProcessed + f
+                let gain: Double
+                let withinFade: Bool
+                if globalIdx < totalFrames {
+                    let p = Double(globalIdx) * invTotal
+                    gain = (dir == .fadeOut)
+                        ? SequentialFadeCurve.fadeOutGain(progress: p)
+                        : SequentialFadeCurve.fadeInGain(progress: p)
+                    withinFade = true
+                    fadedFramesThisCall += 1
+                } else {
+                    gain = (dir == .fadeOut) ? 0.0 : 1.0
+                    withinFade = false
+                }
+
+                let base = f * channels
+                for c in 0..<channels {
+                    let srcCh = c < inputChannels ? c : (inputChannels - 1)
+                    let rawSample = DoublePCMFIFO.readNormalizedDouble(
+                        raw: raw,
+                        format: inputFormat,
+                        index: f * inputChannels + srcCh
+                    )
+                    let safeIn = rawSample.isFinite ? max(-1.0, min(1.0, rawSample)) : 0.0
+                    let outVal = safeIn * gain
+                    scratchScaled[base + c] = outVal
+                    if withinFade {
+                        let absIn = abs(safeIn)
+                        if absIn > sourcePeakAccum { sourcePeakAccum = absIn }
+                        sourceSumSqAccum += safeIn * safeIn
+                        let absOut = abs(outVal)
+                        if absOut > outputPeakAccum { outputPeakAccum = absOut }
+                        outputSumSqAccum += outVal * outVal
+                    }
+                }
+            }
+        }
+
+        statsSampleCount += fadedFramesThisCall * channels
+        framesProcessed = min(totalFrames, framesProcessed + fadedFramesThisCall)
+        return packDoubles(scratchScaled, frameCount: frameCount)
+    }
+
+    private func packDoubles(_ samples: [Double], frameCount: Int) -> Data {
+        let totalSamples = frameCount * channels
+        let applyDither = (ditherMode == .autoTPDF)
+
+        switch outputFormat {
+        case .s16:
+            var out = Data(count: totalSamples * MemoryLayout<Int16>.size)
+            out.withUnsafeMutableBytes { raw in
+                let dst = raw.bindMemory(to: Int16.self)
+                for i in 0..<totalSamples {
+                    dst[i] = ditherGenerator.quantizeToInt16(samples[i], applyDither: applyDither)
+                }
+            }
+            return out
+        case .s32:
+            var out = Data(count: totalSamples * MemoryLayout<Int32>.size)
+            out.withUnsafeMutableBytes { raw in
+                let dst = raw.bindMemory(to: Int32.self)
+                for i in 0..<totalSamples {
+                    dst[i] = ditherGenerator.quantizeToInt24InInt32(samples[i], applyDither: applyDither)
+                }
+            }
+            return out
+        case .f32:
+            var out = Data(count: totalSamples * MemoryLayout<Float>.size)
+            out.withUnsafeMutableBytes { raw in
+                let dst = raw.bindMemory(to: Float.self)
+                for i in 0..<totalSamples {
+                    let v = samples[i]
+                    dst[i] = Float(v.isFinite ? max(-1.0, min(1.0, v)) : 0.0)
+                }
+            }
+            return out
+        case .f64, .dop24:
+            var out = Data(count: totalSamples * MemoryLayout<Double>.size)
+            out.withUnsafeMutableBytes { raw in
+                let dst = raw.bindMemory(to: Double.self)
+                for i in 0..<totalSamples {
+                    let v = samples[i]
+                    dst[i] = v.isFinite ? max(-1.0, min(1.0, v)) : 0.0
+                }
+            }
+            return out
+        }
     }
 }
 

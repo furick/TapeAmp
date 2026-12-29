@@ -126,6 +126,8 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         public let channels: Int
         public let blockFrames: Int
         public let callbackIntervalMicroseconds: UInt32
+        /// When `true`, paces callbacks at 1x real-time (`blockFrames / effectiveSampleRate`) instead of `callbackIntervalMicroseconds`.
+        public let realTimePacing: Bool
         public let physicalIsFloat: Bool
         public let physicalBitsPerChannel: Int
 
@@ -134,6 +136,7 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
             channels: Int = 2,
             blockFrames: Int = 512,
             callbackIntervalMicroseconds: UInt32 = 1000,
+            realTimePacing: Bool = false,
             physicalIsFloat: Bool = true,
             physicalBitsPerChannel: Int = 32
         ) {
@@ -141,6 +144,7 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
             self.channels = max(1, channels)
             self.blockFrames = max(64, blockFrames)
             self.callbackIntervalMicroseconds = callbackIntervalMicroseconds
+            self.realTimePacing = realTimePacing
             self.physicalIsFloat = physicalIsFloat
             self.physicalBitsPerChannel = physicalBitsPerChannel
         }
@@ -217,9 +221,47 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         pd_ring_io_callback_count(rtContext.ringBuffer)
     }
 
-    /// Monotonic lock-free counter incremented whenever CoreAudio `ioProcCallback` reads fewer bytes than requested.
+    /// Monotonic lock-free counter incremented whenever CoreAudio `ioProcCallback` reads fewer bytes than requested
+    /// during armed steady-state playback (excluding startup and post-flush refill windows).
     public var ioProcUnderrunCount: UInt64 {
         pd_ring_io_underrun_count(rtContext.ringBuffer)
+    }
+
+    /// Marks an intentional ring-buffer drain (e.g., cross-rate HAL switch or EOF stop)
+    /// so draining the final tail frames never produces false-positive underrun counts.
+    /// Automatically clears on the next PCM write or ring reset.
+    public func beginIntentionalDrain() {
+        pd_ring_set_intentional_drain(rtContext.ringBuffer, true)
+    }
+
+    /// Arms a lock-free real-time raised-cosine output fade-out ramp directly inside CoreAudio IOProc
+    /// for zero-latency manual track skipping (idempotent across rapid multi-clicks).
+    @discardableResult
+    public func beginManualFadeOut(durationSeconds: Double) -> Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard isRunning, let cfg = activeConfig, cfg.sampleRate > 0, durationSeconds > 0 else {
+            return false
+        }
+        // DSD DoP frames carry 0x05/0xFA markers and must never be linearly attenuated.
+        if cfg.inputFormat == .dop24 {
+            return false
+        }
+        let frames = UInt32(max(1, min(Double(UInt32.max - 1), (durationSeconds * cfg.sampleRate).rounded())))
+        pd_ring_arm_rt_fadeout(rtContext.ringBuffer, frames)
+        return true
+    }
+
+    public func clearManualFadeOut() {
+        pd_ring_clear_rt_fadeout(rtContext.ringBuffer)
+    }
+
+    public var isManualFadeOutActive: Bool {
+        pd_ring_is_rt_fadeout_active(rtContext.ringBuffer)
+    }
+
+    public var isManualFadeOutComplete: Bool {
+        pd_ring_is_rt_fadeout_complete(rtContext.ringBuffer)
     }
 
     /// Enables silent virtual HAL capture mode (test harness only). Drains the exact lock-free ring buffer
@@ -397,12 +439,13 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
             let sink = virtualOutputSink
             let ctx = rtContext
             let blockFrames = vCfg.blockFrames
-            let sleepUs = vCfg.callbackIntervalMicroseconds
+            let sleepUs: UInt32 = vCfg.realTimePacing
+                ? UInt32(max(100.0, (Double(blockFrames) / max(1.0, effectiveRate)) * 1_000_000.0))
+                : vCfg.callbackIntervalMicroseconds
             let consumerThread = Thread { [weak self] in
                 defer { exitSem.signal() }
                 var localScratch = [UInt8](repeating: 0, count: max(4096, blockFrames * 16 * 8))
                 var outFloats = [Float](repeating: 0, count: blockFrames * outChannels)
-                var hasStreamedAnyAudio = false
                 while let self {
                     self.virtualStateLock.lock()
                     let shouldStop = self.virtualStopRequested
@@ -415,6 +458,15 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                     }
 
                     pd_ring_record_io_callback(ctx.ringBuffer)
+                    var rtFadeElapsed: UInt32 = 0
+                    var rtFadeTotal: UInt32 = 0
+                    pd_ring_get_rt_fadeout(ctx.ringBuffer, &rtFadeElapsed, &rtFadeTotal)
+                    let isRTFading = (rtFadeTotal > 0)
+                    if isRTFading && rtFadeElapsed >= rtFadeTotal {
+                        if sleepUs > 0 { usleep(sleepUs) }
+                        continue
+                    }
+
                     let inCh = ctx.inputChannels
                     let inFmt = ctx.inputFormat
                     let inStride = max(1, inCh * inFmt.bytesPerSample)
@@ -425,10 +477,13 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                     let bytesRead = localScratch.withUnsafeMutableBufferPointer { buf in
                         pd_ring_read_aligned(ctx.ringBuffer, buf.baseAddress!, bytesNeeded, inStride)
                     }
-                    if bytesRead > 0 {
-                        hasStreamedAnyAudio = true
-                    }
-                    if hasStreamedAnyAudio && bytesRead < bytesNeeded {
+                    if bytesRead == bytesNeeded {
+                        if !pd_ring_is_intentional_drain(ctx.ringBuffer) {
+                            pd_ring_arm_underrun_tracking(ctx.ringBuffer)
+                        }
+                    } else if !isRTFading
+                        && !pd_ring_is_intentional_drain(ctx.ringBuffer)
+                        && pd_ring_is_underrun_tracking_armed(ctx.ringBuffer) {
                         pd_ring_record_io_underrun(ctx.ringBuffer)
                     }
                     let framesRead = bytesRead / inStride
@@ -439,6 +494,13 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         }
                         localScratch.withUnsafeBytes { raw in
                             for f in 0..<framesRead {
+                                let frameGain: Double
+                                if isRTFading {
+                                    let p = min(1.0, Double(rtFadeElapsed &+ UInt32(f)) / Double(rtFadeTotal))
+                                    frameGain = 0.5 * (1.0 + cos(.pi * p))
+                                } else {
+                                    frameGain = 1.0
+                                }
                                 for c in 0..<outChannels {
                                     let srcCh = c < inCh ? c : (inCh - 1)
                                     let idx = f * inCh + srcCh
@@ -446,22 +508,25 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                                     switch inFmt {
                                     case .s16:
                                         let p = raw.bindMemory(to: Int16.self)
-                                        sample = Float(p[idx]) * (1.0 / 32768.0)
+                                        sample = Float(Double(p[idx]) * (1.0 / 32768.0) * frameGain)
                                     case .s32, .dop24:
                                         let p = raw.bindMemory(to: Int32.self)
-                                        sample = Float(p[idx]) * (1.0 / 2_147_483_648.0)
+                                        sample = Float(Double(p[idx]) * (1.0 / 2_147_483_648.0) * frameGain)
                                     case .f32:
                                         let p = raw.bindMemory(to: Float.self)
-                                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
+                                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx] * Float(frameGain))
                                     case .f64:
                                         let p = raw.bindMemory(to: Double.self)
-                                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx]))
+                                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx] * frameGain))
                                     }
                                     outFloats[f * outChannels + c] = sample
                                 }
                             }
                         }
                         sink(Array(outFloats.prefix(sampleCount)))
+                    }
+                    if isRTFading {
+                        pd_ring_advance_rt_fadeout(ctx.ringBuffer, UInt32(blockFrames))
                     }
                     if sleepUs > 0 {
                         usleep(sleepUs)
@@ -858,17 +923,38 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         let bytesNeeded = framesRequested * inFrameStride
         guard bytesNeeded <= ctx.scratchCapacityBytes else { return noErr }
 
+        // Check lock-free RT manual-skip fade-out ramp (relaxed load: 0 overhead during normal playback)
+        var rtFadeElapsed: UInt32 = 0
+        var rtFadeTotal: UInt32 = 0
+        pd_ring_get_rt_fadeout(ctx.ringBuffer, &rtFadeElapsed, &rtFadeTotal)
+        let isRTFading = (rtFadeTotal > 0)
+        if isRTFading && rtFadeElapsed >= rtFadeTotal {
+            // Output buffer is already zeroed above; hold silence until incoming track flushes & starts.
+            return noErr
+        }
+
         // Atomically acknowledge any pending lock-free flush AND read strictly whole frames (`k * inFrameStride`)
         // so `read_pos` never drifts out of frame alignment and never underflows against `write_pos`.
         let bytesRead = pd_ring_read_aligned(ctx.ringBuffer, ctx.scratchPtr, bytesNeeded, inFrameStride)
-        if bytesRead < bytesNeeded {
+        if bytesRead == bytesNeeded {
+            if !pd_ring_is_intentional_drain(ctx.ringBuffer) {
+                pd_ring_arm_underrun_tracking(ctx.ringBuffer)
+            }
+        } else if !isRTFading
+            && !pd_ring_is_intentional_drain(ctx.ringBuffer)
+            && pd_ring_is_underrun_tracking_armed(ctx.ringBuffer) {
             pd_ring_record_io_underrun(ctx.ringBuffer)
         }
         let framesRead = bytesRead / inFrameStride
-        guard framesRead > 0 else { return noErr }
+        guard framesRead > 0 else {
+            if isRTFading {
+                pd_ring_advance_rt_fadeout(ctx.ringBuffer, UInt32(framesRequested))
+            }
+            return noErr
+        }
 
-        // Fast path: Direct bit-exact integer copy when input & output formats match exactly!
-        if !ctx.physicalIsNonInterleaved && !ctx.physicalIsFloat && !ctx.physicalIsBigEndian && inChannels == outChannels {
+        // Fast path: Direct bit-exact integer copy when input & output formats match exactly (and no RT fade active)!
+        if !isRTFading && !ctx.physicalIsNonInterleaved && !ctx.physicalIsFloat && !ctx.physicalIsBigEndian && inChannels == outChannels {
             if ctx.inputFormat == .s16 && ctx.physicalBitsPerChannel == 16 && outBytesPerSample == 2 {
                 memcpy(firstBuf.mData!, ctx.scratchPtr, framesRead * inFrameStride)
                 return noErr
@@ -893,7 +979,7 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
         }
 
         // Fast path: Interleaved Float32 -> Interleaved Float32 (with unconditional hearing-safety NaN/Inf/[-1, 1] clamp!)
-        if !ctx.physicalIsNonInterleaved && ctx.physicalIsFloat && ctx.inputFormat == .f32 && inChannels == outChannels {
+        if !isRTFading && !ctx.physicalIsNonInterleaved && ctx.physicalIsFloat && ctx.inputFormat == .f32 && inChannels == outChannels {
             let src = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
             let dst = firstBuf.mData!.assumingMemoryBound(to: Float.self)
             let total = framesRead * inChannels
@@ -903,8 +989,16 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
             return noErr
         }
 
-        // General zero-allocation format adapter (handles float32 output, non-interleaved streams, 16->24/32 bit promotion)
+        // General zero-allocation format adapter (handles float32 output, non-interleaved streams, 16->24/32 bit promotion, & RT manual fadeout)
         for f in 0..<framesRead {
+            let frameGain: Double
+            if isRTFading {
+                let p = min(1.0, Double(rtFadeElapsed &+ UInt32(f)) / Double(rtFadeTotal))
+                frameGain = 0.5 * (1.0 + cos(.pi * p))
+            } else {
+                frameGain = 1.0
+            }
+
             for c in 0..<outChannels {
                 let srcCh = c < inChannels ? c : (inChannels - 1)
                 let idx = f * inChannels + srcCh
@@ -914,16 +1008,16 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                     switch ctx.inputFormat {
                     case .s16:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int16.self, capacity: framesRead * inChannels)
-                        sample = Float(p[idx]) * (1.0 / 32768.0)
+                        sample = Float(Double(p[idx]) * (1.0 / 32768.0) * frameGain)
                     case .s32, .dop24:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int32.self, capacity: framesRead * inChannels)
-                        sample = Float(p[idx]) * (1.0 / 2147483648.0)
+                        sample = Float(Double(p[idx]) * (1.0 / 2147483648.0) * frameGain)
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
-                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
+                        sample = CoreAudioHALOutput.sanitizeOutputFloat(p[idx] * Float(frameGain))
                     case .f64:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
-                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx]))
+                        sample = Float(CoreAudioHALOutput.sanitizeOutputDouble(p[idx] * frameGain))
                     }
 
                     if ctx.physicalIsNonInterleaved {
@@ -934,23 +1028,24 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                         dst[f * outChannels + c] = sample
                     }
                 } else {
-                    // Integer physical destination (bit-exact integer widening/shifting!)
+                    // Integer physical destination (bit-exact integer widening/shifting when not RT-fading!)
                     let val32: Int32
                     switch ctx.inputFormat {
                     case .s16:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int16.self, capacity: framesRead * inChannels)
-                        val32 = Int32(p[idx]) << 16
+                        let raw32 = Int32(p[idx]) << 16
+                        val32 = isRTFading ? Int32((Double(raw32) * frameGain).rounded(.toNearestOrEven)) : raw32
                     case .s32, .dop24:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Int32.self, capacity: framesRead * inChannels)
-                        val32 = p[idx]
+                        val32 = isRTFading ? Int32((Double(p[idx]) * frameGain).rounded(.toNearestOrEven)) : p[idx]
                     case .f32:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Float.self, capacity: framesRead * inChannels)
-                        let safe = CoreAudioHALOutput.sanitizeOutputFloat(p[idx])
+                        let safe = CoreAudioHALOutput.sanitizeOutputFloat(p[idx] * Float(frameGain))
                         let clamped = max(-1.0, min(0.9999999, safe))
                         val32 = Int32(clamped * 2147483647.0)
                     case .f64:
                         let p = UnsafeRawPointer(ctx.scratchPtr).bindMemory(to: Double.self, capacity: framesRead * inChannels)
-                        let safe = CoreAudioHALOutput.sanitizeOutputDouble(p[idx])
+                        let safe = CoreAudioHALOutput.sanitizeOutputDouble(p[idx] * frameGain)
                         let clamped = max(-1.0, min(0.9999999995, safe))
                         val32 = Int32((clamped * 2_147_483_647.0).rounded(.toNearestOrEven))
                     }
@@ -983,6 +1078,10 @@ public final class CoreAudioHALOutput: @unchecked Sendable {
                     }
                 }
             }
+        }
+
+        if isRTFading {
+            pd_ring_advance_rt_fadeout(ctx.ringBuffer, UInt32(framesRequested))
         }
 
         return noErr
