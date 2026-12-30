@@ -1088,6 +1088,10 @@ func runV2Tests() async {
         try testLibraryVirtualizationSidebarPerfAndDisclosureGuard()
     }
 
+    await runTest("Frameless Day/Night Cassette Dock Icon Pipeline & Low-Power 6-Frame Hub Spin Guard") {
+        try testFramelessCassetteDockIconPipelineAndHubSpinGuard()
+    }
+
     if ProcessInfo.processInfo.environment["TAPEAMP_TEST_LAN_DISCOVERY"] == "1" {
         await runTest("Live LAN Auto-Discovery (Bonjour + SSDP + Multi-Protocol Fingerprints)") {
             let hosts = await LANProtocolDiscovery.discoverLAN(timeoutSeconds: 2.0)
@@ -5003,6 +5007,134 @@ func testLibraryVirtualizationSidebarPerfAndDisclosureGuard() throws {
     } else {
         throw TestFailure(message: "Could not locate 高级音频设置 header in BatchTagAndSourceWizards.swift")
     }
+}
+
+func testFramelessCassetteDockIconPipelineAndHubSpinGuard() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let assetsDir = root.appendingPathComponent("Assets/Icons")
+    let dayRawURL = assetsDir.appendingPathComponent("cassette_day_clear_raw.jpg")
+    let nightRawURL = assetsDir.appendingPathComponent("cassette_night_dark_raw.jpg")
+    try assertTrue(FileManager.default.fileExists(atPath: dayRawURL.path), "Missing Assets/Icons/cassette_day_clear_raw.jpg")
+    try assertTrue(FileManager.default.fileExists(atPath: nightRawURL.path), "Missing Assets/Icons/cassette_night_dark_raw.jpg")
+
+    // Verify both source renders exist and share identical 1024x1024 geometry
+    func imageDimensions(_ url: URL) throws -> (Int, Int) {
+        let data = try Data(contentsOf: url)
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw TestFailure(message: "Failed to decode image at \(url.lastPathComponent)")
+        }
+        return (img.width, img.height)
+    }
+    let dayDim = try imageDimensions(dayRawURL)
+    let nightDim = try imageDimensions(nightRawURL)
+    try assertEqual(dayDim.0, 1024, "Day cassette raw width must be 1024")
+    try assertEqual(dayDim.1, 1024, "Day cassette raw height must be 1024")
+    try assertEqual(nightDim.0, 1024, "Night cassette raw width must be 1024")
+    try assertEqual(nightDim.1, 1024, "Night cassette raw height must be 1024")
+
+    // Run scripts/generate_icon.swift into a clean temp dir and verify transparent frameless PNGs + .icns
+    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ta_icon_test_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+    proc.arguments = [
+        root.appendingPathComponent("scripts/generate_icon.swift").path,
+        tempDir.path,
+        assetsDir.path
+    ]
+    let errPipe = Pipe()
+    proc.standardError = errPipe
+    proc.standardOutput = Pipe()
+    try proc.run()
+    proc.waitUntilExit()
+    let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    try assertEqual(proc.terminationStatus, 0, "generate_icon.swift must succeed (stderr: \(errText))")
+
+    let dayPNG = tempDir.appendingPathComponent("Icon_CassetteDay.png")
+    let nightPNG = tempDir.appendingPathComponent("Icon_CassetteNight.png")
+    let eggPNG = tempDir.appendingPathComponent("Icon_TapeGuyEasterEgg.png")
+    let icnsURL = tempDir.appendingPathComponent("TapeAmp.icns")
+    for url in [dayPNG, nightPNG, eggPNG, icnsURL] {
+        try assertTrue(FileManager.default.fileExists(atPath: url.path), "Expected generated icon artifact: \(url.lastPathComponent)")
+    }
+    let icnsData = try Data(contentsOf: icnsURL)
+    try assertTrue(icnsData.count > 200_000, "TapeAmp.icns must contain multi-res PNG chunks (>200KB)")
+    try assertEqual(String(data: icnsData.prefix(4), encoding: .ascii), "icns", "TapeAmp.icns must start with 'icns' magic header")
+
+    // Verify frameless transparency (corners alpha == 0), opaque interior cream label (alpha == 255),
+    // and subtle translucent smoked spindle hole (0 < alpha < 120) on BOTH Day & Night PNGs!
+    func inspectIconAlpha(_ url: URL, label: String) throws {
+        let data = try Data(contentsOf: url)
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw TestFailure(message: "Failed to decode \(label)")
+        }
+        try assertEqual(img.width, 512, "\(label) width must be 512")
+        try assertEqual(img.height, 512, "\(label) height must be 512")
+        var rgba = [UInt8](repeating: 0, count: 512 * 512 * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: &rgba, width: 512, height: 512, bitsPerComponent: 8, bytesPerRow: 512 * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw TestFailure(message: "Failed to create CGContext for \(label)")
+        }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: 512, height: 512))
+        func alphaAt(_ x: Int, _ y: Int) -> UInt8 { rgba[(y * 512 + x) * 4 + 3] }
+
+        // 4 outer corners must be 100% transparent (frameless — no squircle coaster!)
+        for (cx, cy) in [(4, 4), (507, 4), (4, 507), (507, 507)] {
+            try assertEqual(alphaAt(cx, cy), 0, "\(label) outer corner (\(cx),\(cy)) must be transparent (alpha==0)")
+        }
+        // Center of cream paper label must be 100% opaque (no white-shell interior punch-through!)
+        try assertEqual(alphaAt(256, 175), 255, "\(label) cream label interior (256,175) must be 100% opaque")
+        // Left & right central spindle holes must have subtle smoked translucency (0 < alpha < 120)
+        for (hx, hy) in [(159, 249), (352, 249)] {
+            let a = alphaAt(hx, hy)
+            try assertTrue(a > 10 && a < 120, "\(label) spindle hole (\(hx),\(hy)) must have subtle smoked translucency, got alpha=\(a)")
+        }
+    }
+    try inspectIconAlpha(dayPNG, label: "Icon_CassetteDay")
+    try inspectIconAlpha(nightPNG, label: "Icon_CassetteNight")
+
+    // Source-level invariants for Day/Night KVO auto-sync, 6-frame 60° hub spin & strict 0 Hz pause/sleep/lock guard
+    let skinSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/Theme/SkinSystem.swift"), encoding: .utf8)
+    let animSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/DockIconAnimator.swift"), encoding: .utf8)
+    let storeSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/TapeAmpStore.swift"), encoding: .utf8)
+    let appSrc = try String(contentsOf: root.appendingPathComponent("Sources/TapeAmpApp/FloatingWindowsAndApp.swift"), encoding: .utf8)
+
+    try assertTrue(
+        skinSrc.contains("case autoCassette = \"经典卡带\"")
+            && skinSrc.contains("case cassetteDayWhite = \"透明白磁带\"")
+            && skinSrc.contains("case cassetteNightBlack = \"磨砂黑磁带\"")
+            && skinSrc.contains("case tapeGuyEasterEgg = \"彩蛋小人\"")
+            && skinSrc.contains("public static func fromPersisted("),
+        "AppIconStyle must provide auto Day/Night cassette, fixed Day/Night, Easter Egg & legacy migration"
+    )
+    try assertTrue(
+        animSrc.contains("public static let frameCount: Int = 6")
+            && animSrc.contains("public static let degreesPerFrame: CGFloat = 10.0")
+            && animSrc.contains("t.tolerance = Self.timerTolerance")
+            && animSrc.contains("store.$playbackState")
+            && animSrc.contains("store.$observedOSColorScheme")
+            && animSrc.contains("store.$appIconStyle")
+            && animSrc.contains("NSWorkspace.screensDidSleepNotification")
+            && animSrc.contains("com.apple.screenIsLocked")
+            && animSrc.contains("public func purgeAnimationFramesIfIdle()"),
+        "DockIconAnimator must implement 6-frame 60° hub spin, reactive OS Day/Night sync & 0 Hz pause/sleep/lock guard"
+    )
+    try assertTrue(
+        storeSrc.contains("appIconStyle: AppIconStyle = .autoCassette")
+            && storeSrc.contains("AppIconStyle.fromPersisted(rawIcon)")
+            && storeSrc.contains("onDidEnterBackgroundLowMemory?()"),
+        "TapeAmpStore must default to .autoCassette, migrate legacy icon prefs & notify background low-memory cleanup"
+    )
+    try assertTrue(
+        appSrc.contains("dockIconAnimator = DockIconAnimator(store: store)")
+            && appSrc.contains("dockIconAnimator?.purgeAnimationFramesIfIdle()")
+            && appSrc.contains("dockIconAnimator?.stop()"),
+        "TapeAmpAppDelegate must own DockIconAnimator, purge idle frames in background & stop cleanly on terminate"
+    )
 }
 
 /// Optional live Phase 2 multi-protocol verification (P2-02 .. P2-08), strictly env-driven (zero hardcoded IPs/secrets!).

@@ -347,7 +347,7 @@ public final class TapeAmpStore: ObservableObject {
             ensureAlbumsLoadedForRackSkinIfNeeded()
         }
     }
-    @Published public var appIconStyle: AppIconStyle = .industrialDark {
+    @Published public var appIconStyle: AppIconStyle = .autoCassette {
         didSet {
             UserDefaults.standard.set(appIconStyle.rawValue, forKey: "com.tapeamp.appIconStyle")
             onAppIconStyleChanged?(appIconStyle)
@@ -564,6 +564,7 @@ public final class TapeAmpStore: ObservableObject {
     public var onCloseMainWindow: (() -> Void)?
     public var onSkinChanged: ((SkinKind) -> Void)?
     public var onAppIconStyleChanged: ((AppIconStyle) -> Void)?
+    public var onDidEnterBackgroundLowMemory: (() -> Void)?
 
     private var meterTimer: Timer?
     private var meterTimerInterval: TimeInterval = 0
@@ -761,9 +762,12 @@ public final class TapeAmpStore: ObservableObject {
         if self.activeSkin.supportsAppearanceMode {
             syncHardwareDayNightVariant(for: self.libraryAppearance, systemScheme: Self.currentOSColorScheme)
         }
-        if let rawIcon = UserDefaults.standard.string(forKey: "com.tapeamp.appIconStyle"),
-           let icon = AppIconStyle(rawValue: rawIcon) {
-            self.appIconStyle = icon
+        if let rawIcon = UserDefaults.standard.string(forKey: "com.tapeamp.appIconStyle") {
+            let migratedIcon = AppIconStyle.fromPersisted(rawIcon)
+            self.appIconStyle = migratedIcon
+            if migratedIcon.rawValue != rawIcon {
+                UserDefaults.standard.set(migratedIcon.rawValue, forKey: "com.tapeamp.appIconStyle")
+            }
         }
         if let rawDevUID = UserDefaults.standard.string(forKey: "com.tapeamp.selectedDeviceUID"),
            !rawDevUID.isEmpty {
@@ -1149,6 +1153,7 @@ public final class TapeAmpStore: ObservableObject {
         lastSelectedTrackID = nil
         commentFeed = .empty
         librarySession.releaseCachedDataForLowMemory()
+        onDidEnterBackgroundLowMemory?()
     }
 
     public func exitBackgroundLowMemoryMode() {

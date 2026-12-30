@@ -3,78 +3,240 @@ import Foundation
 import CoreGraphics
 import ImageIO
 
-// Generates TapeAmp's flagship Direction C industrial .icns + all 3 switchable Dock icon PNGs:
-// 1. Icon_IndustrialDark.png (Flagship Default — Teenage Engineering Dark Graphite & Braun Orange)
-// 2. Icon_IndustrialSilver.png (Anodized Titanium Silver & Braun Orange)
-// 3. Icon_TapeGuyEasterEgg.png (Beloved Easter Egg — Original Orange-Beanie Tape Guy!)
+// Generates TapeAmp's frameless vintage cassette .icns + switchable Day/Night & Easter Egg Dock PNGs:
+// 1. Icon_CassetteDay.png       (macOS Light Mode — Traditional Translucent Clear-White Cassette)
+// 2. Icon_CassetteNight.png     (macOS Dark Mode  — Classic Matte-Charcoal Cassette)
+// 3. Icon_TapeGuyEasterEgg.png  (Beloved Easter Egg — Original Orange-Beanie Tape Guy!)
 // Usage: generate_icon.swift <output_resources_dir> <assets_icons_dir>
 
 let resourcesDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "."
 let assetsDir = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "Assets/Icons"
 
-func loadCGImage(at path: String) -> CGImage? {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-          let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-    return CGImageSourceCreateImageAtIndex(src, 0, nil)
+struct RawRGBA {
+    let width: Int
+    let height: Int
+    let data: [UInt8]
+
+    @inline(__always)
+    func luma(_ x: Int, _ y: Int) -> Int {
+        let i = (y * width + x) * 4
+        return (Int(data[i]) * 299 + Int(data[i + 1]) * 587 + Int(data[i + 2]) * 114) / 1000
+    }
 }
 
-/// Precisely detects the rendered squircle bounds inside a light studio-gray render by measuring
-/// color distance from the outer backdrop along the horizontal & vertical centerlines (avoiding soft drop shadow!).
-func cropRenderedSquircle(_ img: CGImage) -> CGImage {
+func loadRGBA(at path: String) -> RawRGBA? {
+    guard let fileData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let src = CGImageSourceCreateWithData(fileData as CFData, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        return nil
+    }
     let w = img.width
     let h = img.height
-    let bpr = w * 4
-    var rgba = [UInt8](repeating: 0, count: h * bpr)
+    var buf = [UInt8](repeating: 0, count: w * h * 4)
     let cs = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
-        data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: cs,
+        data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    ) else { return img }
+    ) else {
+        return nil
+    }
     ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-    // Sample backdrop color from top-left corner (far from shadow)
-    let bgR = Int(rgba[4 * (4 * w + 4)])
-    let bgG = Int(rgba[4 * (4 * w + 4) + 1])
-    let bgB = Int(rgba[4 * (4 * w + 4) + 2])
-
-    func colorDist(_ x: Int, _ y: Int) -> Int {
-        let i = (y * w + x) * 4
-        return abs(Int(rgba[i]) - bgR) + abs(Int(rgba[i + 1]) - bgG) + abs(Int(rgba[i + 2]) - bgB)
-    }
-
-    // Key light is top-left, so top & left edges have ZERO drop shadow!
-    // Detect exact top & left hardware rim, then mirror symmetrically around canvas center to eliminate bottom-right studio shadow completely!
-    let midX = w / 2
-    let midY = h / 2
-
-    func luma(_ x: Int, _ y: Int) -> Int {
-        let i = (y * w + x) * 4
-        return (Int(rgba[i]) * 299 + Int(rgba[i + 1]) * 587 + Int(rgba[i + 2]) * 114) / 1000
-    }
-
-    var top = 0
-    for y in 4..<(h / 2) {
-        if colorDist(midX, y) > 75 && abs(luma(midX, y + 2) - luma(midX, y - 2)) > 16 { top = y; break }
-    }
-    var left = 0
-    for x in 4..<(w / 2) {
-        if colorDist(x, midY) > 75 && abs(luma(x + 2, midY) - luma(x - 2, midY)) > 16 { left = x; break }
-    }
-
-    let margin = max(top, left) + 4
-    let side = max(32, min(w, h) - margin * 2)
-    let cropRect = CGRect(
-        x: (w - side) / 2,
-        y: (h - side) / 2,
-        width: side,
-        height: side
-    )
-    return img.cropping(to: cropRect) ?? img
+    return RawRGBA(width: w, height: h, data: buf)
 }
 
-/// Renders a cropped square artwork into Apple's exact macOS Big Sur / Sequoia / Tahoe icon grid
-/// (824x824 continuous squircle centered in 1024x1024 transparent canvas + authentic subtle drop shadow).
-func renderMacOSIconFromPhoto(_ sourceSquare: CGImage, px: Int) -> Data? {
+func encodePNG(_ cgImg: CGImage) -> Data? {
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, cgImg, nil)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return out as Data
+}
+
+/// Builds a shared, horizontally symmetrical frameless alpha silhouette + spindle hole mask from the
+/// high-contrast Matte-Charcoal cassette render (both Day & Night renders are 1:1 pixel-aligned).
+func buildCassetteAlphaMasks(from night: RawRGBA) -> (alpha: [Float], spindleHole: [Bool]) {
+    let w = night.width
+    let h = night.height
+    let total = w * h
+
+    // 1. Exterior BFS flood-fill from all 4 outer borders (removes white backdrop & baked contact shadow).
+    var exterior = [Bool](repeating: false, count: total)
+    var queue = [Int]()
+    queue.reserveCapacity(total / 2)
+
+    @inline(__always)
+    func trySeed(_ x: Int, _ y: Int) {
+        let idx = y * w + x
+        if !exterior[idx] && night.luma(x, y) >= 180 {
+            exterior[idx] = true
+            queue.append(idx)
+        }
+    }
+    for x in 0..<w {
+        trySeed(x, 0)
+        trySeed(x, h - 1)
+    }
+    for y in 0..<h {
+        trySeed(0, y)
+        trySeed(w - 1, y)
+    }
+
+    var head = 0
+    while head < queue.count {
+        let idx = queue[head]
+        head += 1
+        let x = idx % w
+        let y = idx / w
+        if x > 0 {
+            let ni = idx - 1
+            if !exterior[ni] && night.luma(x - 1, y) >= 180 {
+                exterior[ni] = true
+                queue.append(ni)
+            }
+        }
+        if x + 1 < w {
+            let ni = idx + 1
+            if !exterior[ni] && night.luma(x + 1, y) >= 180 {
+                exterior[ni] = true
+                queue.append(ni)
+            }
+        }
+        if y > 0 {
+            let ni = idx - w
+            if !exterior[ni] && night.luma(x, y - 1) >= 180 {
+                exterior[ni] = true
+                queue.append(ni)
+            }
+        }
+        if y + 1 < h {
+            let ni = idx + w
+            if !exterior[ni] && night.luma(x, y + 1) >= 180 {
+                exterior[ni] = true
+                queue.append(ni)
+            }
+        }
+    }
+
+    // 2. Enforce exact horizontal symmetry so top-left lighting cleanly trims any bottom-right shadow tail.
+    var alphaMask = [Float](repeating: 1.0, count: total)
+    for y in 0..<h {
+        let rowOffset = y * w
+        for x in 0..<w {
+            let idx = rowOffset + x
+            let mirrorIdx = rowOffset + (w - 1 - x)
+            if exterior[idx] || exterior[mirrorIdx] {
+                alphaMask[idx] = 0.0
+            }
+        }
+    }
+
+    // 3. Detect the 2 central 6-tooth spindle holes (centered at ~334/1024, 688/1024, y ~508/1024).
+    var spindleHole = [Bool](repeating: false, count: total)
+    let holeSeeds = [
+        (Int((Double(w) * (334.0 / 1024.0)).rounded()), Int((Double(h) * (508.0 / 1024.0)).rounded())),
+        (Int((Double(w) * (688.0 / 1024.0)).rounded()), Int((Double(h) * (508.0 / 1024.0)).rounded()))
+    ]
+    let maxHoleRadius = max(8, Int((Double(w) * (43.0 / 1024.0)).rounded()))
+    for (seedX, seedY) in holeSeeds {
+        var visited = Set<Int>()
+        var q = [(seedX, seedY)]
+        visited.insert(seedY * w + seedX)
+        var hi = 0
+        while hi < q.count {
+            let (x, y) = q[hi]
+            hi += 1
+            let idx = y * w + x
+            alphaMask[idx] = 0.0
+            spindleHole[idx] = true
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx = x + dx
+                let ny = y + dy
+                if abs(nx - seedX) <= maxHoleRadius && abs(ny - seedY) <= maxHoleRadius {
+                    let ni = ny * w + nx
+                    if !visited.contains(ni) && night.luma(nx, ny) >= 236 {
+                        visited.insert(ni)
+                        q.append((nx, ny))
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Anti-alias 1px boundary pixels with slight inward feather to eliminate white halo fringe.
+    var smoothAlpha = alphaMask
+    for y in 1..<(h - 1) {
+        for x in 1..<(w - 1) {
+            let idx = y * w + x
+            var hasZero = false
+            var hasOne = false
+            var sum: Float = 0
+            for dy in -1...1 {
+                for dx in -1...1 {
+                    let a = alphaMask[(y + dy) * w + (x + dx)]
+                    if a == 0 { hasZero = true }
+                    if a == 1 { hasOne = true }
+                    let weight: Float = (dx == 0 && dy == 0) ? 4 : ((dx == 0 || dy == 0) ? 2 : 1)
+                    sum += a * weight
+                }
+            }
+            if hasZero && hasOne {
+                let avg = sum / 16.0
+                smoothAlpha[idx] = max(0, min(1, (avg - 0.16) / 0.74))
+            }
+        }
+    }
+
+    return (smoothAlpha, spindleHole)
+}
+
+func makeCutoutCGImage(
+    from raw: RawRGBA,
+    alpha: [Float],
+    spindleHole: [Bool],
+    defringeWhite: Bool,
+    spindleSmokeAlpha: Float
+) -> CGImage? {
+    let w = raw.width
+    let h = raw.height
+    var out = [UInt8](repeating: 0, count: w * h * 4)
+    for i in 0..<(w * h) {
+        if spindleHole[i] && spindleSmokeAlpha > 0 {
+            // Subtle cool-slate translucent recess inside the spindle hole so the 6 white teeth stay crisp on Light Docks.
+            let a = spindleSmokeAlpha
+            out[i * 4]     = UInt8((36.0 * a).rounded())
+            out[i * 4 + 1] = UInt8((42.0 * a).rounded())
+            out[i * 4 + 2] = UInt8((54.0 * a).rounded())
+            out[i * 4 + 3] = UInt8((255.0 * a).rounded())
+            continue
+        }
+        let a = alpha[i]
+        if a <= 0.004 { continue }
+        var r = Float(raw.data[i * 4])
+        var g = Float(raw.data[i * 4 + 1])
+        var b = Float(raw.data[i * 4 + 2])
+        if defringeWhite && a < 0.99 {
+            let effA = max(a, 0.25)
+            r = max(0, min(255, (r - (1.0 - effA) * 255.0) / effA))
+            g = max(0, min(255, (g - (1.0 - effA) * 255.0) / effA))
+            b = max(0, min(255, (b - (1.0 - effA) * 255.0) / effA))
+        }
+        out[i * 4]     = UInt8(max(0, min(255, (r * a).rounded())))
+        out[i * 4 + 1] = UInt8(max(0, min(255, (g * a).rounded())))
+        out[i * 4 + 2] = UInt8(max(0, min(255, (b * a).rounded())))
+        out[i * 4 + 3] = UInt8(max(0, min(255, (a * 255.0).rounded())))
+    }
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: &out, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    return ctx.makeImage()
+}
+
+/// Renders the frameless cassette cutout at optical macOS Dock scale (1.09x, vertically centered)
+/// with a clean transparent CoreGraphics drop shadow (no outer tray/squircle coaster).
+/// IMPORTANT: Keep `cassetteOpticalScale` and `cassetteCenterShiftY` synchronized with `DockIconAnimator` hub coordinates!
+func renderFramelessCassettePNG(_ cutout: CGImage, px: Int, shadowOpacity: CGFloat) -> Data? {
     let cs = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
         data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: px * 4, space: cs,
@@ -82,47 +244,29 @@ func renderMacOSIconFromPhoto(_ sourceSquare: CGImage, px: Int) -> Data? {
     ) else { return nil }
     ctx.interpolationQuality = .high
 
-    let w = CGFloat(px)
-    let pad = w * (100.0 / 1024.0) // Exact Apple 824/1024 icon grid margin
-    let rect = CGRect(x: pad, y: pad, width: w - pad * 2, height: w - pad * 2)
-    let corner = rect.width * 0.2237 // Apple continuous squircle corner proportion
-    let squirclePath = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+    let side = CGFloat(px)
+    let opticalScale: CGFloat = 1.09
+    let drawW = side * opticalScale
+    let drawH = side * opticalScale
+    let offsetY = (9.0 / 1024.0) * drawH
+    let drawRect = CGRect(
+        x: (side - drawW) * 0.5,
+        y: (side - drawH) * 0.5 + offsetY,
+        width: drawW,
+        height: drawH
+    )
 
-    // Authentic subtle macOS Dock icon drop shadow
     ctx.saveGState()
     ctx.setShadow(
-        offset: CGSize(width: 0, height: -w * 0.014),
-        blur: w * 0.032,
-        color: CGColor(colorSpace: cs, components: [0, 0, 0, 0.34])!
+        offset: CGSize(width: 0, height: -side * 0.016),
+        blur: side * 0.036,
+        color: CGColor(colorSpace: cs, components: [0, 0, 0, shadowOpacity])!
     )
-    ctx.setFillColor(CGColor(colorSpace: cs, components: [0.1, 0.1, 0.1, 1.0])!)
-    ctx.addPath(squirclePath)
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    // Clip to squircle and draw cropped industrial render edge-to-edge (overscale 1.5% to guarantee 0 fringe)
-    ctx.saveGState()
-    ctx.addPath(squirclePath)
-    ctx.clip()
-    let bleed = rect.width * 0.012
-    let drawRect = rect.insetBy(dx: -bleed, dy: -bleed)
-    ctx.draw(sourceSquare, in: drawRect)
-    ctx.restoreGState()
-
-    // Delicate inner glass specular bevel along outer rim
-    ctx.saveGState()
-    ctx.addPath(squirclePath)
-    ctx.setStrokeColor(CGColor(colorSpace: cs, components: [1, 1, 1, 0.16])!)
-    ctx.setLineWidth(max(1.0, w * 0.005))
-    ctx.strokePath()
+    ctx.draw(cutout, in: drawRect)
     ctx.restoreGState()
 
     guard let cgImg = ctx.makeImage() else { return nil }
-    let out = NSMutableData()
-    guard let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
-    CGImageDestinationAddImage(dest, cgImg, nil)
-    guard CGImageDestinationFinalize(dest) else { return nil }
-    return out as Data
+    return encodePNG(cgImg)
 }
 
 /// Renders the beloved original Easter Egg "Orange-Beanie Tape Guy" icon!
@@ -205,11 +349,7 @@ func renderEasterEggTapeGuyPNGData(px: Int) -> Data? {
     ctx.strokePath()
 
     guard let cgImg = ctx.makeImage() else { return nil }
-    let out = NSMutableData()
-    guard let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
-    CGImageDestinationAddImage(dest, cgImg, nil)
-    guard CGImageDestinationFinalize(dest) else { return nil }
-    return out as Data
+    return encodePNG(cgImg)
 }
 
 func appendU32BE(_ d: inout Data, _ v: UInt32) {
@@ -219,21 +359,44 @@ func appendU32BE(_ d: inout Data, _ v: UInt32) {
     d.append(UInt8(v & 0xFF))
 }
 
-let darkCropped = loadCGImage(at: "\(assetsDir)/industrial_dark_raw.jpg").map(cropRenderedSquircle)
-let silverCropped = loadCGImage(at: "\(assetsDir)/industrial_silver_raw.jpg").map(cropRenderedSquircle)
+let nightRaw = loadRGBA(at: "\(assetsDir)/cassette_night_dark_raw.jpg")
+let dayRaw = loadRGBA(at: "\(assetsDir)/cassette_day_clear_raw.jpg")
 
-// 1. Export all 3 switchable Dock Icon 512px PNGs into Resources/
-if let dark = darkCropped, let png = renderMacOSIconFromPhoto(dark, px: 512) {
-    try png.write(to: URL(fileURLWithPath: "\(resourcesDir)/Icon_IndustrialDark.png"))
+var nightCutout: CGImage?
+var dayCutout: CGImage?
+
+if let night = nightRaw {
+    let masks = buildCassetteAlphaMasks(from: night)
+    nightCutout = makeCutoutCGImage(
+        from: night,
+        alpha: masks.alpha,
+        spindleHole: masks.spindleHole,
+        defringeWhite: true,
+        spindleSmokeAlpha: 0.14
+    )
+    if let day = dayRaw, day.width == night.width, day.height == night.height {
+        dayCutout = makeCutoutCGImage(
+            from: day,
+            alpha: masks.alpha,
+            spindleHole: masks.spindleHole,
+            defringeWhite: false,
+            spindleSmokeAlpha: 0.22
+        )
+    }
 }
-if let silver = silverCropped, let png = renderMacOSIconFromPhoto(silver, px: 512) {
-    try png.write(to: URL(fileURLWithPath: "\(resourcesDir)/Icon_IndustrialSilver.png"))
+
+// 1. Export all 3 switchable 512px transparent Dock PNGs into Resources/
+if let day = dayCutout, let png = renderFramelessCassettePNG(day, px: 512, shadowOpacity: 0.32) {
+    try png.write(to: URL(fileURLWithPath: "\(resourcesDir)/Icon_CassetteDay.png"))
+}
+if let night = nightCutout, let png = renderFramelessCassettePNG(night, px: 512, shadowOpacity: 0.36) {
+    try png.write(to: URL(fileURLWithPath: "\(resourcesDir)/Icon_CassetteNight.png"))
 }
 if let eggPng = renderEasterEggTapeGuyPNGData(px: 512) {
     try eggPng.write(to: URL(fileURLWithPath: "\(resourcesDir)/Icon_TapeGuyEasterEgg.png"))
 }
 
-// 2. Build multi-resolution TapeAmp.icns from Flagship Direction C Industrial Dark!
+// 2. Build multi-resolution TapeAmp.icns from frameless Matte-Charcoal Cassette (high contrast on both Light & Dark Finder/Dock)
 let chunksSpec: [(String, Int)] = [
     ("icp4", 16),
     ("icp5", 32),
@@ -247,8 +410,8 @@ let chunksSpec: [(String, Int)] = [
 var body = Data()
 for (fourCC, px) in chunksSpec {
     let png: Data?
-    if let dark = darkCropped {
-        png = renderMacOSIconFromPhoto(dark, px: px)
+    if let night = nightCutout {
+        png = renderFramelessCassettePNG(night, px: px, shadowOpacity: 0.36)
     } else {
         png = renderEasterEggTapeGuyPNGData(px: px)
     }
@@ -266,4 +429,4 @@ appendU32BE(&icns, UInt32(8 + body.count))
 icns.append(body)
 let icnsOut = "\(resourcesDir)/TapeAmp.icns"
 try icns.write(to: URL(fileURLWithPath: icnsOut))
-print("Generated TapeAmp.icns (\(icns.count) bytes) + 3 switchable Dock PNGs in \(resourcesDir)")
+print("Generated frameless TapeAmp.icns (\(icns.count) bytes) + Day/Night cassette & Easter Egg Dock PNGs in \(resourcesDir)")

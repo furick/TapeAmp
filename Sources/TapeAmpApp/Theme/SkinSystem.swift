@@ -457,36 +457,59 @@ public enum CassetteRackViewMode: String, CaseIterable, Identifiable, Codable, S
     }
 }
 
-/// 3 selectable macOS Dock / App Icons (2 Teenage Engineering industrial editions + the beloved Easter Egg Tape Guy!).
+/// Selectable macOS Dock / App Icons (frameless Day/Night vintage cassette + original Tape Guy Easter egg).
 public enum AppIconStyle: String, CaseIterable, Identifiable, Codable, Sendable {
-    case industrialDark = "黑橘工业"
-    case industrialSilver = "银橘工业"
+    case autoCassette = "经典卡带"
+    case cassetteDayWhite = "透明白磁带"
+    case cassetteNightBlack = "磨砂黑磁带"
     case tapeGuyEasterEgg = "彩蛋小人"
 
     public var id: String { rawValue }
 
-    public var resourceBaseName: String {
-        switch self {
-        case .industrialDark: return "Icon_IndustrialDark"
-        case .industrialSilver: return "Icon_IndustrialSilver"
-        case .tapeGuyEasterEgg: return "Icon_TapeGuyEasterEgg"
-        }
-    }
-
     public var subtitle: String {
         switch self {
-        case .industrialDark: return "默认旗舰"
-        case .industrialSilver: return "阳极铝银"
+        case .autoCassette: return "自动日/夜"
+        case .cassetteDayWhite: return "固定日间"
+        case .cassetteNightBlack: return "固定夜间"
         case .tapeGuyEasterEgg: return "初代橘帽"
         }
     }
 
-    public func loadNSImage() -> NSImage? {
-        if let url = Bundle.main.url(forResource: resourceBaseName, withExtension: "png"),
+    public var supportsHubAnimation: Bool {
+        self != .tapeGuyEasterEgg
+    }
+
+    public func resourceBaseName(for osColorScheme: ColorScheme) -> String {
+        switch self {
+        case .autoCassette:
+            return osColorScheme == .dark ? "Icon_CassetteNight" : "Icon_CassetteDay"
+        case .cassetteDayWhite:
+            return "Icon_CassetteDay"
+        case .cassetteNightBlack:
+            return "Icon_CassetteNight"
+        case .tapeGuyEasterEgg:
+            return "Icon_TapeGuyEasterEgg"
+        }
+    }
+
+    public func loadNSImage(for osColorScheme: ColorScheme) -> NSImage? {
+        let baseName = resourceBaseName(for: osColorScheme)
+        if let url = Bundle.main.url(forResource: baseName, withExtension: "png"),
            let img = NSImage(contentsOf: url) {
             return img
         }
         return nil
+    }
+
+    /// Migrates legacy industrial defaults cleanly to `.autoCassette` while preserving `.tapeGuyEasterEgg`.
+    public static func fromPersisted(_ rawValue: String) -> AppIconStyle {
+        if let exact = AppIconStyle(rawValue: rawValue) {
+            return exact
+        }
+        switch rawValue {
+        case "彩蛋小人": return .tapeGuyEasterEgg
+        default: return .autoCassette
+        }
     }
 }
 

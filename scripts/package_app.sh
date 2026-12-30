@@ -25,7 +25,7 @@ mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR/Plugins"
 cp "$BIN_PATH" "$MACOS_DIR/TapeAmp"
 chmod +x "$MACOS_DIR/TapeAmp"
 
-echo "==> [3/6] Generating Direction C TapeAmp.icns + 3 switchable Dock icons..."
+echo "==> [3/6] Generating frameless Day/Night cassette TapeAmp.icns + Dock icons..."
 swift "$PROJECT_DIR/scripts/generate_icon.swift" "$RESOURCES_DIR" "$PROJECT_DIR/Assets/Icons"
 
 echo "==> [4/6] Copying official plugins, skin plates & Info.plist..."

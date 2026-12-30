@@ -676,6 +676,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var menuBarController: MenuBarStatusController!
     private var winampDockController: WinampDesktopDockController!
     private var tagEditorController: TagEditorWindowController!
+    private var dockIconAnimator: DockIconAnimator!
     private weak var appearanceMenuRef: NSMenu?
     private weak var appearanceDockIconSeparator: NSMenuItem?
     private weak var appearanceDockIconItem: NSMenuItem?
@@ -763,10 +764,10 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 self?.handleSkinChanged(skin)
             }
         }
-        store.onAppIconStyleChanged = { [weak self] style in
-            self?.applyAppIcon(style)
+        dockIconAnimator = DockIconAnimator(store: store)
+        store.onDidEnterBackgroundLowMemory = { [weak self] in
+            self?.dockIconAnimator?.purgeAnimationFramesIfIdle()
         }
-        applyAppIcon(store.appIconStyle)
 
         // Energy Hard Rule #1: observe macOS application hide/unhide -> 0 Hz pause when hidden!
         NotificationCenter.default.addObserver(
@@ -1636,6 +1637,7 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        dockIconAnimator?.stop()
         store?.flushPersistedPlayQueueNow()
         store?.audioEngine.stop()
     }
@@ -1737,12 +1739,6 @@ public final class TapeAmpAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                     item.state = (style == store?.appIconStyle) ? .on : .off
                 }
             }
-        }
-    }
-
-    private func applyAppIcon(_ style: AppIconStyle) {
-        if let img = style.loadNSImage() {
-            NSApp.applicationIconImage = img
         }
     }
 
